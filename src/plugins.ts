@@ -262,7 +262,7 @@ function buildPluginsContent(): string {
     <h1 class="sb-h1">Plugins</h1>
     <p>Plugins give Stavrobot tools. Install one from a git repository or add an MCP server.</p>
   </div>
-  <div style="display: flex; flex-direction: column; gap: 16px; width: 560px">
+  <div style="display: flex; flex-direction: column; gap: 16px; flex: 1 1 560px">
     <form style="display: flex; flex-direction: column; gap: 8px" data-install-form>
       <div class="sb-input-row">
         <label for="install-url" class="sb-sr">Git repository URL</label>
