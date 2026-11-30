@@ -440,21 +440,35 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   call numbered (1-based). A failed call does not stop the rest of the batch.
   File-type parameters are resolved per item. Arrays are rejected for async tools; empty
   arrays return an error.
-- Each run gets a fresh `/tmp/stavrobot-run-<uuid>/` directory, owned by the plugin
-  user and mode 700, so overlapping runs of the same plugin cannot interfere.
-- Parameters of type `"file"` are base64-decoded from the request and materialised into
-  that run directory before the script runs. Its path is passed to the script as
-  `STAVROBOT_TEMP_DIR`.
+- Each run gets a fresh `/tmp/stavrobot-run-<uuid>/` directory with a root-owned,
+  mode 0711 parent and plugin-user-owned, mode 0700 `input/` and `output/`
+  subdirectories. The parent is not owned by the plugin, so the plugin cannot
+  rename the subdirectories or replace them with symlinks for the root runner to
+  follow. Random names keep overlapping runs of the same plugin from colliding;
+  they are not a security boundary between those runs, which share a Unix user.
+- Parameters of type `"file"` are base64-decoded from the request and materialised by
+  the root runner into the run's `input/` directory before the script runs. The input
+  directory stays root-owned until every file is written, then it and its files are
+  chowned to the plugin user, so a leftover plugin process cannot plant symlinks for
+  the runner to follow. The materialised path is passed to the script as the parameter
+  value.
+- The script environment names the run directories as `STAVROBOT_INPUT_DIR` and
+  `STAVROBOT_OUTPUT_DIR`. `STAVROBOT_TEMP_DIR` is a deprecated alias for the output
+  directory, kept permanently so existing plugins that read it keep working.
 - The script receives all parameters as JSON on stdin.
 - stdout is captured and returned as `{ success: true, output: … }`.
-- Files written to the run directory by the script are base64-encoded and returned in
-  `{ files: [{ filename, data }] }`.
+- Files written to the run's `output/` directory by the script (top-level only) are
+  base64-encoded and returned in `{ files: [{ filename, data }] }`. Input files are not
+  scanned, so they are never returned as outputs or counted against the limit. Each
+  output entry is opened with `O_NOFOLLOW` and must be a regular file, so a symlink
+  planted by the plugin cannot redirect the root runner outside the run; other entry
+  types are skipped with a warning.
 - The run directory is deleted after the run, including on every early-return and error
   path. Leftover `/tmp/stavrobot-run-*` directories from a crashed process are removed
   at plugin-runner startup.
 - Older runner versions used a shared `/tmp/<plugin>/` directory. After each run, if
-  that legacy directory contains files, the runner logs a warning and deletes it
-  without transporting those files.
+  that legacy directory contains files, the runner logs a warning pointing at
+  `STAVROBOT_OUTPUT_DIR` and deletes it without transporting those files.
 - On the main app side, files returned by a run are written to a fresh
   `/tmp/stavrobot-temp/output-<uuid>/` directory (one per call; in a batch, one per item,
   and only when the call returned files). Nothing is cleared at call start, so files from

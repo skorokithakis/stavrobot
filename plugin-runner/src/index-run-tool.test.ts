@@ -52,6 +52,7 @@ vi.mock("./bundle-registry.js", async (importOriginal) => {
 import {
   buildScriptEnv,
   createRunTempDir,
+  handOffRunInputDir,
   removeLegacyPluginTempDir,
   removeStaleRunTempDirs,
 } from "./script-runner.js";
@@ -162,8 +163,11 @@ describe("handleRunTool run isolation", () => {
         inputContentsSeen.push(inputContents);
         runTempDirsSeen.push(runTempDir);
 
-        // While this run is in progress, its directory holds only its own input.
-        expect(fs.readdirSync(runTempDir)).toEqual(["input.txt"]);
+        // While this run is in progress, its directory holds only its own input
+        // and an empty output directory.
+        expect(fs.readdirSync(runTempDir).sort()).toEqual(["input", "output"]);
+        expect(fs.readdirSync(path.join(runTempDir, "input"))).toEqual(["input.txt"]);
+        expect(fs.readdirSync(path.join(runTempDir, "output"))).toEqual([]);
 
         startedCount++;
         if (startedCount === 2) {
@@ -171,7 +175,10 @@ describe("handleRunTool run isolation", () => {
         }
         await bothStarted;
 
-        fs.writeFileSync(path.join(runTempDir, `output-${inputContents}.txt`), `out-${inputContents}`);
+        fs.writeFileSync(
+          path.join(runTempDir, "output", `output-${inputContents}.txt`),
+          `out-${inputContents}`,
+        );
         return { success: true, output: `done ${inputContents}` };
       },
     );
@@ -204,17 +211,11 @@ describe("handleRunTool run isolation", () => {
       };
       expect(body.success).toBe(true);
       expect(body.output).toBe(`done ${inputContents}`);
-      // The input file stays in the run directory and is transported too, as
-      // before; what matters is that nothing from the other run leaks in.
-      expect(body.files.map((file) => file.filename).sort()).toEqual(
-        ["input.txt", `output-${inputContents}.txt`].sort(),
-      );
-      const filesByName = new Map(body.files.map((file) => [file.filename, file.data]));
-      expect(Buffer.from(filesByName.get("input.txt") as string, "base64").toString("utf-8")).toBe(
-        inputContents,
-      );
+      // The input file lives outside the output directory, so the other run's
+      // output is the only file that can leak in.
+      expect(body.files.map((file) => file.filename)).toEqual([`output-${inputContents}.txt`]);
       expect(
-        Buffer.from(filesByName.get(`output-${inputContents}.txt`) as string, "base64").toString("utf-8"),
+        Buffer.from(body.files[0].data, "base64").toString("utf-8"),
       ).toBe(`out-${inputContents}`);
     }
 
@@ -223,7 +224,75 @@ describe("handleRunTool run isolation", () => {
     }
   });
 
-  it("rejects an input filename that escapes the run temp directory", async () => {
+  it("does not return an input file as output", async () => {
+    const toolDir = makeTempDir();
+    findBundleMock.mockReturnValue(makeBundle(toolDir, false));
+
+    runScriptMock.mockImplementation(
+      async (
+        _entrypoint: string,
+        _cwd: string,
+        _uid: number,
+        _gid: number,
+        stdin: string,
+      ): Promise<ScriptResult> => {
+        const params = JSON.parse(stdin) as { input: string };
+        expect(fs.readFileSync(params.input, "utf-8")).toBe("input contents");
+        return { success: true, output: "no files produced" };
+      },
+    );
+
+    const response = makeResponse();
+    await handleRunTool(
+      TEST_PLUGIN_NAME,
+      "convert",
+      makeRequest({ input: fileParam("input contents") }),
+      response as unknown as http.ServerResponse,
+    );
+
+    const body = JSON.parse(response.body) as { success: boolean; files?: unknown[] };
+    expect(body.success).toBe(true);
+    expect(body.files).toBeUndefined();
+  });
+
+  it("does not return a symlink in the output directory", async () => {
+    const toolDir = makeTempDir();
+    findBundleMock.mockReturnValue(makeBundle(toolDir, false));
+    const outsideFile = path.join(makeTempDir(), "secret.txt");
+    fs.writeFileSync(outsideFile, "secret");
+
+    runScriptMock.mockImplementation(
+      async (
+        _entrypoint: string,
+        _cwd: string,
+        _uid: number,
+        _gid: number,
+        _stdin: string,
+        _timeoutMs: number,
+        runTempDir: string,
+      ): Promise<ScriptResult> => {
+        fs.symlinkSync(outsideFile, path.join(runTempDir, "output", "leak.txt"));
+        return { success: true, output: "done" };
+      },
+    );
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const response = makeResponse();
+    await handleRunTool(
+      TEST_PLUGIN_NAME,
+      "convert",
+      makeRequest({}),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(200);
+    const body = JSON.parse(response.body) as { success: boolean; files?: unknown[] };
+    expect(body.success).toBe(true);
+    expect(body.files).toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("skipping it"));
+  });
+
+  it("rejects an input filename that escapes the run input directory", async () => {
     const toolDir = makeTempDir();
     findBundleMock.mockReturnValue(makeBundle(toolDir, false));
 
@@ -258,7 +327,7 @@ describe("handleRunTool run cleanup", () => {
         tempDir: string,
       ): Promise<ScriptResult> => {
         runTempDir = tempDir;
-        fs.writeFileSync(path.join(tempDir, "result.txt"), "result");
+        fs.writeFileSync(path.join(tempDir, "output", "result.txt"), "result");
         return { success: true, output: "done" };
       },
     );
@@ -342,16 +411,32 @@ describe("handleRunTool run cleanup", () => {
 });
 
 describe("run temp directory lifecycle", () => {
-  it("creates unique directories with mode 700", () => {
+  it("keeps the run directory root-owned and hands the input directory to the plugin", () => {
     const baseDir = makeTempDir();
-    const first = createRunTempDir(process.getuid?.() ?? 0, process.getgid?.() ?? 0, baseDir);
-    const second = createRunTempDir(process.getuid?.() ?? 0, process.getgid?.() ?? 0, baseDir);
+    const uid = process.getuid?.() ?? 0;
+    const gid = process.getgid?.() ?? 0;
+    const first = createRunTempDir(uid, gid, baseDir);
+    const second = createRunTempDir(uid, gid, baseDir);
 
     expect(first).not.toBe(second);
-    expect(fs.statSync(first).mode & 0o777).toBe(0o700);
-    expect(fs.statSync(second).mode & 0o777).toBe(0o700);
-    expect(fs.statSync(first).uid).toBe(process.getuid?.() ?? 0);
-    expect(fs.statSync(first).gid).toBe(process.getgid?.() ?? 0);
+    // 0711 lets the plugin traverse to its subdirectories without being able to
+    // rename or replace them.
+    expect(fs.statSync(first).mode & 0o777).toBe(0o711);
+    expect(fs.statSync(second).mode & 0o777).toBe(0o711);
+    for (const dir of [first, second]) {
+      const inputDir = path.join(dir, "input");
+      const outputDir = path.join(dir, "output");
+      for (const subDir of [inputDir, outputDir]) {
+        expect(fs.statSync(subDir).isDirectory()).toBe(true);
+        expect(fs.statSync(subDir).mode & 0o777).toBe(0o700);
+      }
+      expect(fs.statSync(outputDir).uid).toBe(uid);
+      expect(fs.statSync(outputDir).gid).toBe(gid);
+
+      handOffRunInputDir(dir, uid, gid);
+      expect(fs.statSync(inputDir).uid).toBe(uid);
+      expect(fs.statSync(inputDir).gid).toBe(gid);
+    }
   });
 
   it("removes stale run directories but leaves other directories alone", () => {
@@ -377,7 +462,7 @@ describe("run temp directory lifecycle", () => {
     removeLegacyPluginTempDir("my-plugin", baseDir);
 
     expect(fs.existsSync(legacyDir)).toBe(false);
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("STAVROBOT_TEMP_DIR"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("STAVROBOT_OUTPUT_DIR"));
   });
 
   it("warns and removes a legacy path that is a regular file", () => {
@@ -389,7 +474,7 @@ describe("run temp directory lifecycle", () => {
     removeLegacyPluginTempDir("my-plugin", baseDir);
 
     expect(fs.existsSync(legacyPath)).toBe(false);
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("STAVROBOT_TEMP_DIR"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("STAVROBOT_OUTPUT_DIR"));
   });
 
   it("warns and removes a legacy path that is a symlink without touching its target", () => {
@@ -404,20 +489,29 @@ describe("run temp directory lifecycle", () => {
 
     expect(fs.existsSync(legacyPath)).toBe(false);
     expect(fs.readFileSync(path.join(targetDir, "keep.txt"), "utf-8")).toBe("keep");
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("STAVROBOT_TEMP_DIR"));
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("STAVROBOT_OUTPUT_DIR"));
   });
 });
 
 describe("buildScriptEnv", () => {
-  it("passes the run temp directory as STAVROBOT_TEMP_DIR", () => {
+  it("points STAVROBOT_INPUT_DIR and STAVROBOT_OUTPUT_DIR at the run subdirectories", () => {
     const env = buildScriptEnv("/cache/plugin/uv", "/cache/plugin/home", "/tmp/stavrobot-run-abc");
 
-    expect(env["STAVROBOT_TEMP_DIR"]).toBe("/tmp/stavrobot-run-abc");
+    expect(env["STAVROBOT_INPUT_DIR"]).toBe("/tmp/stavrobot-run-abc/input");
+    expect(env["STAVROBOT_OUTPUT_DIR"]).toBe("/tmp/stavrobot-run-abc/output");
   });
 
-  it("does not set STAVROBOT_TEMP_DIR for init scripts", () => {
+  it("keeps STAVROBOT_TEMP_DIR as a deprecated alias for the output directory", () => {
+    const env = buildScriptEnv("/cache/plugin/uv", "/cache/plugin/home", "/tmp/stavrobot-run-abc");
+
+    expect(env["STAVROBOT_TEMP_DIR"]).toBe("/tmp/stavrobot-run-abc/output");
+  });
+
+  it("does not set any run directory variables for init scripts", () => {
     const env = buildScriptEnv("/cache/plugin/uv", "/cache/plugin/home");
 
+    expect(env).not.toHaveProperty("STAVROBOT_INPUT_DIR");
+    expect(env).not.toHaveProperty("STAVROBOT_OUTPUT_DIR");
     expect(env).not.toHaveProperty("STAVROBOT_TEMP_DIR");
   });
 });

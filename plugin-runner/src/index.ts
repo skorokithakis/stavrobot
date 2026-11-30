@@ -16,11 +16,14 @@ import { callTool, connect, translateCallToolResult } from "./mcp-client.js";
 import { getPluginUserIds } from "./plugin-user.js";
 import {
   runScript,
-  scanPluginTempDir,
+  scanRunOutputDir,
   postCallback,
   setAppPassword,
   isTransportedFile,
   createRunTempDir,
+  getRunInputDir,
+  getRunOutputDir,
+  handOffRunInputDir,
   removeRunTempDir,
   removeLegacyPluginTempDir,
   removeStaleRunTempDirs,
@@ -419,6 +422,8 @@ export async function handleRunTool(
   const { uid, gid } = getPluginUserIds(bundleName);
 
   const runTempDir = createRunTempDir(uid, gid);
+  const inputDir = getRunInputDir(runTempDir);
+  const outputDir = getRunOutputDir(runTempDir);
 
   // Every early return after this point must remove the run temp directory.
   const failRun = (statusCode: number, body: Record<string, unknown>): void => {
@@ -433,8 +438,8 @@ export async function handleRunTool(
   };
 
   // Attempt to parse the body as JSON and materialize any file parameters into
-  // the temp directory. If parsing fails, pass the raw body through unchanged
-  // so non-JSON tools continue to work.
+  // the run's input directory. If parsing fails, pass the raw body through
+  // unchanged so non-JSON tools continue to work.
   let stdinBody = body;
   let parsedBody: unknown;
   try {
@@ -461,24 +466,22 @@ export async function handleRunTool(
 
       try {
         for (const [paramName, file] of fileEntries) {
-          const filePath = path.join(runTempDir, file.filename);
-          // Reject filenames that escape the temp directory (e.g. "../../../etc/passwd").
-          if (!filePath.startsWith(runTempDir + path.sep) && filePath !== runTempDir) {
+          const filePath = path.join(inputDir, file.filename);
+          // Reject filenames that escape the input directory (e.g. "../../../etc/passwd").
+          if (!filePath.startsWith(inputDir + path.sep) && filePath !== inputDir) {
             failRun(400, { error: `Invalid filename in file parameter "${paramName}"` });
             return;
           }
           const fileData = Buffer.from(file.data, "base64");
           fs.writeFileSync(filePath, fileData);
-          fs.chownSync(filePath, uid, gid);
           params[paramName] = filePath;
           console.log(`[stavrobot-plugin-runner] Materialized input file for param "${paramName}": ${filePath} (${fileData.length} bytes)`);
         }
+        stdinBody = JSON.stringify(params);
       } catch (error) {
         removeRunTempDir(runTempDir);
         throw error;
       }
-
-      stdinBody = JSON.stringify(params);
     }
 
     // Validate parameters: reject unknown keys and wrong types. File params are
@@ -532,6 +535,17 @@ export async function handleRunTool(
     }
   }
 
+  // The input directory is created root-owned and stays that way while input
+  // files are written into it, so a lingering process from an earlier run of
+  // this plugin cannot plant a symlink for the root runner to follow. Hand it
+  // to the plugin user only now, immediately before the script starts.
+  try {
+    handOffRunInputDir(runTempDir, uid, gid);
+  } catch (error) {
+    removeRunTempDir(runTempDir);
+    throw error;
+  }
+
   if (manifest.async === true) {
     response.writeHead(202, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ status: "running" }));
@@ -553,12 +567,26 @@ export async function handleRunTool(
       }
 
       let files: TransportedFile[] = [];
+      let outputError: string | undefined;
       try {
         if (result.success) {
-          files = scanPluginTempDir(runTempDir, bundleName);
+          files = scanRunOutputDir(outputDir, bundleName);
         }
+      } catch (error) {
+        outputError = error instanceof Error ? error.message : String(error);
+        console.error(
+          `[stavrobot-plugin-runner] Failed to collect output files for async tool ${bundleName}/${toolName}: ${outputError}`
+        );
       } finally {
         finishRun();
+      }
+
+      if (outputError !== undefined) {
+        await postCallback(
+          source,
+          `The run of tool "${toolName}" (plugin "${bundleName}") failed:\n\`\`\`\n${outputError}\n\`\`\``
+        );
+        return;
       }
 
       if (result.success) {
@@ -586,13 +614,27 @@ export async function handleRunTool(
 
   let result: ScriptResult;
   let files: TransportedFile[] = [];
+  let outputError: string | undefined;
   try {
     result = await runScript(entrypoint, toolDir, uid, gid, stdinBody, TOOL_TIMEOUT_MS, runTempDir);
     if (result.success) {
-      files = scanPluginTempDir(runTempDir, bundleName);
+      try {
+        files = scanRunOutputDir(outputDir, bundleName);
+      } catch (error) {
+        outputError = error instanceof Error ? error.message : String(error);
+      }
     }
   } finally {
     finishRun();
+  }
+
+  if (outputError !== undefined) {
+    console.error(
+      `[stavrobot-plugin-runner] Failed to collect output files for tool ${bundleName}/${toolName}: ${outputError}`
+    );
+    response.writeHead(500, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ success: false, error: `Failed to collect output files: ${outputError}` }));
+    return;
   }
 
   if (!result.success) {
