@@ -19,6 +19,8 @@ export async function sendTelegramMessage(botToken: string, chatId: string, text
 }
 
 export async function sendTelegramTyping(botToken: string, chatId: string): Promise<void> {
+  log.debug("[stavrobot] sendTelegramTyping called:", { chatId });
+
   const response = await fetch(`https://api.telegram.org/bot${botToken}/sendChatAction`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -33,4 +35,6 @@ export async function sendTelegramTyping(botToken: string, chatId: string): Prom
     const description = errorBody.description ?? "unknown error";
     throw new Error(`Telegram API error ${response.status}: ${description}`);
   }
+
+  log.debug("[stavrobot] sendTelegramTyping response status:", response.status);
 }

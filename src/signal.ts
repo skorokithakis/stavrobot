@@ -47,6 +47,8 @@ export async function sendSignalMessage(recipient: string, message: string): Pro
 }
 
 export async function sendSignalTyping(recipient: string, stop: boolean): Promise<void> {
+  log.debug("[stavrobot] sendSignalTyping called:", { recipient, stop });
+
   const response = await internalFetch("http://signal-bridge:8081/typing", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -61,4 +63,6 @@ export async function sendSignalTyping(recipient: string, stop: boolean): Promis
   if (!response.ok) {
     throw new Error(`Signal bridge typing error ${response.status}: ${responseText}`);
   }
+
+  log.debug("[stavrobot] sendSignalTyping bridge response status:", response.status);
 }
