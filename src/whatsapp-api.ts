@@ -35,3 +35,16 @@ export async function sendWhatsappTextMessage(recipient: string, text: string): 
   const jid = e164ToJid(recipient);
   await socket.sendMessage(jid, { text });
 }
+
+export async function sendWhatsappPresence(recipient: string, presence: "composing" | "paused"): Promise<void> {
+  const socket = getWhatsappSocket();
+  if (socket === undefined) {
+    // Presence is cosmetic, so a missing socket is not worth a warning, unlike a
+    // dropped message.
+    log.debug("[stavrobot] sendWhatsappPresence: WhatsApp socket not connected, skipping.");
+    return;
+  }
+  // The presence expires after about 10 s, which is why the indicator refreshes on
+  // an interval. Baileys does not require 'available' to be sent first.
+  await socket.sendPresenceUpdate(presence, e164ToJid(recipient));
+}

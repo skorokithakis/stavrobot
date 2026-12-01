@@ -40,6 +40,7 @@ vi.mock("./whatsapp-api.js", () => ({
   getWhatsappSocket: vi.fn(),
   e164ToJid: vi.fn((phone: string) => `${phone.replace("+", "")}@s.whatsapp.net`),
   sendWhatsappTextMessage: vi.fn(),
+  sendWhatsappPresence: vi.fn(),
 }));
 
 // Mock the email-api module so tests can control sendEmail behavior.

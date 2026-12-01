@@ -460,11 +460,35 @@ class RecipientParamTests(unittest.TestCase):
         self.assertEqual(params["groupId"], GROUP_ID)
         self.assertNotIn("recipient", params)
 
+    def test_typing_uses_the_recipient_list_and_does_not_stop(self) -> None:
+        with patch("http.client.HTTPConnection", FakeHTTPConnection):
+            result = bridge.send_typing(PHONE_NUMBER, 1)
+
+        self.assertEqual(result, "ok")
+        params = self._last_rpc_params("sendTyping")
+        self.assertEqual(params["recipient"], [PHONE_NUMBER])
+        self.assertNotIn("groupId", params)
+        self.assertIs(params["stop"], False)
+
+    def test_typing_stop_uses_the_group_id_parameter(self) -> None:
+        with patch("http.client.HTTPConnection", FakeHTTPConnection):
+            result = bridge.send_typing(GROUP_ID, 1, stop=True)
+
+        self.assertEqual(result, "ok")
+        params = self._last_rpc_params("sendTyping")
+        self.assertEqual(params["groupId"], GROUP_ID)
+        self.assertNotIn("recipient", params)
+        self.assertIs(params["stop"], True)
+
     def _last_send_params(self) -> dict:
         """Return the JSON-RPC params of the most recent signal-cli send."""
+        return self._last_rpc_params("send")
+
+    def _last_rpc_params(self, method: str) -> dict:
+        """Return the JSON-RPC params of the most recent call to the given method."""
         connection = FakeHTTPConnection.instances[-1]
         payload = json.loads(connection.requests[-1]["body"])
-        self.assertEqual(payload["method"], "send")
+        self.assertEqual(payload["method"], method)
         return payload["params"]
 
 

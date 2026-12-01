@@ -293,6 +293,45 @@ def send_signal_message_with_attachment(
     return "ok"
 
 
+def send_typing(recipient: str, request_id: int, stop: bool = False) -> str:
+    """Start or stop a typing indicator via signal-cli JSON-RPC.
+
+    Returns "ok" or "error". Typing is best-effort, so a rate-limit failure is
+    reported as a plain error rather than entering the captcha challenge flow.
+    """
+    params: dict = {
+        **recipient_params(recipient),
+        "stop": stop,
+    }
+    # The HTTP server is single-threaded, so a slow typing call blocks /send;
+    # signal-cli should answer immediately, so a short timeout limits the damage.
+    connection = http.client.HTTPConnection("localhost", 8080, timeout=3)
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "method": "sendTyping",
+        "params": params,
+        "id": request_id,
+    })
+    headers = {"Content-Type": "application/json"}
+    connection.request("POST", "/api/v1/rpc", body, headers)
+    response = connection.getresponse()
+    response_data = response.read()
+    connection.close()
+
+    if response.status != 200:
+        log(f"Warning: signal-cli sendTyping returned status {response.status}")
+        return "error"
+
+    result = json.loads(response_data)
+    if "error" in result:
+        # The raw error can carry recipient identifiers and a captcha token, so
+        # only the code is safe to log.
+        log(f"Warning: signal-cli sendTyping failed with code {result['error'].get('code')}")
+        return "error"
+
+    return "ok"
+
+
 def make_send_handler(
     request_counter: RequestCounter,
     password: str,
@@ -307,6 +346,8 @@ def make_send_handler(
 
             if self.path == "/send":
                 self._handle_send()
+            elif self.path == "/typing":
+                self._handle_typing()
             elif self.path == "/challenge":
                 self._handle_challenge()
             else:
@@ -381,6 +422,46 @@ def make_send_handler(
 
             if send_result == "error":
                 self.send_error_response(502, "signal-cli failed to send message")
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"ok": True}).encode())
+
+        def _handle_typing(self) -> None:
+            content_length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_length)
+
+            try:
+                body = json.loads(raw_body)
+            except json.JSONDecodeError as error:
+                self.send_error_response(400, f"Invalid JSON: {error}")
+                return
+
+            if not isinstance(body, dict):
+                self.send_error_response(400, "Request body must be a JSON object")
+                return
+
+            recipient = body.get("recipient")
+            if not isinstance(recipient, str) or not recipient:
+                self.send_error_response(400, "Missing or invalid recipient")
+                return
+
+            stop = body.get("stop", False)
+            if not isinstance(stop, bool):
+                self.send_error_response(400, "stop must be a boolean")
+                return
+
+            try:
+                send_result = send_typing(recipient, request_counter.next(), stop)
+            except (OSError, RuntimeError, json.JSONDecodeError) as error:
+                log(f"Error in /typing handler: {error}")
+                self.send_error_response(500, str(error))
+                return
+
+            if send_result == "error":
+                self.send_error_response(502, "signal-cli failed to send typing indicator")
                 return
 
             self.send_response(200)

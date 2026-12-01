@@ -42,6 +42,7 @@ External caller (Telegram / Signal / WhatsApp / email / Pebble Index / CLI)
   → enqueueMessage  (src/queue.ts)
   → processQueue  (single-threaded, serialises all turns)
   → resolveTargetAgent  (allowlist + interlocutor lookup + mentions-only gate)
+  → startTypingIndicator  (src/typing.ts, stopped in a finally around the attempt)
   → handlePrompt  (src/agent/index.ts)
   → Agent.prompt  (@earendil-works/pi-agent-core)
   → tool callbacks (execute_sql, manage_plugins, run_plugin_tool, …)
@@ -104,6 +105,24 @@ boolean flag. It is strictly single-threaded — only one `handlePrompt` call ru
 time. `handlePrompt` additionally enforces this with a module-level `handlePromptInProgress`
 flag that throws if re-entered, turning any future queue re-entrancy bug into a loud
 failure instead of silent state corruption.
+
+While a turn runs, the chat that triggered it shows a typing indicator (`src/typing.ts`),
+started after routing succeeds (so dropped messages never show it) and stopped in a
+`finally` around that single attempt, which clears it on success, error, `/stop` abort and
+before the 30 s retry sleep. It only applies to `telegram`, `signal` and `whatsapp`
+entries that have a sender; a group message shows it only when the message addresses the
+bot (`addressedToBot`), since unaddressed group chatter is not answered. Every other
+source (cron, email, cli, agent, plugins) gets nothing. Telegram refreshes `sendChatAction
+action=typing` every 4 s and clears the timer on stop, because the client hides the
+indicator itself. Signal refreshes `POST /typing` on the bridge every 10 s and sends
+`{ stop: true }` on stop. WhatsApp sends `sendPresenceUpdate('composing', jid)` every
+10 s and `'paused'` on stop, skipping silently when the socket is not connected. The
+indicator calls are fire-and-forget: failures are logged at warn level and never fail,
+delay or retry the turn. Every show and clear goes through one module-level serial
+promise chain, so a slow show cannot land after a later clear and each turn's clear runs
+before the next turn's show; refresh ticks are skipped while a show is still pending and
+queued shows are skipped once the indicator is stopped. Telegram and Signal HTTP calls
+are bounded by a 5 s timeout so a stuck request cannot stall the chain.
 
 Retries: up to 3 attempts with a 30-second delay between them. A turn that fails *before*
 any message beyond the initial user row is persisted is retried normally. A turn that
@@ -757,8 +776,11 @@ the agent response are logged by length only.
 Outbound: `POST /send` accepts `{ recipient, message?, attachment?, attachmentFilename? }`.
 A recipient that is an E.164 phone number (`+` followed by digits) or a UUID is addressed
 with signal-cli's `recipient` list; anything else is treated as a base64 group ID and
-addressed with the `groupId` parameter. `POST /challenge` supplies a captcha token when
-Signal rate-limits the account.
+addressed with the `groupId` parameter. `POST /typing` accepts `{ recipient, stop? }` and
+calls signal-cli's `sendTyping` with the same recipient classification, passing `stop` to
+clear the indicator. The bridge server stays single-threaded, so the `sendTyping` call
+uses a 3 s connection timeout to keep a slow typing request from delaying `/send`.
+`POST /challenge` supplies a captcha token when Signal rate-limits the account.
 
 ---
 
@@ -770,6 +792,7 @@ Signal rate-limits the account.
 | `src/pebble-index.ts` | Pebble Index multipart ring webhook handler |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |
 | `src/queue.ts` | Single-threaded message queue, routing, steering logic, retry |
+| `src/typing.ts` | Typing/presence indicator for the chat that triggered a turn |
 | `src/database.ts` | All SQL queries, schema init, migrations |
 | `src/config.ts` | Config loading and validation; loads prompt files |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
@@ -788,7 +811,7 @@ Signal rate-limits the account.
 | `plugin-runner/src/index.ts` | Plugin HTTP server (all logic in one file) |
 | `plugin-runner/src/mcp-client.ts` | MCP client: spec validation, connections, cached tool list, call translation |
 | `coder/server.py` | Coder HTTP server, `claude -p` subprocess management |
-| `signal-bridge/bridge.py` | Signal bridge: signal-cli event handling, `/send`, `/challenge` |
+| `signal-bridge/bridge.py` | Signal bridge: signal-cli event handling, `/send`, `/typing`, `/challenge` |
 
 ---
 

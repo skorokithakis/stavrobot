@@ -12,6 +12,7 @@ import type { FileAttachment } from "./uploads.js";
 import { getMainAgentId, isOwnerIdentity, resolveInterlocutor, loadAgent } from "./database.js";
 import { log } from "./log.js";
 import { shouldForwardSubagentFinalText } from "./subagent-report.js";
+import { startTypingIndicator } from "./typing.js";
 
 export { NOTHING_TO_REPORT } from "./subagent-report.js";
 
@@ -324,7 +325,16 @@ async function processQueue(): Promise<void> {
       // Logged after routing so messages dropped above never print their text.
       const preview = (entry.message ?? "").slice(0, 200);
       log.info(`[stavrobot] message in: ${entry.source} - ${entry.sender} - ${preview}`);
-      const response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant);
+      // The indicator is stopped in a finally around the attempt rather than in
+      // the outer catch, so it is cleared before the 30 s retry sleep instead of
+      // staying on for the whole backoff.
+      const stopTyping = startTypingIndicator(entry.source, entry.sender, queueConfig!, entry.participant, entry.addressedToBot);
+      let response: string;
+      try {
+        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant);
+      } finally {
+        stopTyping();
+      }
       forwardSubagentFinalMessage(routing, response);
       entry.resolve(response);
     } catch (error) {

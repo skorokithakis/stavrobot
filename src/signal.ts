@@ -45,3 +45,20 @@ export async function sendSignalMessage(recipient: string, message: string): Pro
   log.debug("[stavrobot] sendSignalMessage bridge response status:", response.status);
   return "ok";
 }
+
+export async function sendSignalTyping(recipient: string, stop: boolean): Promise<void> {
+  const response = await internalFetch("http://signal-bridge:8081/typing", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ recipient, stop }),
+    // Typing calls share one serial chain, so a hung request would delay every
+    // later show and clear; bound it so a stuck bridge cannot stall the chain.
+    signal: AbortSignal.timeout(5_000),
+  });
+
+  const responseText = await response.text();
+
+  if (!response.ok) {
+    throw new Error(`Signal bridge typing error ${response.status}: ${responseText}`);
+  }
+}

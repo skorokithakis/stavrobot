@@ -70,13 +70,14 @@ vi.mock("./search.js", () => ({ createSearchTool: vi.fn().mockReturnValue(makeMi
 vi.mock("./upload-tools.js", () => ({ createManageUploadsTool: vi.fn().mockReturnValue(makeMinimalTool("manage_uploads")) }));
 vi.mock("./telegram.js", () => ({ convertMarkdownToTelegramHtml: vi.fn() }));
 vi.mock("./toon.js", () => ({ encodeToToon: vi.fn() }));
-vi.mock("./signal.js", () => ({ sendSignalMessage: vi.fn() }));
-vi.mock("./telegram-api.js", () => ({ sendTelegramMessage: vi.fn() }));
+vi.mock("./signal.js", () => ({ sendSignalMessage: vi.fn(), sendSignalTyping: vi.fn() }));
+vi.mock("./telegram-api.js", () => ({ sendTelegramMessage: vi.fn(), sendTelegramTyping: vi.fn() }));
 vi.mock("./internal-fetch.js", () => ({ internalFetch: vi.fn() }));
 vi.mock("./whatsapp-api.js", () => ({
   getWhatsappSocket: vi.fn(),
   e164ToJid: vi.fn(),
   sendWhatsappTextMessage: vi.fn(),
+  sendWhatsappPresence: vi.fn(),
 }));
 vi.mock("./email-api.js", () => ({ sendEmail: vi.fn() }));
 vi.mock("./temp-dir.js", () => ({ TEMP_ATTACHMENTS_DIR: "/tmp/attachments" }));
