@@ -13,6 +13,15 @@ model = "claude-opus-5-5"
 # Defaults to "high" when omitted.
 # thinkingLevel = "high"
 
+# Prompt cache retention: "short" (the default) or "long". On Anthropic, short
+# is a 5-minute cache and long is a 1-hour cache. A long cache write costs 2x
+# base input (vs 1.25x for short), but reads cost 0.1x either way. It pays off
+# when gaps between messages are often 5 to 60 minutes, and costs more when they
+# are mostly over an hour. The "Model usage" log line shows cacheRead and
+# cacheWrite per request, so you can compare. Other providers use their own
+# durations and prices where pi-ai supports this (Bedrock 1h, OpenAI 24h).
+# cacheRetention = "short"
+
 # Password for HTTP Basic Auth. All endpoints except webhooks require this.
 # Change this to something secure. Required: the app refuses to start without it.
 password = "change-me"

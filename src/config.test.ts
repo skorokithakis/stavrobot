@@ -42,6 +42,20 @@ describe("parseConfig", (): void => {
     expect(mockReadFileSync).not.toHaveBeenCalled();
   });
 
+  it("defaults cacheRetention to short when omitted", (): void => {
+    expect(parseConfig(BASE_TOML).cacheRetention).toBe("short");
+  });
+
+  it("rejects an unknown cacheRetention value", (): void => {
+    expect(() => parseConfig(BASE_TOML.replace("[owner]", 'cacheRetention = "medium"\n\n[owner]'))).toThrow(
+      'Config cacheRetention must be one of: short, long. Got: "medium".',
+    );
+  });
+
+  it("accepts cacheRetention long", (): void => {
+    expect(parseConfig(BASE_TOML.replace("[owner]", 'cacheRetention = "long"\n\n[owner]')).cacheRetention).toBe("long");
+  });
+
   it("requires a non-empty password", (): void => {
     expect(() => parseConfig(BASE_TOML.replace('password = "test-password"', 'password = ""'))).toThrow(
       "Config must specify a password.",

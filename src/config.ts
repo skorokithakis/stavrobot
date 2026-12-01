@@ -80,6 +80,7 @@ export interface Config {
   customPrompt?: string;
   contextTokensK?: number;
   thinkingLevel?: string;
+  cacheRetention?: "short" | "long";
   coder?: CoderConfig;
   embeddings?: EmbeddingsConfig;
   signal?: SignalConfig;
@@ -147,6 +148,11 @@ export function parseConfig(content: string): Config {
   if (typeof config.password !== "string" || config.password.trim() === "") {
     throw new Error("Config must specify a password.");
   }
+
+  if (config.cacheRetention !== undefined && config.cacheRetention !== "short" && config.cacheRetention !== "long") {
+    throw new Error(`Config cacheRetention must be one of: short, long. Got: "${String(config.cacheRetention)}".`);
+  }
+  config.cacheRetention = config.cacheRetention ?? "short";
 
   return config;
 }

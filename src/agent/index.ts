@@ -3,7 +3,7 @@ import pg from "pg";
 import { Type, type Model, type Api, type TextContent, type ImageContent, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
-import { Agent, type AgentTool, type AgentToolResult, type AgentMessage, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { Agent, type AgentTool, type AgentToolResult, type AgentMessage, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
 import type { FileAttachment } from "../uploads.js";
 import { getApiKey, AuthError } from "../auth.js";
@@ -117,6 +117,12 @@ const NO_SEND_NUDGE_TEXT = "[System notice] You finished your turn without sendi
 // an ID rather than a boolean so that a compaction for agent A does not trigger
 // a reload when the next message is for agent B.
 let compactionCompletedForAgent: number | null = null;
+
+// Timestamp of the last model request per agent ID, used to report the gap
+// between requests in the usage log. Kept outside the Agent instance so it
+// survives the agent being recreated and so each subagent is measured on its
+// own. The queue's single-threaded turns make this safe without locking.
+const lastModelRequestTimestamps = new Map<number, number>();
 
 export function createExecuteSqlTool(pool: pg.Pool): AgentTool {
   return {
@@ -531,6 +537,13 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
 
   log.info(`[stavrobot] Context budget: effectiveContext=${effectiveContext / 1000}k, truncationBudget=${tokenBudget / 1000}k, compactionThreshold=${compactionThreshold / 1000}k, keepBudget=${keepBudget / 1000}k`);
 
+  // Agent has no cacheRetention option, so the stream function is wrapped to
+  // pass it on every request. pi-ai maps "long" to a 1h cache for Anthropic and
+  // Bedrock and 24h for OpenAI, so this is not Anthropic-only.
+  const cacheRetention = config.cacheRetention ?? "short";
+  const streamFn: StreamFn = (requestModel, context, options) =>
+    streamSimple(requestModel, context, { ...options, cacheRetention });
+
   // Declare agent as Agent | undefined so the transformContext closure can
   // safely guard against the (theoretical) case where it fires before the
   // assignment completes. In practice the callback is only invoked during
@@ -546,7 +559,7 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
       tools: tools.map(wrapToolWithLogging),
       messages: [],
     },
-    streamFn: streamSimple,
+    streamFn,
     getApiKey: () => getApiKey(config),
     transformContext: async (messages) => {
       const truncated = truncateContext(messages, tokenBudget);
@@ -1022,6 +1035,17 @@ async function runHandlePrompt(
           if (assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
             return;
           }
+          // Logged only after the error check because the agent loop also emits
+          // synthetic error messages that were never sent to the provider. Their
+          // timestamp is not a request start, so recording it would corrupt the
+          // gap that the next line reports.
+          const usage = assistantMessage.usage;
+          const previousRequestTimestamp = lastModelRequestTimestamps.get(agentId);
+          const sincePreviousRequest = previousRequestTimestamp === undefined
+            ? "none"
+            : `${((assistantMessage.timestamp - previousRequestTimestamp) / 1000).toFixed(1)}s`;
+          log.info(`[stavrobot] Model usage: agent=${agentId} input=${usage.input} output=${usage.output} cacheRead=${usage.cacheRead} cacheWrite=${usage.cacheWrite} sincePreviousRequest=${sincePreviousRequest}`);
+          lastModelRequestTimestamps.set(agentId, assistantMessage.timestamp);
         }
         if (
           message.role === "user" ||

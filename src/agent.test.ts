@@ -261,9 +261,16 @@ vi.mock("@earendil-works/pi-agent-core", () => ({
 }));
 
 // Helper to build a minimal assistant message without filling in all required
-// fields that the serializer never reads (api, provider, model, usage).
+// fields that the serializer never reads (api, provider, model). Usage and
+// timestamp are present because the usage logging reads them.
 function assistantMessage(content: AgentMessage["content"]): AgentMessage {
-  return { role: "assistant", content, stopReason: "stop" } as unknown as AgentMessage;
+  return {
+    role: "assistant",
+    content,
+    stopReason: "stop",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    timestamp: 0,
+  } as unknown as AgentMessage;
 }
 
 // Helper to build a minimal tool result message.
@@ -1681,7 +1688,16 @@ describe("handlePrompt — nudge for silent chat-triggered subagents", () => {
   }
 
   function assistantEvent(content: unknown[], stopReason: string = "stop"): unknown {
-    return { type: "message_end", message: { role: "assistant", content, stopReason } };
+    return {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        content,
+        stopReason,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        timestamp: 0,
+      },
+    };
   }
 
   it("does not nudge when the subagent already called a send tool", async () => {

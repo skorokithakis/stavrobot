@@ -684,7 +684,10 @@ enters it on the provider's site.
 The `getApiKey(config)` function in `src/auth.ts` resolves whichever is configured and
 returns a plain string. The `Agent` receives it through `getApiKey: () => getApiKey(config)`
 and explicitly uses `streamFn: streamSimple` from `@earendil-works/pi-ai/compat`, which
-forwards the key to the provider stream function as `options.apiKey`.
+forwards the key to the provider stream function as `options.apiKey`. `src/agent/index.ts`
+wraps that stream function to pass the configured `cacheRetention` (`"short"` by default,
+`"long"` optionally) on every model request. pi-ai maps `long` to a 1h cache on Anthropic
+and Bedrock and 24h on OpenAI, so the setting is not Anthropic-only.
 
 ### OpenAI-compatible endpoints
 

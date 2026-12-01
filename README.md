@@ -44,6 +44,8 @@ That's it. Message your bot on Telegram and it will respond. See the detailed se
 3. At minimum, set `authFile` (or `apiKey`) and `publicHostname`. Everything else is optional.
 4. Copy `env.example` to `.env` and set your timezone (`TZ`). Postgres credentials and other environment settings can also be overridden there. **Always set `POSTGRES_PASSWORD` to something secure** — the default is a weak placeholder and should not be used in production.
 
+Prompt cache retention is set with the top-level `cacheRetention` key: `"short"` (the default) or `"long"`. On Anthropic, short is a 5-minute cache and long is a 1-hour cache. The long cache costs more to write (2x base input, versus 1.25x for short) but reads cost 0.1x either way. It pays off when gaps between messages are often 5 to 60 minutes, and costs more when they are mostly over an hour. Each model response logs a `Model usage` line with `cacheRead` and `cacheWrite`, so you can compare the two settings. The key also applies to other providers where pi-ai supports it (for example, `long` is 1h on Bedrock and 24h on OpenAI), with their own durations and prices.
+
 ### Config editor
 
 After the app starts, open `/settings/config` to edit `config.toml` in the browser. The
