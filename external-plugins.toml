@@ -29,4 +29,7 @@ url = "https://github.com/vmasto/stavrobot-plugin-google-drive"
 url = "https://github.com/vmasto/stavrobot-plugin-google-sheets"
 
 [[plugin]]
+url = "https://github.com/vmasto/stavrobot-plugin-mydata"
+
+[[plugin]]
 url = "https://github.com/diegopetrucci/stavrobot-price-haggler-plugin"
