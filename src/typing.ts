@@ -11,8 +11,6 @@ const TELEGRAM_REFRESH_INTERVAL_MS = 4_000;
 const SIGNAL_REFRESH_INTERVAL_MS = 10_000;
 const WHATSAPP_REFRESH_INTERVAL_MS = 10_000;
 
-const TYPING_STEP_TIMEOUT_MS = 5_000;
-
 type TypingSource = "telegram" | "signal" | "whatsapp";
 
 interface TypingChannel {
@@ -29,27 +27,6 @@ let typingChain: Promise<void> = Promise.resolve();
 
 function isTypingSource(source: string | undefined): source is TypingSource {
   return source === "telegram" || source === "signal" || source === "whatsapp";
-}
-
-// Every indicator shares one serial chain, so a channel call that never settles
-// (WhatsApp's sendPresenceUpdate has no timeout of its own) would stall every
-// later show and clear for the rest of the process lifetime. Racing each step
-// against a timer turns a stuck call into a logged failure and lets the chain
-// move on. The HTTP calls keep their own AbortSignal timeouts; this is the
-// backstop for calls that are not HTTP, or that ignore their signal.
-function withTimeout<T>(promise: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_resolve, reject): void => {
-    timer = setTimeout((): void => {
-      reject(new Error(`typing step did not settle within ${TYPING_STEP_TIMEOUT_MS} ms`));
-    }, TYPING_STEP_TIMEOUT_MS);
-    // A stuck indicator must never hold the process open during shutdown.
-    timer.unref();
-  });
-
-  return Promise.race([promise, timeout]).finally((): void => {
-    clearTimeout(timer);
-  });
 }
 
 function createTypingChannel(
@@ -95,19 +72,16 @@ export function startTypingIndicator(
   addressedToBot: boolean | undefined,
 ): () => void {
   if (!isTypingSource(source) || sender === undefined) {
-    log.debug("[stavrobot] typing indicator skipped: source is not a chat source or sender is missing:", { source, hasSender: sender !== undefined });
     return () => {};
   }
   // Only a group message that addresses the bot gets answered, so only that
   // message may show the bot typing to the whole group.
   if (participant !== undefined && addressedToBot !== true) {
-    log.debug(`[stavrobot] ${source} typing indicator skipped: group message is not addressed to the bot`, { chatId: sender });
     return () => {};
   }
 
   const channel = createTypingChannel(source, sender, config);
   if (channel === undefined) {
-    log.debug(`[stavrobot] ${source} typing indicator skipped: channel is not configured`, { chatId: sender });
     return () => {};
   }
 
@@ -125,9 +99,7 @@ export function startTypingIndicator(
   const enqueue = (step: () => Promise<void>): void => {
     // Nothing awaits typing calls, so errors are caught here to keep the chain
     // usable for the calls queued after the failed one.
-    typingChain = typingChain
-      .then((): Promise<void> => withTimeout(step()))
-      .catch(reportError);
+    typingChain = typingChain.then(step).catch(reportError);
   };
 
   const show = (): void => {
@@ -155,12 +127,10 @@ export function startTypingIndicator(
   const timer = setInterval(show, channel.refreshIntervalMs);
   // A running indicator must never hold the process open during shutdown.
   timer.unref();
-  log.debug(`[stavrobot] ${source} typing indicator started:`, { chatId: sender, refreshIntervalMs: channel.refreshIntervalMs });
 
   return (): void => {
     stopped = true;
     clearInterval(timer);
-    log.debug(`[stavrobot] ${source} typing indicator stopped:`, { chatId: sender });
     enqueue((): Promise<void> => channel.clear());
   };
 }

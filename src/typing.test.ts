@@ -50,30 +50,4 @@ describe("typing indicator ordering", () => {
 
     expect(events).toEqual(["show", "clear"]);
   });
-
-  it("times out a step that never settles so the next indicator can show", async () => {
-    vi.useFakeTimers();
-    const events: string[] = [];
-    mockSendSignalTyping.mockImplementation((recipient: string, stop: boolean): Promise<void> => {
-      events.push(`${recipient}:${stop ? "clear" : "show"}`);
-      // Simulate a channel call that never settles, like a Baileys presence
-      // update that hangs without a timeout of its own.
-      if (recipient === "+10000000000") {
-        return new Promise<void>(() => {});
-      }
-      return Promise.resolve();
-    });
-
-    startTypingIndicator("signal", "+10000000000", stubConfig, undefined, undefined);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(events).toEqual(["+10000000000:show"]);
-
-    // The stalled show must be abandoned when the step timeout fires, or the
-    // shared chain would never run another indicator's show.
-    await vi.advanceTimersByTimeAsync(5_000);
-
-    startTypingIndicator("signal", "+20000000000", stubConfig, undefined, undefined);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(events).toEqual(["+10000000000:show", "+20000000000:show"]);
-  });
 });
