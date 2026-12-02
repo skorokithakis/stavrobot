@@ -375,6 +375,26 @@ html,body{margin:0;padding:0}
 .sb-controls-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .sb-checklist.is-readonly .sb-checkbox,.sb-checklist.is-readonly .sb-checklist-h{display:none}
 
+/* ---------- Add plugin dialog ---------- */
+.sb-add-overlay{position:fixed;inset:0;z-index:40;display:flex;align-items:center;justify-content:center;padding:24px}
+.sb-add-overlay.is-sheet{align-items:flex-end;padding:0}
+.sb-add-overlay .sb-scrim{z-index:0}
+.sb-add-dialog{position:relative;width:100%;max-width:560px;max-height:calc(100vh - 48px)}
+.sb-add-dialog.is-sheet{max-width:none;max-height:85vh;border-radius:16px 16px 0 0}
+.sb-add-dialog.is-sheet .sb-add-h{padding:4px 0}
+.sb-add-dialog.is-sheet .sb-add-body{padding:4px 0 16px}
+.sb-add-dialog.is-sheet .sb-add-foot{padding:12px 0 0}
+.sb-add-h{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid var(--border)}
+.sb-add-h .sb-h2{margin:0;line-height:1.3}
+.sb-add-form{display:flex;flex-direction:column;flex:1;min-height:0}
+.sb-add-body{display:flex;flex-direction:column;gap:16px;padding:20px 24px;overflow-y:auto;min-height:0}
+.sb-add-foot{display:flex;flex-direction:column;align-items:stretch;gap:10px;padding:14px 20px;border-top:1px solid var(--border)}
+.sb-add-actions{display:flex;justify-content:flex-end;gap:10px}
+.sb-add-subpanel{display:flex;flex-direction:column;gap:14px}
+@media (max-width:768px){
+.sb-add-seg button{font-size:12px;padding:0 4px}
+}
+
 /* ---------- Confirm (popover / bottom sheet) ---------- */
 .sb-confirm{position:relative}
 .sb-confirm-pop{position:absolute;right:0;bottom:calc(100% + 10px);z-index:40}

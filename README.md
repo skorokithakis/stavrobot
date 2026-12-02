@@ -486,6 +486,11 @@ The server spec is JSON in one of two shapes:
 - Local server: `{"command": "npx", "args": ["-y", "@example/mcp-server"], "env": {"API_KEY": "..."}}`
 - Remote server: `{"url": "https://example.com/mcp", "headers": {"Authorization": "Bearer ..."}}`
 
+The Add plugin dialog on the Plugins page has a Local (command) and a Remote (URL) form
+that builds either shape from separate fields: arguments, environment variables (one
+`KEY=value` per line), and headers (one `Name: value` per line). A JSON tab accepts the
+raw spec for anything the forms do not cover.
+
 `env` and `headers` often hold secrets. They are stored in the plugin's `config.json` and
 are never shown to the agent again. If the first connection fails, the plugin is still
 created: fix the spec, then update it from the Plugins page.
