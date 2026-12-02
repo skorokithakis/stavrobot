@@ -624,6 +624,9 @@ function buildPluginsContent(): string {
     var updateButton = plugin.editable
       ? ""
       : '<button class="sb-btn sb-btn-secondary" type="button" data-update>' + UPDATE + "Update</button>";
+    var mobileUpdateButton = plugin.editable
+      ? ""
+      : '<button class="sb-btn sb-btn-secondary sb-btn-lg sb-btn-block" type="button" data-update>' + UPDATE + "Update</button>";
     var html = '<div class="sb-card-h sb-detail-h">'
       + '<div class="sb-detail-title"><h2 class="sb-h2" style="font-size: 22px">' + esc(plugin.name) + "</h2>" + badge + "</div>"
       + '<div style="display: flex; align-items: center; gap: 12px"><span class="sb-feedback" data-detail-feedback role="status"></span>' + updateButton + "</div>"
@@ -632,6 +635,13 @@ function buildPluginsContent(): string {
     if (plugin.description) {
       html += '<p style="margin: 0; max-width: 720px">' + esc(plugin.description) + "</p>";
     }
+    // On mobile the header row is hidden, so the action block lives in the body
+    // directly under the description. Editable plugins have no Update button, but
+    // the feedback span still needs a mobile home.
+    html += '<div class="sb-detail-mobile-actions">'
+      + mobileUpdateButton
+      + '<span class="sb-feedback" data-detail-feedback role="status"></span>'
+      + "</div>";
     if (plugin.error) {
       html += '<span class="sb-feedback is-error" role="status" style="margin: 0">' + ERROR + esc(plugin.error) + "</span>";
     }
@@ -896,17 +906,19 @@ function buildPluginsContent(): string {
   }
 
   function setDetailFeedback(text, kind) {
-    var element = detailCard.querySelector("[data-detail-feedback]");
-    if (!element) {
-      return;
-    }
-    element.className = "sb-feedback" + (kind === true ? " is-success" : kind === false ? " is-error" : "");
-    if (kind === true) {
-      element.innerHTML = CHECK + esc(text);
-    } else if (kind === false) {
-      element.innerHTML = ERROR + esc(text);
-    } else {
-      element.innerHTML = text ? SPINNER + esc(text) : "";
+    // The desktop header and the mobile action block each carry a feedback span,
+    // so keep both in sync.
+    var elements = detailCard.querySelectorAll("[data-detail-feedback]");
+    for (var i = 0; i < elements.length; i++) {
+      var element = elements[i];
+      element.className = "sb-feedback" + (kind === true ? " is-success" : kind === false ? " is-error" : "");
+      if (kind === true) {
+        element.innerHTML = CHECK + esc(text);
+      } else if (kind === false) {
+        element.innerHTML = ERROR + esc(text);
+      } else {
+        element.innerHTML = text ? SPINNER + esc(text) : "";
+      }
     }
   }
 

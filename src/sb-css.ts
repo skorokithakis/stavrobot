@@ -371,6 +371,7 @@ html,body{margin:0;padding:0}
 .sb-detail-b{padding:24px;display:flex;flex-direction:column;gap:32px}
 .sb-detail-sec{display:flex;flex-direction:column;gap:14px}
 .sb-detail-title{display:flex;align-items:center;gap:10px}
+.sb-detail-mobile-actions{display:none}
 .sb-sec-h{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
 .sb-controls-row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 .sb-checklist.is-readonly .sb-checkbox,.sb-checklist.is-readonly .sb-checklist-h{display:none}
@@ -548,7 +549,13 @@ html,body{margin:0;padding:0}
 .sb-detail-card{border:0;background:transparent;border-radius:0}
 .sb-detail-b{padding:0;gap:20px}
 .sb-detail-sec{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px}
-.sb-detail-h{border-bottom:0;padding:0 0 4px;min-height:0;background:transparent}
+.sb-detail-h{display:none}
 .sb-detail-title{display:none}
+.sb-detail-mobile-actions{display:flex;flex-direction:column;gap:10px}
+/* Empty status lines are moved out of the flow but not hidden with display:none,
+   so screen readers still see the live region and announce the first message. */
+.sb-detail-mobile-actions .sb-feedback:empty,
+.sb-detail-mobile-actions:not(:has([data-update],.sb-feedback:not(:empty))),
+[data-page-feedback]:empty{position:absolute;width:1px;height:1px;min-height:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 }
 `;
