@@ -508,6 +508,27 @@ describe("message routing", () => {
     expect(mockResolveInterlocutor).not.toHaveBeenCalled();
   });
 
+  it("routes the senderless openai-api source to the main agent under its own name", async () => {
+    mockHandlePrompt.mockResolvedValueOnce("reply");
+    const result = await enqueueMessage("hello", "openai-api");
+
+    expect(result).toBe("reply");
+    expect(mockHandlePrompt).toHaveBeenCalledOnce();
+    const routingArgument = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
+    expect(routingArgument.isMainAgent).toBe(true);
+    expect(routingArgument.agentId).toBe(1);
+    expect(routingArgument.senderLabel).toBe("openai-api");
+    expect(mockIsInAllowlist).not.toHaveBeenCalled();
+    expect(mockResolveInterlocutor).not.toHaveBeenCalled();
+  });
+
+  it("drops any other non-gated source that has no sender", async () => {
+    const result = await enqueueMessage("hello", "pebble-index");
+
+    expect(result).toBe("");
+    expect(mockHandlePrompt).not.toHaveBeenCalled();
+  });
+
   it("routes agent-to-agent messages to the target agent", async () => {
     mockResolveInterlocutor.mockResolvedValue(null);
 

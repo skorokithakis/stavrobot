@@ -341,6 +341,16 @@ describe("isPublicRoute — page mutations", () => {
   it("treats the Telegram webhook route as non-public now that polling is used", () => {
     expect(isPublicRoute("POST", "/telegram/webhook")).toBe(false);
   });
+
+  it("makes the OpenAI-compatible routes public because they use their own bearer token", () => {
+    expect(isPublicRoute("GET", "/v1/models")).toBe(true);
+    expect(isPublicRoute("POST", "/v1/chat/completions")).toBe(true);
+  });
+
+  it("does not make other methods or paths under /v1 public", () => {
+    expect(isPublicRoute("POST", "/v1/models")).toBe(false);
+    expect(isPublicRoute("GET", "/v1/chat/completions")).toBe(false);
+  });
 });
 
 describe("checkBasicAuth", () => {

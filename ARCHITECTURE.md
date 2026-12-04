@@ -36,7 +36,7 @@ containers share `./data/plugins` and `./cache/plugins`.
 ## Message flow
 
 ```
-External caller (Telegram / Signal / WhatsApp / email / Pebble Index / CLI)
+External caller (Telegram / Signal / WhatsApp / email / Pebble Index / OpenAI API / CLI)
   → POST /chat  (or webhook endpoint)
   → request handler  (src/index.ts)
   → enqueueMessage  (src/queue.ts)
@@ -539,6 +539,8 @@ Migrations are additive `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements.
   - `POST /email/webhook`
   - `GET /pages/*` (per-row `is_public` check inside the handler)
   - `GET /api/pages/*/queries/*` (per-page `is_public` check inside the handler)
+  - `GET /v1/models` and `POST /v1/chat/completions` (bearer token from
+    `[openaiApi]` inside the handler; see "OpenAI-compatible API")
 - `POST /api/pages/*/mutations/*` is deliberately not public. It always requires Basic
   Auth, regardless of the page's `is_public` flag, and also requires a JSON content type
   as CSRF protection.
@@ -723,6 +725,36 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
   - `[email]` with `smtpHost` — enables `send_email` tool and SMTP transport.
   - `[embeddings]` — enables OpenAI vector embeddings worker and semantic search in `db_search`.
   - `[signal]` — enables Signal bridge integration (separate Docker profile).
+  - `[openaiApi]` — enables the OpenAI-compatible API routes below. `token` must be a
+    non-empty string.
+
+---
+
+## OpenAI-compatible API (src/openai-api.ts)
+
+Two routes let an OpenAI Chat Completions client talk to the main agent. The
+first client is the Even Realities G2 glasses, which cannot send Basic auth, so
+the routes are public in `isPublicRoute()` and the handler checks
+`Authorization: Bearer <token>` against `[openaiApi].token` instead. The token is
+compared through sha256 digests with `timingSafeEqual`, the same approach as
+`checkBasicAuth`, and is never logged.
+
+- `GET /v1/models` returns `{"object":"list","data":[{"id":"stavrobot","object":"model"}]}`.
+- `POST /v1/chat/completions` reads the last message with role `user` from
+  `messages`. Its `content` may be a string or an array of parts; the text parts
+  are joined with newlines. The text is enqueued with
+  `enqueueMessage(text, "openai-api")`, with no sender (the agent sees
+  `Sender: openai-api`), and the request waits for
+  the reply. The response is a non-streaming `chat.completion` object that echoes
+  the request's `model` (or `stavrobot`).
+- `"stream": true` and a last user message with no text both return `400`.
+- When `[openaiApi]` is absent, both routes return `404`.
+
+Errors on these routes use the OpenAI error shape,
+`{"error": {"message", "type": "invalid_request_error"}}`.
+
+There is no streaming, no timeout fallback, and no de-duplication of repeated
+requests. The request holds the HTTP connection open for the whole agent turn.
 
 ---
 
@@ -736,6 +768,7 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
 | `"whatsapp"` | WhatsApp (Baileys) |
 | `"email"` | Email webhook |
 | `"pebble-index"` | Pebble Index ring webhook |
+| `"openai-api"` | OpenAI-compatible chat completions endpoint |
 | `"cron"` | Scheduler |
 | `"coder"` | Coder agent callback |
 | `"plugin:<name>/<tool>"` | Async plugin tool callback |
@@ -745,9 +778,13 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
 Internal sources (`cli`, `cron`, `coder`, `plugin:*`, `upload`) route to the main agent
 by default. Cron entries carry an explicit target agent (the entry's owner), so a fired
 entry goes to that agent instead. External sources (`signal`, `telegram`, `whatsapp`,
-`email`) go through allowlist + interlocutor lookup to determine the target agent. The
-Basic-authenticated `pebble-index` source routes directly to the main agent without those
-gates.
+`email`) go through allowlist + interlocutor lookup to determine the target agent. Any
+other source (such as `pebble-index`) routes directly to the main agent without those
+gates. Every message needs both a source and a sender, and a message missing either is
+dropped, with one exception: `openai-api` has no per-device identity, so it is let through
+without a sender. A senderless message is labelled with its source name, so the agent
+sees `Sender: openai-api`. `openai-api` is not in `GATED_SOURCES` or `INTERACTIVE_SOURCES`,
+so it never steers a running turn and never triggers a typing indicator.
 
 ---
 
@@ -793,6 +830,7 @@ uses a 3 s connection timeout to keep a slow typing request from delaying `/send
 |---|---|
 | `src/index.ts` | HTTP server, routing, auth middleware, all endpoint handlers |
 | `src/pebble-index.ts` | Pebble Index multipart ring webhook handler |
+| `src/openai-api.ts` | OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` handler |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |
 | `src/queue.ts` | Single-threaded message queue, routing, steering logic, retry |
 | `src/typing.ts` | Typing/presence indicator for the chat that triggered a turn |

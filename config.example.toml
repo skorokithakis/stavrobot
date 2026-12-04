@@ -206,3 +206,11 @@ model = "opus"
 # [embeddings]
 # apiKey = "your-openai-api-key-here"
 
+# OpenAI-compatible Chat Completions API. Lets any OpenAI client (for example
+# the Even Realities glasses through the Even App's custom agent) talk to the
+# bot at <publicHostname>/v1/chat/completions, using the token as the API key.
+# Only the last user message of each request is sent to the bot. Streaming is
+# not supported. Both routes return 404 while this section is absent.
+# [openaiApi]
+# token = "your-random-token"        # e.g. `openssl rand -hex 32`
+

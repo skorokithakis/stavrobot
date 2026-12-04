@@ -52,6 +52,7 @@ import { serveHomePage } from "./home.js";
 import { serveSharedStylesheet, serveFontFile } from "./assets.js";
 import { handleEmailWebhookRequest } from "./email.js";
 import { handlePebbleIndexWebhookRequest } from "./pebble-index.js";
+import { handleOpenAiApiRequest } from "./openai-api.js";
 import { initializeEmailTransport } from "./email-api.js";
 import { log } from "./log.js";
 
@@ -65,6 +66,15 @@ const CSP_HEADER_VALUE =
 
 export function isPublicRoute(method: string, pathname: string): boolean {
   if (method === "POST" && pathname === "/email/webhook") {
+    return true;
+  }
+  // The OpenAI-compatible routes are public because their clients (e.g. the Even
+  // glasses) cannot send Basic auth. The handler requires a bearer token from the
+  // [openaiApi] config section instead, and answers 404 when the section is absent.
+  if (method === "GET" && pathname === "/v1/models") {
+    return true;
+  }
+  if (method === "POST" && pathname === "/v1/chat/completions") {
     return true;
   }
   // Pages have per-row auth: the route handler checks is_public and enforces auth itself.
@@ -599,6 +609,11 @@ async function main(): Promise<void> {
       }
     } else if (request.method === "POST" && pathname === "/pebble-index/webhook") {
       handlePebbleIndexWebhookRequest(request, response);
+    } else if (
+      (request.method === "GET" && pathname === "/v1/models") ||
+      (request.method === "POST" && pathname === "/v1/chat/completions")
+    ) {
+      void handleOpenAiApiRequest(request, response, config.openaiApi?.token, pathname);
     } else if (request.method === "GET" && pathname === "/login") {
       serveLoginPage(response, config);
     } else if (request.method === "GET" && pathname === "/login/events") {

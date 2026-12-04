@@ -13,6 +13,7 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Use any model you want.** Local, OpenRouter, Anthropic/OpenAI. Whatever [Pi](https://pi.dev) supports, the bot can use.
 - **Signal/Telegram/WhatsApp/Email integration.** Two-way messaging, with formatting, attachments, etc.
 - **Pebble Index integration.** Ring recordings can be queued directly for the agent.
+- **OpenAI-compatible API.** Any Chat Completions client, such as the Even Realities glasses, can talk to the bot.
 - **Three-tier knowledge.** Remembers everything without blowing out its context.  Intelligently and transparently retrieves data from its memory.
 - **Low token usage.** Various optimizations have been made to be light on token usage. It even uses [TOON](https://github.com/toon-format/toon) internally.
 - **Plugins.** Install plugins and extend Stavrobot's capabilities by just giving it a git repo URL. Plugins are isolated from each other — each runs as a dedicated system user with no access to other plugins' files or configuration.
@@ -144,6 +145,27 @@ include `recordedAt` (epoch milliseconds) and `client`, and can include a `trans
 and an `audio/mp4` `audio` file. Audio recordings are queued for the agent as `.m4a`
 attachments.
 
+### OpenAI-compatible API
+
+Apps that speak the OpenAI Chat Completions API can talk to Stavrobot. All they
+need is a base URL, an API key, and a model name. The first such client is the
+Even Realities G2 glasses, through the custom agent in the Even App.
+
+1. Add an `[openaiApi]` section with a `token` to `config.toml` (see
+   `config.example.toml`) and restart the app.
+2. In the client, set the base URL to `<publicHostname>/v1`, the API key to the
+   token, and the model to any name.
+
+Only the last `user` message in each request reaches the bot, because the bot
+keeps its own conversation history. Streaming is not supported. A request waits
+for the bot's whole turn, which can take a while when it uses tools, so allow
+long timeouts in any reverse proxy in front of the app. See
+[OpenAI-compatible API](#openai-compatible-api-1) for the details.
+
+The token gives full access to the main agent and all of its tools, and it is
+sent on every request. Use an HTTPS URL for the base URL, or a private network
+such as Tailscale, and never a plain `http://` address over the internet.
+
 ### Running
 
 ```bash
@@ -261,6 +283,30 @@ Body is `multipart/form-data` with a `file` part (maximum 10 MB) and an optional
 
 Response: `200` with `{"message": "File uploaded successfully", "filename": "<stored name>"}`.
 Errors: `400` if the `file` part is missing, `413` if the file exceeds 10 MB.
+
+### OpenAI-compatible API
+
+These two routes are **public** and are authenticated with
+`Authorization: Bearer <[openaiApi].token>` instead of Basic auth. A missing or
+wrong token returns `401`. When the `[openaiApi]` section is absent from
+`config.toml`, both routes return `404`.
+
+- `GET /v1/models` returns
+  `{"object":"list","data":[{"id":"stavrobot","object":"model"}]}`.
+- `POST /v1/chat/completions` takes a Chat Completions request body (maximum
+  1 MB) and returns a non-streaming `chat.completion` response. The `model` of
+  the response is the `model` from the request, or `stavrobot` when omitted.
+
+For `POST /v1/chat/completions`, the `content` of the last message with role
+`user` may be a string or an array of content parts. Its text parts are joined
+with newlines and sent to the main agent as source `openai-api` with no sender,
+so the agent sees `Sender: openai-api`. Earlier messages in the request are
+ignored. The agent's reply becomes `choices[0].message.content`.
+
+Errors on this route use the OpenAI error shape,
+`{"error": {"message": "...", "type": "invalid_request_error"}}`: `400` for
+invalid JSON, `"stream": true`, or a request whose last user message has no
+text; `413` above 1 MB.
 
 ### Webhooks
 

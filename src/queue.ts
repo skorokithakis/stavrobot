@@ -171,8 +171,22 @@ async function resolveTargetAgent(
   }
 
   // External messages require both source and sender. Drop if either is missing.
-  if (source === undefined || sender === undefined) {
+  if (source === undefined) {
     return null;
+  }
+  // The OpenAI-compatible API has no per-device identity, so it never has a
+  // sender. It is the one source allowed through without one.
+  if (sender === undefined) {
+    if (source !== "openai-api") {
+      return null;
+    }
+    return {
+      agentId: mainAgentId,
+      senderIdentityId: undefined,
+      senderAgentId: undefined,
+      senderLabel: source,
+      isMainAgent: true,
+    };
   }
 
   // If the sender matches the owner's configured identities, route to main agent

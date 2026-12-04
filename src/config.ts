@@ -51,6 +51,10 @@ export interface EmailConfig {
   webhookSecret: string;
 }
 
+export interface OpenaiApiConfig {
+  token: string;
+}
+
 export interface OwnerConfig {
   name: string;
   signal?: string;
@@ -87,6 +91,7 @@ export interface Config {
   telegram?: TelegramConfig;
   whatsapp?: WhatsappConfig;
   email?: EmailConfig;
+  openaiApi?: OpenaiApiConfig;
   owner: OwnerConfig;
 }
 
@@ -147,6 +152,12 @@ export function parseConfig(content: string): Config {
 
   if (typeof config.password !== "string" || config.password.trim() === "") {
     throw new Error("Config must specify a password.");
+  }
+
+  // The error deliberately does not include the value, because a token that is
+  // not a string (or an empty one) would otherwise end up in logs.
+  if (config.openaiApi !== undefined && (typeof config.openaiApi.token !== "string" || config.openaiApi.token.trim() === "")) {
+    throw new Error("Config [openaiApi] section must specify a non-empty token.");
   }
 
   if (config.cacheRetention !== undefined && config.cacheRetention !== "short" && config.cacheRetention !== "long") {
