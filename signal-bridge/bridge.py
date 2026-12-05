@@ -692,9 +692,11 @@ def process_signal_event(
         if isinstance(mentions, list) and mentions:
             message_text = replace_mentions(message_text, mentions, account)
 
-    # A quote line would turn an attachment-only reply into a text message, which
-    # the queue steers (steering drops files), and it would hide a leading command
-    # from the queue's command match, which works on the trimmed text.
+    # An attachment-only reply gets no quote line, so the quote never becomes the
+    # whole message. This used to protect attachments from steering; the queue now
+    # never steers a message with attachments, so that reason no longer applies. A
+    # quote line would also hide a leading command from the queue's command match,
+    # which works on the trimmed text.
     quote = data_message.get("quote")
     if (
         isinstance(quote, dict)

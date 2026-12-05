@@ -77,9 +77,9 @@ mentions the bot by username or replies to one of the bot's messages.
 On Telegram, a message that replies to another gets a one-line
 `[In reply to <author>: "<quoted text>"]` prefix added to its text before it reaches the
 agent, except when the message has no text of its own or its text starts with `/`.
-Attachment-only replies stay textless so the attachment survives steering, and commands
-must keep their exact text. The quoted text has whitespace runs collapsed to one space
-and is truncated at 300 code points; the author reads `you` when the bot wrote the
+Attachment-only replies stay textless, and commands must keep their exact text. The
+quoted text has whitespace runs collapsed to one space and is truncated at 300 code
+points; the author reads `you` when the bot wrote the
 replied-to message and `unknown` when it cannot be resolved. A forum topic's
 topic-creation service message is not treated as a reply.
 
@@ -99,6 +99,9 @@ return earlier in `resolveTargetAgent`, so the flag does not affect them.
 
 Owner messages arriving while a turn is in progress are **steered** into the running
 turn via `Agent.steer()` rather than queued. Non-owner messages are always queued.
+A message with one or more attachments is never steered, because a steered message
+carries text only and the files would be lost. It is queued and runs as its own turn
+with its attachments, even when its sender would otherwise qualify for steering.
 
 The queue is a plain in-memory array (`queue: QueueEntry[]`) with a single `processing`
 boolean flag. It is strictly single-threaded — only one `handlePrompt` call runs at a
@@ -879,9 +882,8 @@ the bot's own mention becomes `@you`. When `dataMessage.quote.text` is non-empty
 of whitespace collapsed to one space, the result trimmed, and the quote cut at 300 code
 points with an ellipsis; `<author>` is `you` when the bot wrote the quoted message and
 `unknown` when no author field is present. The line is not added to a message with no text
-of its own, because the queue would steer the synthesized text and drop the attachment,
-nor to a message whose own text starts with `/`, so commands still match. Message text and
-the agent response are logged by length only.
+of its own, nor to a message whose own text starts with `/`, so commands still match.
+Message text and the agent response are logged by length only.
 
 Outbound: `POST /send` accepts `{ recipient, message?, attachment?, attachmentFilename? }`.
 A recipient that is an E.164 phone number (`+` followed by digits) or a UUID is addressed

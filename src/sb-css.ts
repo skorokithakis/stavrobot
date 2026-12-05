@@ -420,7 +420,9 @@ html,body{margin:0;padding:0}
 .sb-dialog{background:var(--surface);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden}
 
 /* ---------- Chat ---------- */
-.sb-chat{display:flex;flex-direction:column;min-height:0}
+.sb-chat{display:flex;flex-direction:column;min-height:0;position:relative}
+/* Shown while a file is dragged over the card; the dashed frame is the drop target. */
+.sb-chat.is-dragging::after{content:"Drop files to attach";position:absolute;inset:0;z-index:1;display:flex;align-items:center;justify-content:center;border:2px dashed var(--accent);border-radius:12px;background:color-mix(in srgb,var(--surface) 88%,transparent);font-size:15px;font-weight:500;color:var(--text);pointer-events:none}
 .sb-chat-log{flex:1;min-height:0;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:18px}
 .sb-msg{display:flex;flex-direction:column;gap:4px;max-width:78%}
 .sb-msg-meta{font-size:12px;color:var(--muted);display:flex;gap:8px;align-items:baseline}
@@ -438,7 +440,17 @@ html,body{margin:0;padding:0}
 @keyframes sb-blink{0%,80%,100%{opacity:.25}40%{opacity:1}}
 .sb-composer{display:flex;align-items:flex-end;gap:8px;padding:12px 16px;border-top:1px solid var(--border)}
 .sb-composer textarea{min-height:44px;max-height:160px;height:44px;padding:11px 12px;resize:none;overflow-y:auto;line-height:1.45}
-.sb-composer-hint{font-size:12px;color:var(--faint);padding:0 16px 10px}
+.sb-composer-hint{font-size:12px;color:var(--faint);padding:0 16px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.sb-composer-hint .sb-feedback{font-size:12px;font-weight:400}
+/* Pending attachments sit between the log and the composer; sent messages reuse the row for their filename chips. */
+.sb-chat-files{display:flex;flex-wrap:wrap;gap:6px;padding:12px 16px 0}
+/* In a message the row is capped to the message width, otherwise a long filename would push the chips out of the chat log. */
+.sb-msg .sb-chat-files{max-width:100%;padding:6px 0 0;justify-content:flex-end}
+.sb-chat-file{max-width:100%;height:26px;padding:0 4px 0 8px;gap:6px;color:var(--text)}
+.sb-chat-file-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sb-chat-file-remove{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--muted);font:400 14px/1 'IBM Plex Sans',sans-serif;cursor:pointer;flex:none}
+.sb-chat-file-remove:hover{background:var(--danger-hover-bg);color:var(--danger)}
+.sb-chat-file-remove:focus-visible{outline-offset:0}
 /* Markdown inside bot messages */
 .sb-md > :first-child{margin-top:0}.sb-md > :last-child{margin-bottom:0}
 .sb-md p{margin:0 0 10px}

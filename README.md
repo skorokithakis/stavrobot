@@ -398,7 +398,9 @@ These proxy to the plugin runner. Bodies are JSON.
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
 `/settings/plugins`, `/settings/allowlist`, and `/signal/captcha` serve the HTML pages that
-use the endpoints above. `/plugins` redirects to `/settings/plugins`.
+use the endpoints above. `/plugins` redirects to `/settings/plugins`. The web chat on the
+overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
+10 MB limit per file and an 18 MB limit per message.
 
 All pages share a shell (`src/shell.ts`) and a single stylesheet, served at
 `GET /assets/sb.css`, with self-hosted IBM Plex fonts under `GET /assets/fonts/`. Both

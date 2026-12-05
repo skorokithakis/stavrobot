@@ -102,7 +102,7 @@ function renderStatisticsCard(stats: MessageStats): string {
 }
 
 function renderChatCard(): string {
-  return `<section class="sb-card sb-chat" aria-label="Chat with Stavrobot">
+  return `<section class="sb-card sb-chat" id="chat-card" aria-label="Chat with Stavrobot">
     <div class="sb-card-h"><h2 class="sb-h2">Chat</h2><span class="sb-small sb-muted">Talks to the main agent</span></div>
     <div class="sb-chat-log" id="chat-log" role="log" aria-live="polite">
       <div class="sb-state" id="chat-empty" style="margin: auto">
@@ -111,12 +111,15 @@ function renderChatCard(): string {
         <p>Send a message to talk to the main agent.</p>
       </div>
     </div>
+    <div class="sb-chat-files" id="chat-files" hidden></div>
     <div class="sb-composer">
       <label for="chat-input" class="sb-sr">Message</label>
       <textarea id="chat-input" class="sb-input" placeholder="Message Stavrobot" rows="1"></textarea>
+      <button id="chat-attach" class="sb-btn sb-btn-ghost sb-btn-icon sb-btn-lg" type="button" aria-label="Attach files"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"></path></svg></button>
       <button id="chat-send" class="sb-btn sb-btn-primary sb-btn-icon sb-btn-lg" type="button" aria-label="Send"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12 20 4l-6 16-3-7z"></path></svg></button>
     </div>
-    <div class="sb-composer-hint">Enter to send, Shift+Enter for a new line</div>
+    <div class="sb-composer-hint"><span>Enter to send, Shift+Enter for a new line</span><span class="sb-feedback is-error" id="chat-file-error" role="alert" hidden></span></div>
+    <input type="file" id="chat-file-input" multiple hidden>
   </section>`;
 }
 
@@ -127,7 +130,23 @@ function renderChatScript(): string {
       var empty = document.getElementById("chat-empty");
       var input = document.getElementById("chat-input");
       var send = document.getElementById("chat-send");
+      var card = document.getElementById("chat-card");
+      var attach = document.getElementById("chat-attach");
+      var fileInput = document.getElementById("chat-file-input");
+      var fileList = document.getElementById("chat-files");
+      var fileError = document.getElementById("chat-file-error");
+      var files = [];
       var pending = false;
+
+      // The server accepts 10 MB per decoded file and a 25 MB request body. Base64
+      // makes the payload a third larger, so the total is capped below what the body
+      // limit would suggest. The server only skips oversized files after logging them,
+      // which would look to the user like the bot ignored the file, so the limits are
+      // enforced here as well.
+      var MAX_FILE_BYTES = 10 * 1024 * 1024;
+      var MAX_TOTAL_BYTES = 18 * 1024 * 1024;
+      var MAX_BODY_BYTES = 25 * 1024 * 1024;
+      var FALLBACK_MIME_TYPE = "application/octet-stream";
 
       var SEND_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12 20 4l-6 16-3-7z"></path></svg>';
       var ERROR_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 8v5M12 16v.5"></path></svg>';
@@ -172,15 +191,44 @@ function renderChatScript(): string {
         return meta;
       }
 
-      function appendUserMessage(text) {
+      function makeFileChip(name, onRemove) {
+        var chip = document.createElement("span");
+        chip.className = "sb-badge sb-chat-file";
+        var label = document.createElement("span");
+        label.className = "sb-chat-file-name";
+        label.textContent = name;
+        chip.appendChild(label);
+        if (onRemove) {
+          var remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "sb-chat-file-remove";
+          remove.setAttribute("aria-label", "Remove " + name);
+          remove.textContent = "×";
+          remove.addEventListener("click", onRemove);
+          chip.appendChild(remove);
+        }
+        return chip;
+      }
+
+      function appendUserMessage(text, attachments) {
         hideEmpty();
         var wrapper = document.createElement("div");
         wrapper.className = "sb-msg sb-msg-user";
         wrapper.appendChild(makeMeta("You", formatTime(new Date())));
-        var bubble = document.createElement("div");
-        bubble.className = "sb-bubble";
-        bubble.textContent = text;
-        wrapper.appendChild(bubble);
+        if (text) {
+          var bubble = document.createElement("div");
+          bubble.className = "sb-bubble";
+          bubble.textContent = text;
+          wrapper.appendChild(bubble);
+        }
+        if (attachments.length > 0) {
+          var sentFiles = document.createElement("div");
+          sentFiles.className = "sb-chat-files";
+          attachments.forEach(function (entry) {
+            sentFiles.appendChild(makeFileChip(entry.name, null));
+          });
+          wrapper.appendChild(sentFiles);
+        }
         log.appendChild(wrapper);
         scrollToBottom();
       }
@@ -202,7 +250,7 @@ function renderChatScript(): string {
         scrollToBottom();
       }
 
-      function appendErrorMessage(message, failedText) {
+      function appendErrorMessage(message, failedText, failedFiles) {
         hideEmpty();
         var wrapper = document.createElement("div");
         wrapper.className = "sb-msg sb-msg-bot sb-msg-error";
@@ -223,9 +271,7 @@ function renderChatScript(): string {
         again.style.margin = "4px 0 0 -12px";
         again.textContent = "Send again";
         again.addEventListener("click", function () {
-          if (failedText) {
-            void sendMessage(failedText, false);
-          }
+          void sendMessage(failedText, false, failedFiles);
         });
         body.appendChild(title);
         body.appendChild(detail);
@@ -268,6 +314,7 @@ function renderChatScript(): string {
       function setPending(value) {
         pending = value;
         input.disabled = value;
+        attach.disabled = value;
         if (value) {
           input.placeholder = "Waiting for the reply...";
           send.classList.add("is-loading");
@@ -283,31 +330,194 @@ function renderChatScript(): string {
         }
       }
 
-      async function sendMessage(text, appendUser) {
+      function renderFiles() {
+        fileList.textContent = "";
+        files.forEach(function (entry, index) {
+          fileList.appendChild(makeFileChip(entry.name, function () {
+            files.splice(index, 1);
+            renderFiles();
+          }));
+        });
+        fileList.hidden = files.length === 0;
+      }
+
+      function showFileError(message) {
+        fileError.textContent = message;
+        fileError.hidden = message === "";
+      }
+
+      function addFiles(selection) {
+        if (pending) {
+          return;
+        }
+        var rejected = [];
+        var total = 0;
+        files.forEach(function (entry) {
+          total += entry.size;
+        });
+        Array.prototype.forEach.call(selection, function (file) {
+          // Browsers give pasted images an empty name, so one is derived from the type.
+          var name = file.name || "pasted-" + (file.type || "file").replace("/", ".");
+          if (file.size > MAX_FILE_BYTES || total + file.size > MAX_TOTAL_BYTES) {
+            rejected.push(name);
+            return;
+          }
+          total += file.size;
+          files.push({ file: file, name: name, type: file.type, size: file.size });
+        });
+        renderFiles();
+        showFileError(rejected.length > 0
+          ? "Cannot attach " + rejected.join(", ") + ". Each file can be up to 10 MB and one message up to 18 MB in total."
+          : "");
+        input.focus();
+      }
+
+      function readBase64(file) {
+        return new Promise(function (resolve, reject) {
+          var reader = new FileReader();
+          reader.onload = function () {
+            resolve(String(reader.result).split(",")[1]);
+          };
+          reader.onerror = function () {
+            reject(reader.error || new Error("Could not read " + file.name));
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      function clearComposer() {
+        files = [];
+        renderFiles();
+        showFileError("");
+        input.value = "";
+        input.style.height = "";
+      }
+
+      function setDragging(value) {
+        card.classList.toggle("is-dragging", value);
+      }
+
+      function carriesFiles(event) {
+        return Array.prototype.indexOf.call(event.dataTransfer.types, "Files") !== -1;
+      }
+
+      // Left alone, the browser opens a file dropped outside the chat card in place of
+      // the page, which loses the conversation on screen. Only drags that carry files
+      // are cancelled, because cancelling text drags would stop text being dragged
+      // into the composer.
+      ["dragover", "drop"].forEach(function (type) {
+        document.addEventListener(type, function (event) {
+          if (carriesFiles(event)) {
+            event.preventDefault();
+          }
+        });
+      });
+
+      // dragenter and dragleave fire once per child element crossed, so counting the
+      // entries is the only way to know when the pointer has actually left the card.
+      var dragDepth = 0;
+
+      // Drops are ignored while a reply is pending, so the drop target is not offered then.
+      // Text drags are ignored here so selected text can still be dropped into the
+      // composer; the document handlers above already cancel the default for file drags.
+      card.addEventListener("dragenter", function (event) {
+        if (!carriesFiles(event)) {
+          return;
+        }
+        dragDepth += 1;
+        setDragging(!pending);
+      });
+      card.addEventListener("dragleave", function (event) {
+        if (!carriesFiles(event)) {
+          return;
+        }
+        dragDepth -= 1;
+        if (dragDepth === 0) {
+          setDragging(false);
+        }
+      });
+      card.addEventListener("drop", function (event) {
+        if (!carriesFiles(event)) {
+          return;
+        }
+        dragDepth = 0;
+        setDragging(false);
+        addFiles(event.dataTransfer.files);
+      });
+
+      fileInput.addEventListener("change", function () {
+        addFiles(fileInput.files);
+        // Clearing the selection lets picking the same file again raise a change event.
+        fileInput.value = "";
+      });
+
+      attach.addEventListener("click", function () {
+        fileInput.click();
+      });
+
+      input.addEventListener("paste", function (event) {
+        var pasted = event.clipboardData.files;
+        if (pasted.length === 0) {
+          return;
+        }
+        event.preventDefault();
+        addFiles(pasted);
+      });
+
+      async function sendMessage(text, appendUser, retryFiles) {
         if (pending) {
           return;
         }
         var trimmed = text.trim();
-        if (!trimmed) {
+        // A retry passes the files of the failed message, otherwise the composer's own
+        // pending files are sent.
+        var outgoing = retryFiles || files;
+        if (!trimmed && outgoing.length === 0) {
           return;
         }
-        if (appendUser) {
-          appendUserMessage(trimmed);
-        }
-        input.value = "";
-        input.style.height = "";
-        showTyping();
+        // The request body is built before anything is cleared or shown in the log,
+        // because the server refuses bodies over 25 MB and the attachment limits alone
+        // cannot account for a long message. The user keeps the draft to edit instead
+        // of losing it to a failed send. Pending is set first so a second click during
+        // the file read cannot start a duplicate send.
         setPending(true);
         try {
+          var payload = {};
+          if (trimmed) {
+            payload.message = trimmed;
+          }
+          if (outgoing.length > 0) {
+            payload.files = await Promise.all(outgoing.map(async function (entry) {
+              return {
+                data: await readBase64(entry.file),
+                filename: entry.name,
+                mimeType: entry.type || FALLBACK_MIME_TYPE,
+              };
+            }));
+          }
+          var body = JSON.stringify(payload);
+          if (new Blob([body]).size > MAX_BODY_BYTES) {
+            showFileError("This message is too large to send. Remove a file or shorten the text, then try again.");
+            return;
+          }
+          if (appendUser) {
+            appendUserMessage(trimmed, outgoing);
+          }
+          // A retry must not wipe the text and files the user has drafted since the
+          // failed attempt, so only a send from the composer clears the composer.
+          if (!retryFiles) {
+            clearComposer();
+          }
+          showTyping();
           var response = await fetch("/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             credentials: "same-origin",
-            body: JSON.stringify({ message: trimmed }),
+            body: body,
           });
           hideTyping();
           if (!response.ok) {
-            appendErrorMessage("Server returned " + response.status, trimmed);
+            appendErrorMessage("Server returned " + response.status, trimmed, outgoing);
             return;
           }
           var data = await response.json();
@@ -315,7 +525,7 @@ function renderChatScript(): string {
           appendBotMessage(responseText);
         } catch (error) {
           hideTyping();
-          appendErrorMessage(error && error.message ? error.message : String(error), trimmed);
+          appendErrorMessage(error && error.message ? error.message : String(error), trimmed, outgoing);
         } finally {
           setPending(false);
           input.focus();

@@ -439,7 +439,11 @@ export function enqueueMessage(
     return Promise.resolve("Aborted.");
   }
 
-  if (processing && message !== undefined && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
+  // A steered message carries text only, so a message with attachments must take
+  // the queue path, where handlePrompt receives the attachments, instead of being
+  // injected into the running turn and losing its files.
+  const hasAttachments = attachments !== undefined && attachments.length > 0;
+  if (processing && message !== undefined && !hasAttachments && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
     const formatted = formatUserMessage(message, source, "owner");
     const agentMessage: AgentMessage = {
       role: "user",

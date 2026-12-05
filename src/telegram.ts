@@ -573,9 +573,11 @@ export async function handleTelegramUpdate(
 
   const replyQuote = isReply ? buildReplyQuote(replyTo, bot.id) : undefined;
   const messageText = formattedText ?? formattedCaption;
-  // A reply with no text of its own must stay textless: steering carries text only, so a
-  // quote-only text would make an attachment-only owner message lose its file. Commands
-  // are matched on the trimmed text, so a quote in front would turn "/stop" into a prompt.
+  // A reply with no text of its own stays textless, so the quote never becomes the whole
+  // message. This used to protect attachments from steering, which carries text only; the
+  // queue now never steers a message with attachments, so that reason no longer applies.
+  // Commands are matched on the trimmed text, so a quote in front would turn "/stop" into
+  // a prompt.
   const shouldQuote =
     replyQuote !== undefined && messageText !== undefined && !messageText.trimStart().startsWith("/");
   const agentText = shouldQuote ? `${replyQuote}\n${messageText}` : messageText;

@@ -811,6 +811,43 @@ describe("steering", () => {
     await promptPromise;
   });
 
+  it("queues an owner message with attachments instead of steering it", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    // The first turn hangs until the test releases it, so the attachment message is
+    // guaranteed to arrive while that turn is still running.
+    let releaseFirstTurn: () => void = () => undefined;
+    mockHandlePrompt.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          releaseFirstTurn = () => resolve("first done");
+        }),
+    );
+    mockHandlePrompt.mockResolvedValue("attachment done");
+
+    const attachment = { storedPath: "/tmp/stavrobot-temp/upload-abc.jpg", originalFilename: "photo.jpg", mimeType: "image/jpeg", size: 1024 };
+    const firstTurn = enqueueMessage("first message", "signal", "+1234567890");
+    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledOnce());
+
+    // Text, owner sender, interactive source, owner turn running: everything steering needs.
+    const attachmentTurn = enqueueMessage("look at this", "signal", "+1234567890", [attachment]);
+
+    // Release in a finally so a failing assertion doesn't leave the turn hanging
+    // and the queue stuck for every later test.
+    try {
+      expect(mockSteer).not.toHaveBeenCalled();
+      expect(mockHandlePrompt).toHaveBeenCalledOnce();
+    } finally {
+      releaseFirstTurn();
+    }
+    expect(await firstTurn).toBe("first done");
+    expect(await attachmentTurn).toBe("attachment done");
+
+    // The attachment message ran as its own turn and kept its attachment.
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[1][2]).toBe("look at this");
+    expect(mockHandlePrompt.mock.calls[1][6]).toEqual([attachment]);
+  });
+
   it("does not steer when the sender is not the owner on an interactive source", async () => {
     // mockIsOwnerIdentity returns false by default from beforeEach.
     mockIsInAllowlist.mockReturnValue(true);
