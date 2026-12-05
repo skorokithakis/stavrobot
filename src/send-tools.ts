@@ -4,6 +4,7 @@ import pg from "pg";
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { Config } from "./config.js";
+import { CHANNEL_BEHAVIOUR } from "./channels.js";
 import { isInAllowlist } from "./allowlist.js";
 import { resolveRecipient, resolveInterlocutorByName, getMainAgentId } from "./database.js";
 import { convertMarkdownToTelegramHtml } from "./telegram.js";
@@ -137,8 +138,9 @@ export async function readAndConsumeAttachment(
 }
 
 export function createSendSignalMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.signal.sendToolName;
   return {
-    name: "send_signal_message",
+    name: toolName,
     label: "Send Signal message",
     description: "Send a message via Signal to a display name, phone number, UUID, or group ID. Can send text, a file attachment (from manage_files or a plugin tool), or both.",
     parameters: Type.Object({
@@ -164,13 +166,13 @@ export function createSendSignalMessageTool(pool: pg.Pool, config: Config): Agen
         return toolError("Error: at least one of message or attachmentPath must be provided.");
       }
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "signal", "Signal", "phone number", "send_signal_message");
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "signal", "Signal", "phone number", toolName);
       if ("content" in resolution) {
         return resolution;
       }
       const recipient = resolution.recipient;
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "signal", "send_signal_message");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "signal", toolName);
       if (scopeError !== null) {
         return scopeError;
       }
@@ -258,8 +260,9 @@ export function createSendSignalMessageTool(pool: pg.Pool, config: Config): Agen
 }
 
 export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.telegram.sendToolName;
   return {
-    name: "send_telegram_message",
+    name: toolName,
     label: "Send Telegram message",
     description: "Send a message via Telegram to a display name or chat ID. Can send text, a file attachment (image, audio, or any other file), or both.",
     parameters: Type.Object({
@@ -289,13 +292,13 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
         return toolError("Error: Telegram is not configured.");
       }
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "telegram", "Telegram", "chat ID", "send_telegram_message");
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "telegram", "Telegram", "chat ID", toolName);
       if ("content" in resolution) {
         return resolution;
       }
       const recipient = resolution.recipient;
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "telegram", "send_telegram_message");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "telegram", toolName);
       if (scopeError !== null) {
         return scopeError;
       }
@@ -380,8 +383,9 @@ export function createSendTelegramMessageTool(pool: pg.Pool, config: Config): Ag
 }
 
 export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.whatsapp.sendToolName;
   return {
-    name: "send_whatsapp_message",
+    name: toolName,
     label: "Send WhatsApp message",
     description: "Send a message via WhatsApp to a display name or phone number in E.164 format. Can send text, a file attachment (image, audio, video, or any other file), or both.",
     parameters: Type.Object({
@@ -407,13 +411,13 @@ export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): Ag
         return toolError("Error: at least one of message or attachmentPath must be provided.");
       }
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "whatsapp", "WhatsApp", "phone number", "send_whatsapp_message");
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "whatsapp", "WhatsApp", "phone number", toolName);
       if ("content" in resolution) {
         return resolution;
       }
       const recipient = resolution.recipient;
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "whatsapp", "send_whatsapp_message");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "whatsapp", toolName);
       if (scopeError !== null) {
         return scopeError;
       }
@@ -487,8 +491,9 @@ export function createSendWhatsappMessageTool(pool: pg.Pool, config: Config): Ag
 }
 
 export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.email.sendToolName;
   return {
-    name: "send_email",
+    name: toolName,
     label: "Send email",
     description: "Send an email to a display name or email address. The body is plain text; a file attachment is optional.",
     parameters: Type.Object({
@@ -513,7 +518,7 @@ export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
       const message = raw.message.trim();
       const attachmentPath = raw.attachmentPath?.trim() || undefined;
 
-      const resolution = await resolveOutboundRecipient(pool, recipientInput, "email", "email", "email address", "send_email", (s) => s.toLowerCase());
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "email", "email", "email address", toolName, (s) => s.toLowerCase());
       if ("content" in resolution) {
         return resolution;
       }
@@ -522,7 +527,7 @@ export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
       // case-insensitive, and the allowlist stores them lowercased.
       const recipient = resolution.recipient.toLowerCase();
 
-      const scopeError = await checkSubagentRecipientScope(pool, recipient, "email", "send_email");
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "email", toolName);
       if (scopeError !== null) {
         return scopeError;
       }

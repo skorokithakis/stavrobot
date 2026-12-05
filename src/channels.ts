@@ -26,8 +26,9 @@ export interface ChannelBehaviour {
   // Whether the [owner] section of config.toml has a field for the owner's
   // identity on this channel, which seedOwner reads.
   ownerIdentityInConfig: boolean;
-  // The name of the tool that sends a message on this channel. A call to it, to
-  // any recipient, counts as a reply for the subagent nudge.
+  // The name of the tool that sends a message on this channel. The tool in
+  // src/send-tools.ts takes its name from this field, so the two cannot differ.
+  // A call to it, to any recipient, counts as a reply for the subagent nudge.
   sendToolName: string;
 }
 

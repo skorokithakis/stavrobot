@@ -874,7 +874,8 @@ in the `CHANNEL_BEHAVIOUR` table, and every behaviour is a required field of tha
 (`gated`, `ownerMessagesSteer`, `reportsMentions`, `nudgesSilentSubagent`, `autoSearch`,
 `ownerIdentityInConfig`, `sendToolName`), so a channel added without one of them does not
 compile. The file imports nothing from the project, so any module can read it without an
-import cycle.
+import cycle. Each send tool in `src/send-tools.ts` takes its name from `sendToolName`, so
+the name that the nudge looks for cannot differ from the name of the real tool.
 
 Code that branches on a channel reads the table through `getChannel(source)?.<field>`, or
 `toChannelName(source)` when it needs the channel name itself. A source string comes from

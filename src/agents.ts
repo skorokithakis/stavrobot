@@ -11,6 +11,9 @@ import { encodeToToon } from "./toon.js";
 import { log } from "./log.js";
 import { toolError, toolSuccess } from "./tool-result.js";
 
+// The send tool names are written out here instead of being read from the channel
+// table in channels.ts. This is a permission list, so a new channel's send tool
+// must become available to subagents by a deliberate edit, not automatically.
 const SUBAGENT_TOOL_ALLOWLIST = new Set([
   "send_signal_message",
   "send_telegram_message",
