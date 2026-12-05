@@ -59,6 +59,9 @@ function createTypingChannel(
     case "email":
       // Email has no typing indicator.
       return undefined;
+    case "bot":
+      // Another bot has no use for a typing indicator.
+      return undefined;
   }
   // Compile-time only: this line fails to compile when a channel is added to the
   // channel table without a case above. It is deliberately not a throw, because

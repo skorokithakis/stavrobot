@@ -353,6 +353,16 @@ describe("isPublicRoute — page mutations", () => {
     expect(isPublicRoute("POST", "/v1/models")).toBe(false);
     expect(isPublicRoute("GET", "/v1/chat/completions")).toBe(false);
   });
+
+  it("makes only the two POST bot routes public, because they verify the peer themselves", () => {
+    expect(isPublicRoute("POST", "/bot/message")).toBe(true);
+    expect(isPublicRoute("POST", "/bot/verify")).toBe(true);
+    expect(isPublicRoute("GET", "/bot/message")).toBe(false);
+    expect(isPublicRoute("GET", "/bot/verify")).toBe(false);
+    expect(isPublicRoute("PUT", "/bot/verify")).toBe(false);
+    expect(isPublicRoute("POST", "/bot")).toBe(false);
+    expect(isPublicRoute("POST", "/bot/message/extra")).toBe(false);
+  });
 });
 
 describe("checkBasicAuth", () => {

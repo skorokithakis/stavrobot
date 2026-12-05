@@ -7,6 +7,7 @@ export interface Allowlist {
   telegram: (number | string)[];
   whatsapp: string[];
   email: string[];
+  bot: string[];
   notes: Record<string, string>;
 }
 
@@ -53,7 +54,7 @@ export function getRejectedSenders(): RejectedSender[] {
   return rejectedSenders.map((entry) => ({ ...entry }));
 }
 
-let currentAllowlist: Allowlist = { signal: [], telegram: [], whatsapp: [], email: [], notes: {} };
+let currentAllowlist: Allowlist = { signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} };
 
 function validateAllowlist(value: unknown): Allowlist {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -80,6 +81,14 @@ function validateAllowlist(value: unknown): Allowlist {
   if (!Array.isArray(email) || !email.every((item) => typeof item === "string")) {
     throw new Error("allowlist.json: 'email' must be an array of strings");
   }
+  // The bot field is optional for the same backward-compat reason as whatsapp.
+  // Entries are only checked to be strings here; the settings API is what
+  // enforces that they are canonical host names, so a hand-edited file cannot
+  // make the app refuse to start.
+  const bot = obj.bot ?? [];
+  if (!Array.isArray(bot) || !bot.every((item) => typeof item === "string")) {
+    throw new Error("allowlist.json: 'bot' must be an array of strings");
+  }
   // The notes field is optional for the same backward-compat reason as whatsapp.
   const notes = obj.notes ?? {};
   if (typeof notes !== "object" || notes === null || Array.isArray(notes)) {
@@ -94,6 +103,7 @@ function validateAllowlist(value: unknown): Allowlist {
     telegram: obj.telegram as (number | string)[],
     whatsapp: whatsapp as string[],
     email: email as string[],
+    bot: bot as string[],
     notes: notesObj as Record<string, string>,
   };
 }
@@ -115,7 +125,7 @@ export function loadAllowlist(config: Config): Allowlist {
       );
     }
 
-    currentAllowlist = { signal: migratedSignal, telegram: migratedTelegram, whatsapp: [], email: [], notes: {} };
+    currentAllowlist = { signal: migratedSignal, telegram: migratedTelegram, whatsapp: [], email: [], bot: [], notes: {} };
     saveAllowlist(currentAllowlist);
   }
 
@@ -168,6 +178,7 @@ export function getAllowlist(): Allowlist {
     telegram: [...currentAllowlist.telegram],
     whatsapp: [...currentAllowlist.whatsapp],
     email: [...currentAllowlist.email],
+    bot: [...currentAllowlist.bot],
     notes: { ...currentAllowlist.notes },
   };
 }
@@ -184,6 +195,31 @@ export function matchesEmailEntry(senderEmail: string, pattern: string): boolean
   const regexSource = escaped.replace(/\\\*/g, "[^@]*");
   const regex = new RegExp(`^${regexSource}$`, "i");
   return regex.test(senderEmail);
+}
+
+// A bot entry is stored exactly as the URL parser would report it, so that one
+// host can only ever be spelled one way. Comparing against `host` rejects a
+// scheme, a path and user info, because none of them survive as part of the
+// host, and it rejects upper case, a default port and a non-ASCII host name,
+// because the parser normalises those and the result then differs from the
+// input. The settings API refuses to save a non-canonical entry; the match in
+// isInAllowlist checks the same rule, because a hand-edited allowlist file can
+// still hold one.
+export function isCanonicalBotHost(value: string): boolean {
+  // The URL parser accepts "*" and "*.example.com" as host names, so the
+  // comparison alone would let them through. They are rejected explicitly:
+  // a bot entry containing a "*" would be stored as a literal that matches
+  // nothing, while the owner who typed it expects a wildcard.
+  if (value.includes("*")) {
+    return false;
+  }
+  try {
+    return new URL(`https://${value}`).host === value;
+  } catch {
+    // The URL parser throws on input that has no valid host, such as a host
+    // containing a space, so that case is a rejection like any other.
+    return false;
+  }
 }
 
 export function isInAllowlist(service: string, identifier: string): boolean {
@@ -211,6 +247,16 @@ export function isInAllowlist(service: string, identifier: string): boolean {
   }
   if (service === "email") {
     return currentAllowlist.email.some((entry) => matchesEmailEntry(identifier, entry));
+  }
+
+  // Bots are matched on the exact host name only. Unlike the other services
+  // there is no "*" entry, because allowing every Stavrobot instance to talk to
+  // this one would defeat the purpose of the list. A non-canonical entry never
+  // matches: the bot route builds a URL from the matched string, so an entry
+  // with a path in it would send the call-back somewhere other than the
+  // bot routes.
+  if (service === "bot") {
+    return isCanonicalBotHost(identifier) && currentAllowlist.bot.includes(identifier);
   }
   return false;
 }

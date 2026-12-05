@@ -12,6 +12,7 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Light.** Doesn't run one container per component. Plugins all run in a single container, separated by Unix permissions.
 - **Use any model you want.** Local, OpenRouter, Anthropic/OpenAI. Whatever [Pi](https://pi.dev) supports, the bot can use.
 - **Signal/Telegram/WhatsApp/Email integration.** Two-way messaging, with formatting, attachments, etc.
+- **Bot-to-bot messaging.** Two Stavrobot instances can exchange text messages over HTTPS, so your bot can talk to someone else's bot on your behalf.
 - **Pebble Index integration.** Ring recordings can be queued directly for the agent.
 - **OpenAI-compatible API.** Any Chat Completions client, such as the Even Realities glasses, can talk to the bot.
 - **Three-tier knowledge.** Remembers everything without blowing out its context.  Intelligently and transparently retrieves data from its memory.
@@ -213,7 +214,7 @@ Request body is a JSON object (maximum 25 MB) with these fields. At least one of
 | `message` | string | The text to send to the agent. |
 | `async` | boolean | Optional. Set to the literal `true` to receive `202` with `{"accepted":true}` after submission instead of waiting for the reply. Omit it or set it to `false` to wait normally. Other values are rejected. |
 | `source` | string | The channel the message came from. Controls routing (see below) and is shown to the agent alongside the message. Omit it for direct calls; the agent then sees `cli`. |
-| `sender` | string | Who sent the message within that channel: an E.164 phone number for `signal` and `whatsapp`, a chat ID for `telegram`, an email address for `email`. For a group chat this is the group ID. Shown to the agent. |
+| `sender` | string | Who sent the message within that channel: an E.164 phone number for `signal` and `whatsapp`, a chat ID for `telegram`, an email address for `email`, a host name for `bot`. For a group chat this is the group ID. Shown to the agent. |
 | `participant` | object | Optional. `{ "id": "...", "name": "..." }` for the individual who sent a group message. Added to the agent's view as a `Participant` line and marked `[owner]` when `id` matches one of your identities. Ignored if malformed. |
 | `senderLabel` | string | Optional. A human-readable platform label for the sender (e.g. a group name). Used to annotate dropped senders in the "Recently rejected" list on `/settings`. |
 | `files` | array | Files sent inline. Each entry is `{ "data": "<base64>", "filename": "...", "mimeType": "..." }`. Files larger than 10 MB after decoding are skipped with a warning in the logs. Use this from outside the app container. |
@@ -224,10 +225,11 @@ Routing by `source`:
 - Absent, or one of `cli`, `cron`, `coder`, `upload`, or `plugin:<name>`: goes to the
   main agent as a message from you. Separately, the scheduler enqueues fired cron entries
   directly to the entry's current owner agent.
-- `signal`, `telegram`, `whatsapp`, `email`: `sender` is required. If it matches one of
+- `signal`, `telegram`, `whatsapp`, `email`, `bot`: `sender` is required. If it matches one of
   your identities in `[owner]`, the message goes to the main agent. Otherwise the sender
   must be in the allowlist and be assigned to an agent as an interlocutor; if not, the
-  message is dropped.
+  message is dropped. A `bot` sender is the host name of the other Stavrobot, and `[owner]`
+  never holds an identity for it, so it is always an interlocutor.
 - Anything else: goes to the main agent with the source name shown to the agent. No
   allowlist check.
 
@@ -324,6 +326,24 @@ These accept inbound messages from external services. Each has its own authentic
   field or an `audio` file part (`audio/mp4`, maximum 25 MB). Responds `200 {"ok": true}`
   immediately and queues the recording for the agent in the background.
 
+### Bot messages
+
+These two routes are **public** and carry messages between two Stavrobot instances. The
+other instance is called the peer. `POST /bot/message` answers `404` unless
+`publicHostname` is an `https` URL. See [Talking to other bots](#talking-to-other-bots) for the setup, and
+`ARCHITECTURE.md` for the full protocol.
+
+- `POST /bot/message` (**public**). A peer sends `{"from": "<its host name>", "to":
+  "<your host name>", "token": "<random string>", "message": "<text>"}`. Your bot checks
+  that `from` is in the `bot` allowlist, then proves that the sender really runs at that
+  host by calling it back at `POST /bot/verify`. On success it answers
+  `202 {"accepted": true}` and queues the text for the agent. The reply is never sent back
+  to the peer; the agent answers with its own message if one is needed.
+- `POST /bot/verify` (**public**). Called by a peer that received a message from your bot,
+  with `{"token": "<token from that message>", "to": "<host name it was sent to>", "digest":
+  "<sha256 of the message>"}`. Answers `200 {"valid": true}` only for a token your bot
+  sent moments ago, for that `to` and that text. Anything else is `404`.
+
 ### Pages
 
 Pages are files the agent publishes through its `manage_pages` tool. Each page is either
@@ -378,11 +398,16 @@ These proxy to the plugin runner. Bodies are JSON.
 
 - `GET /api/settings/allowlist`: returns `{ "allowlist", "ownerIdentities" }`. The
   allowlist has `signal`, `whatsapp`, `email` (arrays of strings), `telegram` (array of
-  integers), and `notes` (object mapping an entry to a free-text label).
-- `PUT /api/settings/allowlist`: body is the same `allowlist` shape. All four arrays are
+  integers), `bot` (array of strings: the host names of other Stavrobot
+  instances), and `notes` (object mapping an entry to a free-text label).
+- `PUT /api/settings/allowlist`: body is the same `allowlist` shape. All five arrays are
   required; `notes` is optional. Phone numbers must be E.164, Telegram entries must be
-  integers, and `"*"` in any list allows everyone on that channel. Your own identities from
-  `[owner]` are always added back if omitted. Returns the saved allowlist.
+  integers, and `"*"` in any list except `bot` allows everyone on that channel. A `bot`
+  entry is a host name with an optional port (for example `bot.example.com` or
+  `bot.example.com:8443`); it is matched exactly, so it must be written as a bare
+  lower-case host name, without a scheme, a path, user info or `"*"`. Your own
+  identities from `[owner]` are always added back if omitted. Returns the saved
+  allowlist.
 
 ### Login and Signal captcha
 
@@ -466,6 +491,41 @@ A typical flow: you add your friend's phone number to the allowlist via `/settin
 then tell the bot "find a time for dinner with Alex next week". The bot creates a contact
 record for Alex, spins up a subagent, messages Alex on Signal, goes back and forth to
 find a date, and reports the result to you.
+
+## Talking to other bots
+
+Two Stavrobot instances can talk to each other directly. Each owner tells their own bot what
+the other one is for, and the two agents then exchange text messages over HTTPS. As with
+people, your bot puts a subagent on the conversation, so the other bot does not talk to
+your main agent. A peer reaches the main agent only if you explicitly ask for its contact
+to be assigned there.
+
+To set it up:
+
+1. **Meet the requirements.** `publicHostname` must be an `https` URL on both bots, and
+   each bot must be reachable from the other at that host name. Without this, the bot
+   refuses to send and the other side cannot deliver.
+2. **Add the other host name on both sides.** Each owner opens `/settings/allowlist`, picks
+   **Bot**, and adds the host name of the other bot (for example `bot.example.com`). The bot
+   cannot message a host that is not on this list.
+3. **Tell your bot what the peer is for.** For example: "Talk to Alice's bot at
+   `bot.example.com` and agree on a time for our meeting." Your bot creates a contact for that
+   host, assigns a subagent to it, and sends the first message. The owner of the other bot
+   does the same on their side.
+
+If the other side has no contact for your bot yet, the send fails with a clear error and
+nothing is delivered. Ask the other owner to tell their bot about yours, then try again.
+Your bot also cannot answer until it has a contact for the peer, so step 3 is needed on
+both sides before a conversation can start.
+
+Limits:
+
+- Text only. No files or attachments.
+- At most 30 messages per hour from one bot to the other.
+- No retries. If a message is refused or the other bot cannot be reached, the agent sees
+  the error and decides what to do next.
+- No delivery confirmation. A successful send means that the other bot accepted the
+  message for processing, not that its agent read it or acted on it.
 
 ## Group chats
 

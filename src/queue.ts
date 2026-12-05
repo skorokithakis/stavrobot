@@ -208,7 +208,13 @@ async function resolveTargetAgent(
   // Hard gate: sender must be in the allowlist. Owner messages bypass this
   // check above, and internal sources are handled earlier in this function.
   if (!isInAllowlist(source, sender)) {
-    recordRejectedSender(source, sender, senderLabel);
+    // The rejected-sender list is a view of people who tried to message this
+    // bot, so a peer bot is never added to it. The bot route handler refuses
+    // an unlisted peer before anything reaches the queue; this covers a
+    // "bot" source passed in through POST /chat.
+    if (source !== "bot") {
+      recordRejectedSender(source, sender, senderLabel);
+    }
     log.info(`[stavrobot] Dropping message from sender not in allowlist: source=${source}, sender=${sender}`);
     return null;
   }
@@ -299,6 +305,10 @@ async function sendErrorToSource(
     case "email":
       // No notice. Email has never been sent an error notification, and this
       // switch only preserves that; adding one means writing a transport here.
+      break;
+    case "bot":
+      // No notice. The text can start a reply loop between two bots and can
+      // leak internal details to another owner's bot.
       break;
     default:
       // Compile-time only: this line fails to compile when a channel is added

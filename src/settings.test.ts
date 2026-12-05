@@ -2,7 +2,10 @@ import http from "http";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { Config } from "./config.js";
 
-vi.mock("./allowlist.js", () => ({
+// The host name check moved to the allowlist module, which is otherwise
+// mocked here, so the real function is passed through for it.
+vi.mock("./allowlist.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./allowlist.js")>()),
   getAllowlist: vi.fn(),
   saveAllowlist: vi.fn(),
   getOwnerIdentities: vi.fn(),
@@ -76,8 +79,8 @@ beforeEach(() => {
 
 describe("handleGetAllowlistRequest", () => {
   it("returns 200 with allowlist and ownerIdentities", () => {
-    mockGetAllowlist.mockReturnValue({ signal: ["+1111111111"], telegram: [42], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: ["+1111111111"], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: ["+1111111111"], telegram: [42], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: ["+1111111111"], telegram: [], whatsapp: [], email: [], bot: [] });
 
     const response = makeMockResponse();
     const config = makeConfig({ owner: { name: "Owner", signal: "+1111111111" } });
@@ -93,8 +96,8 @@ describe("handleGetAllowlistRequest", () => {
   });
 
   it("returns rejected senders with lastSeen serialized as an ISO string", () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockGetRejectedSenders.mockReturnValue([
       { service: "telegram", identifier: "-100123", label: "Group", lastSeen: new Date("2026-10-11T10:00:00.000Z"), count: 3 },
       { service: "signal", identifier: "+2222222222", label: undefined, lastSeen: new Date("2026-10-11T09:00:00.000Z"), count: 1 },
@@ -113,11 +116,11 @@ describe("handleGetAllowlistRequest", () => {
 
 describe("handlePutAllowlistRequest", () => {
   it("saves the allowlist and returns 200 with updated data", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
-    const body = JSON.stringify({ signal: ["+2222222222"], telegram: [99], whatsapp: [], email: [] });
+    const body = JSON.stringify({ signal: ["+2222222222"], telegram: [99], whatsapp: [], email: [], bot: [] });
     const request = makeMockRequest(body);
     const response = makeMockResponse();
     const config = makeConfig();
@@ -125,7 +128,7 @@ describe("handlePutAllowlistRequest", () => {
     await handlePutAllowlistRequest(request, response as unknown as http.ServerResponse, config);
 
     expect(response.statusCode).toBe(200);
-    expect(mockSaveAllowlist).toHaveBeenCalledWith({ signal: ["+2222222222"], telegram: [99], whatsapp: [], email: [], notes: {} });
+    expect(mockSaveAllowlist).toHaveBeenCalledWith({ signal: ["+2222222222"], telegram: [99], whatsapp: [], email: [], bot: [], notes: {} });
     const parsed = JSON.parse(response.body!);
     expect(parsed.allowlist.signal).toEqual(["+2222222222"]);
     expect(parsed.allowlist.telegram).toEqual([99]);
@@ -136,7 +139,7 @@ describe("handlePutAllowlistRequest", () => {
     { name: "the body is not an object", body: JSON.stringify(["+1111111111"]), error: /JSON object/i },
     {
       name: "email is not an array of strings",
-      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [123] }),
+      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [123], bot: [] }),
       error: /email/i,
     },
     {
@@ -146,62 +149,62 @@ describe("handlePutAllowlistRequest", () => {
     },
     {
       name: "email contains empty strings",
-      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [""] }),
+      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [""], bot: [] }),
       error: /email/i,
     },
     {
       name: "email contains an invalid address",
-      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: ["notanemail"] }),
+      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: ["notanemail"], bot: [] }),
       error: /notanemail/,
     },
     {
       name: "signal is not an array of strings",
-      body: JSON.stringify({ signal: [123], telegram: [], whatsapp: [], email: [] }),
+      body: JSON.stringify({ signal: [123], telegram: [], whatsapp: [], email: [], bot: [] }),
       error: /signal/i,
     },
     {
       name: "signal contains empty strings",
-      body: JSON.stringify({ signal: [""], telegram: [], whatsapp: [], email: [] }),
+      body: JSON.stringify({ signal: [""], telegram: [], whatsapp: [], email: [], bot: [] }),
       error: /signal/i,
     },
     {
       name: "signal contains only whitespace",
-      body: JSON.stringify({ signal: ["   "], telegram: [], whatsapp: [], email: [] }),
+      body: JSON.stringify({ signal: ["   "], telegram: [], whatsapp: [], email: [], bot: [] }),
       error: /signal/i,
     },
     {
       name: "signal contains whitespace",
-      body: JSON.stringify({ signal: ["not a number"], telegram: [], whatsapp: [], email: [] }),
+      body: JSON.stringify({ signal: ["not a number"], telegram: [], whatsapp: [], email: [], bot: [] }),
       error: /not a number.*whitespace/i,
     },
     {
       name: "telegram is not an array of integers",
-      body: JSON.stringify({ signal: [], telegram: [42.5], whatsapp: [], email: [] }),
+      body: JSON.stringify({ signal: [], telegram: [42.5], whatsapp: [], email: [], bot: [] }),
       error: /telegram/i,
     },
     {
       name: "telegram contains numeric strings instead of numbers",
-      body: JSON.stringify({ signal: [], telegram: ["42"], whatsapp: [], email: [] }),
+      body: JSON.stringify({ signal: [], telegram: ["42"], whatsapp: [], email: [], bot: [] }),
       error: /telegram/i,
     },
     {
       name: "whatsapp is not an array of strings",
-      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [123], email: [] }),
+      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [123], email: [], bot: [] }),
       error: /whatsapp/i,
     },
     {
       name: "whatsapp contains a non-E.164 number",
-      body: JSON.stringify({ signal: [], telegram: [], whatsapp: ["notanumber"], email: [] }),
+      body: JSON.stringify({ signal: [], telegram: [], whatsapp: ["notanumber"], email: [], bot: [] }),
       error: /notanumber.*E\.164/i,
     },
     {
       name: "notes is not a plain object",
-      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], notes: "not-an-object" }),
+      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: "not-an-object" }),
       error: /notes/i,
     },
     {
       name: "notes contains non-string values",
-      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], notes: { "+1111111111": 42 } }),
+      body: JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: { "+1111111111": 42 } }),
       error: /notes/i,
     },
   ])("returns 400 when $name", async ({ body, error }) => {
@@ -215,6 +218,25 @@ describe("handlePutAllowlistRequest", () => {
     expect(parsed.error).toMatch(error);
   });
 
+  it.each([
+    { name: "the wildcard, which would let every bot in", entry: "*" },
+    { name: "a wildcard host name pattern", entry: "*.example.com" },
+    { name: "a URL instead of a bare host name", entry: "https://bot.example.com" },
+    { name: "an upper-case host name", entry: "Bot.Example.com" },
+    { name: "a host name with a path", entry: "bot.example.com/chat" },
+    { name: "user info", entry: "user@bot.example.com" },
+    { name: "an empty string", entry: "   " },
+  ])("returns 400 and saves nothing for a bot entry that is $name", async ({ name, entry }) => {
+    const request = makeMockRequest(JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], bot: [entry] }));
+    const response = makeMockResponse();
+
+    await handlePutAllowlistRequest(request, response as unknown as http.ServerResponse, makeConfig());
+
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.body!).error).toContain("Invalid bot host");
+    expect(mockSaveAllowlist).not.toHaveBeenCalled();
+  });
+
   interface OwnerIdentityRow {
     service: "signal" | "telegram" | "whatsapp" | "email";
     ownerIdentities: { signal: string[]; telegram: number[]; whatsapp: string[]; email: string[] };
@@ -225,35 +247,35 @@ describe("handlePutAllowlistRequest", () => {
   it.each<OwnerIdentityRow>([
     {
       service: "signal",
-      ownerIdentities: { signal: ["+9999999999"], telegram: [], whatsapp: [], email: [] },
+      ownerIdentities: { signal: ["+9999999999"], telegram: [], whatsapp: [], email: [], bot: [] },
       ownerId: "+9999999999",
       submittedId: "+1111111111",
     },
     {
       service: "telegram",
-      ownerIdentities: { signal: [], telegram: [12345], whatsapp: [], email: [] },
+      ownerIdentities: { signal: [], telegram: [12345], whatsapp: [], email: [], bot: [] },
       ownerId: 12345,
       submittedId: 99,
     },
     {
       service: "whatsapp",
-      ownerIdentities: { signal: [], telegram: [], whatsapp: ["+8888888888"], email: [] },
+      ownerIdentities: { signal: [], telegram: [], whatsapp: ["+8888888888"], email: [], bot: [] },
       ownerId: "+8888888888",
       submittedId: "+1111111111",
     },
     {
       service: "email",
-      ownerIdentities: { signal: [], telegram: [], whatsapp: [], email: ["owner@example.com"] },
+      ownerIdentities: { signal: [], telegram: [], whatsapp: [], email: ["owner@example.com"], bot: [] },
       ownerId: "owner@example.com",
       submittedId: "other@example.com",
     },
   ])("re-adds the missing owner $service identity before saving", async ({ service, ownerIdentities, ownerId, submittedId }) => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
     mockGetOwnerIdentities.mockReturnValue(ownerIdentities);
     mockSaveAllowlist.mockImplementation(() => undefined);
 
     // Submit without the owner's identity.
-    const body = JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], [service]: [submittedId] });
+    const body = JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], [service]: [submittedId] });
     const request = makeMockRequest(body);
     const response = makeMockResponse();
 
@@ -266,11 +288,11 @@ describe("handlePutAllowlistRequest", () => {
   });
 
   it("does not duplicate owner identity when already present in submitted list", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: ["+9999999999"], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: ["+9999999999"], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
-    const body = JSON.stringify({ signal: ["+9999999999", "+1111111111"], telegram: [], whatsapp: [], email: [] });
+    const body = JSON.stringify({ signal: ["+9999999999", "+1111111111"], telegram: [], whatsapp: [], email: [], bot: [] });
     const request = makeMockRequest(body);
     const response = makeMockResponse();
 
@@ -281,13 +303,13 @@ describe("handlePutAllowlistRequest", () => {
   });
 
   it("accepts UUID and group ID signal entries", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
     const uuid = "123e4567-e89b-12d3-a456-426614174000";
     const groupId = "group.abc123+/=";
-    const request = makeMockRequest(JSON.stringify({ signal: [uuid, groupId], telegram: [], whatsapp: [], email: [] }));
+    const request = makeMockRequest(JSON.stringify({ signal: [uuid, groupId], telegram: [], whatsapp: [], email: [], bot: [] }));
     const response = makeMockResponse();
 
     await handlePutAllowlistRequest(request, response as unknown as http.ServerResponse, makeConfig());
@@ -298,11 +320,11 @@ describe("handlePutAllowlistRequest", () => {
   });
 
   it("trims signal entries before saving", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
-    const request = makeMockRequest(JSON.stringify({ signal: ["  +1111111111  "], telegram: [], whatsapp: [], email: [] }));
+    const request = makeMockRequest(JSON.stringify({ signal: ["  +1111111111  "], telegram: [], whatsapp: [], email: [], bot: [] }));
     const response = makeMockResponse();
 
     await handlePutAllowlistRequest(request, response as unknown as http.ServerResponse, makeConfig());
@@ -325,13 +347,18 @@ describe("handlePutAllowlistRequest", () => {
       expected: ["+1111111111", "+2222222222"],
     },
     { service: "email", submitted: ["a@b.com", "c@d.com", "a@b.com"], expected: ["a@b.com", "c@d.com"] },
+    {
+      service: "bot",
+      submitted: ["bot.example.com:8443", "  peer.example.com  ", "bot.example.com:8443"],
+      expected: ["bot.example.com:8443", "peer.example.com"],
+    },
   ] as const)("deduplicates $service entries before saving", async ({ service, submitted, expected }) => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
     const request = makeMockRequest(
-      JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], [service]: submitted }),
+      JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], [service]: submitted }),
     );
     const response = makeMockResponse();
 
@@ -345,11 +372,11 @@ describe("handlePutAllowlistRequest", () => {
   it.each(["signal", "telegram", "whatsapp", "email"] as const)(
     "accepts '*' as a valid %s entry and saves it",
     async (service) => {
-      mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-      mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+      mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+      mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
       mockSaveAllowlist.mockImplementation(() => undefined);
 
-      const body = JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], [service]: ["*"] });
+      const body = JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], [service]: ["*"] });
       const request = makeMockRequest(body);
       const response = makeMockResponse();
 
@@ -362,15 +389,15 @@ describe("handlePutAllowlistRequest", () => {
   );
 
   it("prunes orphaned notes whose keys are not in any service list", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
     const body = JSON.stringify({
       signal: ["+1111111111"],
       telegram: [],
       whatsapp: [],
-      email: [],
+      email: [], bot: [],
       notes: { "+1111111111": "Mom", "+9999999999": "Orphan" },
     });
     const request = makeMockRequest(body);
@@ -385,15 +412,15 @@ describe("handlePutAllowlistRequest", () => {
   });
 
   it("keeps telegram notes using string keys", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
     const body = JSON.stringify({
       signal: [],
       telegram: [123456789],
       whatsapp: [],
-      email: [],
+      email: [], bot: [],
       notes: { "123456789": "Work group" },
     });
     const request = makeMockRequest(body);
@@ -407,11 +434,11 @@ describe("handlePutAllowlistRequest", () => {
   });
 
   it("normalizes email addresses to lowercase before saving", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
-    const body = JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: ["User@Example.COM"] });
+    const body = JSON.stringify({ signal: [], telegram: [], whatsapp: [], email: ["User@Example.COM"], bot: [] });
     const request = makeMockRequest(body);
     const response = makeMockResponse();
 
@@ -423,15 +450,15 @@ describe("handlePutAllowlistRequest", () => {
   });
 
   it("includes email entries in allEntryKeys so email notes are not pruned", async () => {
-    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], notes: {} });
-    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [] });
+    mockGetAllowlist.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [], notes: {} });
+    mockGetOwnerIdentities.mockReturnValue({ signal: [], telegram: [], whatsapp: [], email: [], bot: [] });
     mockSaveAllowlist.mockImplementation(() => undefined);
 
     const body = JSON.stringify({
       signal: [],
       telegram: [],
       whatsapp: [],
-      email: ["user@example.com"],
+      email: ["user@example.com"], bot: [],
       notes: { "user@example.com": "Work contact" },
     });
     const request = makeMockRequest(body);

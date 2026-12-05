@@ -36,7 +36,7 @@ containers share `./data/plugins` and `./cache/plugins`.
 ## Message flow
 
 ```
-External caller (Telegram / Signal / WhatsApp / email / Pebble Index / OpenAI API / CLI)
+External caller (Telegram / Signal / WhatsApp / email / another bot / Pebble Index / OpenAI API / CLI)
   → POST /chat  (or webhook endpoint)
   → request handler  (src/index.ts)
   → enqueueMessage  (src/queue.ts)
@@ -118,7 +118,7 @@ started after routing succeeds (so dropped messages never show it) and stopped i
 `finally` around that single attempt, which clears it on success, error, `/stop` abort and
 before the 30 s retry sleep. It only applies to channel entries that have a sender and a
 transport in the `createTypingChannel` switch (`telegram`, `signal` and `whatsapp`; the
-`email` case returns no indicator); a group message shows it only when the message
+`email` and `bot` cases return no indicator); a group message shows it only when the message
 addresses the bot (`addressedToBot`), since unaddressed group chatter is not answered. Every other
 source (cron, cli, agent, plugins) gets nothing. Telegram refreshes `sendChatAction
 action=typing` every 4 s and clears the timer on stop, because the client hides the
@@ -294,6 +294,7 @@ every `Agent.prompt()` call.
 | `send_telegram_message` | | `config.telegram` present |
 | `send_whatsapp_message` | | `config.whatsapp` present |
 | `send_email` | | `config.email.smtpHost` present |
+| `send_bot_message` | ✓ | |
 
 All tools are wrapped by `wrapToolWithLogging()` which logs the tool name, truncated
 params, and truncated result at `info` level.
@@ -620,6 +621,8 @@ Migrations are additive `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements.
   - `GET /api/pages/*/queries/*` (per-page `is_public` check inside the handler)
   - `GET /v1/models` and `POST /v1/chat/completions` (bearer token from
     `[openaiApi]` inside the handler; see "OpenAI-compatible API")
+  - `POST /bot/message` and `POST /bot/verify` (the peer bot cannot send this app's
+    password; see "Bot channel" for how the message route authenticates the sender)
 - `POST /api/pages/*/mutations/*` is deliberately not public. It always requires Basic
   Auth, regardless of the page's `is_public` flag, and also requires a JSON content type
   as CSRF protection.
@@ -680,14 +683,21 @@ public.
 - Stored in `allowlist.json` (path overridable via `ALLOWLIST_PATH` env var).
 - Per-service arrays: `signal` (strings; E.164 phone numbers, UUIDs, or group IDs),
   `telegram` (numbers or `"*"`), `whatsapp` (strings), `email` (strings, supports `*`
-  glob wildcard before `@`).
+  glob wildcard before `@`), `bot` (strings; canonical host names of other Stavrobot
+  instances, with an optional port, matched exactly, with no wildcard; an entry that is not
+  in canonical form, which only a hand-edited file can hold, never matches).
 - Owner identities are auto-seeded into the allowlist from `config.toml` on startup.
+  The `bot` service is the exception: the owner has no identity on it, so it is never
+  seeded and the settings page shows no owner row for it.
 - The allowlist is a **hard gate**: messages from senders not in the list are dropped
   before reaching the agent. The channel handlers for Telegram, email, and WhatsApp
   check the allowlist themselves and return before enqueuing, so they call
   `recordRejectedSender` at that early gate; the queue calls it for external sources
   that do not pre-check (the Signal bridge posts straight to `/chat`). Each rejection is
-  therefore counted exactly once.
+  therefore counted exactly once. The one exception is the bot channel: its route handler
+  refuses an unlisted peer before anything reaches the queue, and a refused peer is never
+  added to the rejected-sender buffer, because that buffer is a view of people who tried
+  to message the bot and the queue skips the record for the `bot` source.
 - Senders dropped by the hard gate are kept in an in-memory `recordRejectedSender` /
   `getRejectedSenders` buffer (last 50, newest first, deduplicated by
   `service` + `identifier`, each with `label`, `lastSeen`, and `count`). Soft-gate drops
@@ -804,6 +814,8 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
   - `[email]` with `smtpHost` — enables `send_email` tool and SMTP transport.
   - `[embeddings]` — enables OpenAI vector embeddings worker and semantic search in `db_search`.
   - `[signal]` — enables Signal bridge integration (separate Docker profile).
+  - The bot channel has no section. It is always registered and works only when
+    `publicHostname` is an `https` URL; see "Bot channel".
   - `[openaiApi]` — enables the OpenAI-compatible API routes below. `token` must be a
     non-empty string.
 
@@ -846,6 +858,7 @@ requests. The request holds the HTTP connection open for the whole agent turn.
 | `"telegram"` | Telegram long polling |
 | `"whatsapp"` | WhatsApp (Baileys) |
 | `"email"` | Email webhook |
+| `"bot"` | Another Stavrobot instance, through `POST /bot/message` (sender is the peer's host name) |
 | `"pebble-index"` | Pebble Index ring webhook |
 | `"openai-api"` | OpenAI-compatible chat completions endpoint |
 | `"cron"` | Scheduler |
@@ -869,7 +882,7 @@ sees `Sender: openai-api`. `openai-api` is not a channel in the channel table
 ## Channels (src/channels.ts)
 
 `src/channels.ts` is the source of truth for which chat channels exist (`signal`,
-`telegram`, `whatsapp`, `email`) and how each one behaves. Each channel is one record
+`telegram`, `whatsapp`, `email`, `bot`) and how each one behaves. Each channel is one record
 in the `CHANNEL_BEHAVIOUR` table, and every behaviour is a required field of that record
 (`gated`, `ownerMessagesSteer`, `reportsMentions`, `nudgesSilentSubagent`, `autoSearch`,
 `ownerIdentityInConfig`, `sendToolName`), so a channel added without one of them does not
@@ -887,6 +900,149 @@ a `switch` over the channel name with a case for every channel, so these two fil
 name each channel. The compiler rejects a channel in the table that has no case. The check
 is compile-time only and never throws at run time, because `sendErrorToSource` runs inside
 the queue's error handler, where a throw would stop the queue.
+
+Two channels behave differently from the rest in ways the table records. On `email`, turns
+are never nudged because a forced reply can start a loop with an auto-responder. On `bot`,
+the peer is never the owner: `ownerIdentityInConfig` is false, so `[owner]` holds no
+identity for it, and `ownerMessagesSteer` is false, so a peer message can never steer a
+running turn. `bot` sets `nudgesSilentSubagent`, because a subagent's final text reaches
+only the main agent and the peer would otherwise never get the reply. The bot channel also
+has no typing indicator and no error notification (see "Bot channel").
+
+---
+
+## Bot channel (src/bot.ts)
+
+The bot channel lets two Stavrobot instances exchange text messages. Each side is the
+other's peer. Both directions run over HTTPS: a bot sends to the peer's host name and
+receives on its own host, which is `config.publicHostname` without the scheme. When
+`publicHostname` is not an `https` URL the channel is off: the message route answers `404`
+and `send_bot_message` returns an error.
+
+The contact for a peer is an interlocutor with an identity of service `bot` whose
+identifier is the peer's host name. The inbound sender and the outbound recipient are both
+that host name, so the allowlist, the contact and the rate limit all key on the same
+value. `send_bot_message` takes either the contact's display name or the host name as its
+recipient, and requires the recipient to be in the `bot` allowlist and to be an enabled
+contact, like every other send tool.
+
+### Routes
+
+Both routes are public (`isPublicRoute` in `src/index.ts`) because the peer cannot send this
+app's password. The message route authenticates the sender itself; the verify route
+answers only for tokens this app issued. Bodies are JSON, at most 256 KB on both
+routes.
+
+`POST /bot/message` accepts `{"from": "<peer host>", "to": "<this host>", "token":
+"<hex string>", "message": "<text>"}`, with all four fields as non-empty strings.
+
+| Reply | Condition |
+|---|---|
+| `404 {"error": "Not found"}` | `publicHostname` is not an `https` URL |
+| `400 {"error": "bad_request"}` | Body over 256 KB, not JSON, or `from`, `to`, `token` or `message` missing, empty, or not a string |
+| `400 {"error": "bad_request"}` | `to` is not this bot's own host |
+| `403 {"error": "not_allowed"}` | `from` is not in the `bot` allowlist |
+| `401 {"error": "verification_failed"}` | The call-back to `from` did not answer `200 {"valid": true}` |
+| `429 {"error": "rate_limited"}` | The peer already has 5 call-backs in flight; no new call-back is started |
+| `429 {"error": "rate_limited"}` | The peer has already had 30 messages admitted in the last hour |
+| `403 {"error": "no_contact"}` | No enabled contact with an assigned agent has the identity (`bot`, `from`) |
+| `202 {"accepted": true}` | The message is enqueued for the contact's agent |
+| `500 {"error": "internal_error"}` | Any other failure, such as a database error or a client that disconnects mid-body |
+
+The checks run in this order, and the first failure answers:
+
+1. `publicHostname` is `https`.
+2. The body can be read and parsed.
+3. `to` is this bot's own host.
+4. `from` is in the `bot` allowlist.
+5. The peer has fewer than 5 call-backs in flight; otherwise `429` is answered without a
+   call-back.
+6. The sender passes the call-back.
+7. The peer is under the rate limit.
+8. A contact exists for the peer.
+
+The last three are in that order for a reason. The rate limit is applied only after a
+successful call-back, so a sender that fails verification cannot spend the quota of an
+allowlisted host. The cap on call-backs in flight is checked before the call-back starts,
+so an unauthenticated caller cannot hold more than 5 connections open to a host the owner
+listed; a caller that sends 6 messages at once gets `429 {"error": "rate_limited"}` for
+the sixth, and the count goes down again as call-backs finish. The contact lookup is run in the route even though the queue repeats
+it, so a peer without a contact gets an error instead of a `202` followed by a silent
+drop. After the `202` the message goes through `enqueueMessage(message, "bot", from)`
+without being awaited, and the queue treats it like any other gated channel: the allowlist
+and the contact are checked again and the message is routed to the contact's agent.
+
+A peer's reply (the answer to a send, and the answer to a call-back) is read up to 8 KB. A
+larger reply, or one that is not JSON, counts as no valid reply: the call-back then fails
+with `401 {"error": "verification_failed"}`, and a send is reported by its status alone,
+with no error code.
+
+`POST /bot/verify` accepts `{"token": "<hex string>", "to": "<host>", "digest": "<sha256
+hex of the message>"}`. It answers `200 {"valid": true}` when a send is in progress with
+that token, it was sent to that `to`, and its message has that digest. Every other
+outcome, including a malformed body, is `404 {"error": "Not found"}`, so the route does not
+reveal which tokens exist.
+
+### Sender verification
+
+A host name in `from` is text the sender chose, so a message is accepted only after the
+sender proves that it runs at that host. The receiving bot makes a `POST https://<from>/bot/verify`
+call-back with `{ token, to, digest }`, with a 5 s timeout and redirects refused. Only the
+peer that received the message sends this request, so the host in `from` is the host that
+must answer.
+
+The token is the proof. A sending bot draws 32 random bytes before each send and keeps
+the token in memory, together with the `to` it was sent to and the sha256 of the message,
+for exactly as long as that send is in progress. The token is bound to those two values,
+because an unbound token only proves that this bot sent something to someone. A peer
+that received a token could then forward it to a third bot that also trusts this bot. With
+the binding, the call-back succeeds only for the bot the message was addressed to, and only
+for the message text that was sent, so the peer cannot alter the text either. A token is
+deleted when it is verified, so each one confirms a single message. A replay finds nothing
+pending and gets `404`.
+
+The trust model rests on control of the host name, through DNS and TLS. The call-back
+goes to `https://<from>/bot/verify` and the connection must present a certificate valid for
+that host, so whoever answers controls the name in DNS. A redirect is refused on both the
+send and the call-back, because the token and the message must not be handed to whatever
+sits behind a redirect. The channel is HTTPS only: without TLS a token could be read on
+the wire and replayed from another host.
+
+The allowlist check runs before the call-back because the call-back makes this bot send a
+request to a host the sender named in `from`. Without the check, anyone could point `from`
+at any host and use this bot to send requests to it. With it, the request only ever goes
+to a host the owner listed. The same bound keeps the rate-limit map small, as it holds one
+entry per allowlisted host.
+
+### Rate limit and state
+
+A peer can have 30 messages admitted per rolling hour. Each admission is recorded with its
+timestamp per peer host, and messages older than one hour are dropped from the count. The
+timestamps are kept in memory, so a restart clears them, and a peer is then back to a full
+quota. The same applies to tokens: a token lives only for one send and is lost on restart.
+Nothing is stored in the database for the channel, apart from the contact itself.
+
+### What the peer does not get
+
+A peer gets no typing indicator and no error notice. The `bot` case in `createTypingChannel`
+returns no indicator. The `bot` case in `sendErrorToSource` sends nothing, because an
+error notice sent to a peer can start a reply loop between two bots and can leak internal
+details to another owner's bot. A turn that fails is reported only in the logs.
+
+The send tool never shows text supplied by the peer to the agent. The peer's reply is
+reduced to an HTTP status and an error code, and the text the agent sees is chosen locally
+from a fixed list, one entry per error code in the table above. A code that is not in the
+contract is reported as the status alone, and only a known code is written to the log. The
+peer's body is otherwise discarded.
+
+### Non-goals
+
+The channel carries text only. It has no attachments, no retries of a failed send, no outbox
+for messages that arrive while the agent is busy, and no receipts, so the sender's agent
+does not learn whether its message was read. Messages carry no conversation identifier, so
+the two agents pair messages by contact alone. There are no keys or signatures: a message
+is authenticated by the call-back alone. There are no shared tokens: nothing is configured
+for the channel, and the only configuration is the allowlist entry on each side.
 
 ---
 
@@ -932,6 +1088,7 @@ uses a 3 s connection timeout to keep a slow typing request from delaying `/send
 | `src/index.ts` | HTTP server, routing, auth middleware, all endpoint handlers |
 | `src/pebble-index.ts` | Pebble Index multipart ring webhook handler |
 | `src/openai-api.ts` | OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` handler |
+| `src/bot.ts` | Bot channel: `POST /bot/message` and `POST /bot/verify` handlers, send to a peer, sender verification by call-back, rate limit |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |
 | `src/queue.ts` | Single-threaded message queue, routing, steering logic, retry |
 | `src/channels.ts` | Table of the chat channels and their behaviour; the source of truth for which channels exist |

@@ -76,6 +76,24 @@ export const CHANNEL_BEHAVIOUR = {
     // A send_email call counts as a reply even though email is not nudged.
     sendToolName: "send_email",
   },
+  // Another owner's Stavrobot, reached over HTTPS by its host name. The peer
+  // is never the owner: it is always an interlocutor, so its messages cannot
+  // steer a running turn and the [owner] section holds no identity for it.
+  bot: {
+    gated: true,
+    ownerMessagesSteer: false,
+    // A bot message is always addressed to this bot, so there is no mention
+    // flag for the peer to report.
+    reportsMentions: false,
+    // A subagent sometimes writes its reply in its final text and never calls
+    // the send tool. The final text reaches only the main agent, so the peer
+    // would never get the reply. The nudge asks the subagent to send what it
+    // meant for the peer, or nothing; it does not demand a reply.
+    nudgesSilentSubagent: true,
+    autoSearch: true,
+    ownerIdentityInConfig: false,
+    sendToolName: "send_bot_message",
+  },
 } as const satisfies Record<string, ChannelBehaviour>;
 
 export type ChannelName = keyof typeof CHANNEL_BEHAVIOUR;

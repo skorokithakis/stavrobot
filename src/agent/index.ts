@@ -24,7 +24,7 @@ import { encodeToToon } from "../toon.js";
 import { log } from "../log.js";
 import { AbortError, TurnProgressPersistedError } from "../errors.js";
 import { toolError, toolSuccess } from "../tool-result.js";
-import { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool } from "../send-tools.js";
+import { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool, createSendBotMessageTool } from "../send-tools.js";
 import { currentAgentId, setCurrentAgentId } from "../agent-context.js";
 export { currentAgentId } from "../agent-context.js";
 import { shouldForwardSubagentFinalText } from "../subagent-report.js";
@@ -54,7 +54,7 @@ import {
 } from "./plugins.js";
 export { TEMP_ATTACHMENTS_DIR } from "../temp-dir.js";
 export { AbortError, TurnProgressPersistedError } from "../errors.js";
-export { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool } from "../send-tools.js";
+export { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool, createSendBotMessageTool } from "../send-tools.js";
 
 // Re-export everything from the extracted modules so external importers that
 // import from "./agent.js" continue to work without changes.
@@ -517,6 +517,9 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   if (config.email !== undefined && config.email.smtpHost !== undefined) {
     tools.push(createSendEmailTool(pool, config));
   }
+  // Registered unconditionally: it needs no channel configuration of its own,
+  // and it reports an unusable set-up (an http publicHostname) as a tool error.
+  tools.push(createSendBotMessageTool(pool, config));
 
   const effectiveBasePrompt = (config.customPrompt !== undefined
     ? `${config.baseSystemPrompt}\n\n${config.customPrompt}`

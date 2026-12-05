@@ -79,6 +79,11 @@ describe("loadAllowlist — malformed file", () => {
       error: "'whatsapp' must be an array of strings",
     },
     {
+      name: "bot is not an array of strings",
+      file: { signal: [], telegram: [], bot: [123] },
+      error: "'bot' must be an array of strings",
+    },
+    {
       name: "email is not an array of strings",
       file: { signal: [], telegram: [], email: [123] },
       error: "'email' must be an array of strings",
@@ -149,6 +154,7 @@ describe("loadAllowlist", () => {
     { field: "whatsapp", expected: [] },
     { field: "notes", expected: {} },
     { field: "email", expected: [] },
+    { field: "bot", expected: [] },
   ] as const)(
     "defaults $field when the field is absent in an existing allowlist.json",
     async ({ field, expected }) => {
@@ -377,6 +383,34 @@ describe("isInAllowlist", () => {
       service: "whatsapp",
       identifier: "+9999999999",
       expected: true,
+    },
+    {
+      name: "a bot host in the allowlist",
+      stored: { bot: ["bot.example.com"] },
+      service: "bot",
+      identifier: "bot.example.com",
+      expected: true,
+    },
+    {
+      name: "a bot host that differs only in case",
+      stored: { bot: ["bot.example.com"] },
+      service: "bot",
+      identifier: "Bot.Example.com",
+      expected: false,
+    },
+    {
+      name: "a bot host when the file holds '*', which must not act as a wildcard",
+      stored: { bot: ["*"] },
+      service: "bot",
+      identifier: "bot.example.com",
+      expected: false,
+    },
+    {
+      name: "a non-canonical bot host that is in the file, such as one with a path",
+      stored: { bot: ["host.example/path"] },
+      service: "bot",
+      identifier: "host.example/path",
+      expected: false,
     },
     {
       name: "an email address in the allowlist",

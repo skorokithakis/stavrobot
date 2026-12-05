@@ -13,6 +13,7 @@ import { sendTelegramMessage } from "./telegram-api.js";
 import { internalFetch } from "./internal-fetch.js";
 import { getWhatsappSocket, e164ToJid, sendWhatsappTextMessage } from "./whatsapp-api.js";
 import { sendEmail } from "./email-api.js";
+import { getOwnBotHost, sendBotMessage } from "./bot.js";
 import { TEMP_ATTACHMENTS_DIR } from "./temp-dir.js";
 import { log } from "./log.js";
 import { toolError, toolSuccess } from "./tool-result.js";
@@ -561,6 +562,93 @@ export function createSendEmailTool(pool: pg.Pool, config: Config): AgentTool {
       await sendEmail(recipient, subject, message);
 
       return toolSuccess("Email sent successfully.");
+    },
+  };
+}
+
+// One fixed text per error code of the bot wire contract. The peer's reply is
+// never shown to the agent: another owner's bot is an untrusted source, and its
+// text would otherwise reach the model as if it came from this tool. A Map
+// rather than an object keeps a code such as "constructor" from matching.
+const BOT_ERROR_TEXTS: ReadonlyMap<string, string> = new Map([
+  ["bad_request", "the peer rejected the message as malformed."],
+  ["not_allowed", "this bot is not in the peer's allowlist."],
+  ["verification_failed", "the peer could not verify this bot by call-back."],
+  ["rate_limited", "the peer is rate-limiting this bot; try again later."],
+  ["no_contact", "the peer has no contact record with an agent for this bot."],
+  ["internal_error", "the peer had an internal error; try again later."],
+]);
+
+export function createSendBotMessageTool(pool: pg.Pool, config: Config): AgentTool {
+  const toolName = CHANNEL_BEHAVIOUR.bot.sendToolName;
+  return {
+    name: toolName,
+    label: "Send bot message",
+    description: "Send a text message to another Stavrobot instance, by the display name of its contact or by its host name.",
+    parameters: Type.Object({
+      recipient: Type.String({ description: "Display name of the contact (e.g., \"Alice's bot\") or host name of the peer bot (e.g., \"bot.example.com\"). The host name must be in the bot allowlist." }),
+      message: Type.String({ description: "Text message to send." }),
+    }),
+    execute: async (
+      toolCallId: string,
+      params: unknown
+    ): Promise<AgentToolResult<{ message: string }>> => {
+      const raw = params as {
+        recipient: string;
+        message: string;
+      };
+
+      const recipientInput = raw.recipient;
+      const message = raw.message.trim();
+      if (message === "") {
+        return toolError("Error: message must not be empty.");
+      }
+
+      const resolution = await resolveOutboundRecipient(pool, recipientInput, "bot", "bot", "host name", toolName);
+      if ("content" in resolution) {
+        return resolution;
+      }
+      const recipient = resolution.recipient;
+
+      const scopeError = await checkSubagentRecipientScope(pool, recipient, "bot", toolName);
+      if (scopeError !== null) {
+        return scopeError;
+      }
+
+      // Hard gate: recipient must be in the allowlist.
+      if (!isInAllowlist("bot", recipient)) {
+        const errorMessage = `Error: recipient '${recipient}' is not in the bot allowlist.`;
+        log.warn(`[stavrobot] ${toolName} rejected:`, errorMessage);
+        return toolError(errorMessage);
+      }
+
+      const ownHost = getOwnBotHost(config);
+      if (ownHost === undefined) {
+        const errorMessage = "Error: bot messaging needs an https publicHostname, so this bot has no host name to send from.";
+        log.warn(`[stavrobot] ${toolName} rejected:`, errorMessage);
+        return toolError(errorMessage);
+      }
+
+      const botPreview = message.slice(0, 200);
+      log.info(`[stavrobot] message out: bot - ${recipient} - ${botPreview}`);
+
+      const outcome = await sendBotMessage(config, recipient, message);
+      switch (outcome.outcome) {
+        case "accepted":
+          return toolSuccess("Message sent successfully.");
+        case "unreachable":
+          return toolError(outcome.timedOut ? "Error: the peer did not answer in time." : "Error: the peer could not be reached.");
+        case "rejected": {
+          const knownText = outcome.code !== undefined ? BOT_ERROR_TEXTS.get(outcome.code) : undefined;
+          const errorMessage = knownText !== undefined
+            ? `Error: ${knownText}`
+            : `Error: the peer replied with status ${outcome.status}.`;
+          // Only a code from the contract is logged, so a peer cannot write
+          // arbitrary text into the log.
+          log.warn(`[stavrobot] ${toolName} rejected by peer: status ${outcome.status}, code ${knownText !== undefined ? outcome.code : "unknown"}`);
+          return toolError(errorMessage);
+        }
+      }
     },
   };
 }

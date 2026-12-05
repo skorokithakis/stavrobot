@@ -1,6 +1,6 @@
 import http from "http";
 import type { Config } from "./config.js";
-import { getAllowlist, saveAllowlist, getOwnerIdentities, getRejectedSenders } from "./allowlist.js";
+import { getAllowlist, saveAllowlist, getOwnerIdentities, getRejectedSenders, isCanonicalBotHost } from "./allowlist.js";
 import type { Allowlist } from "./allowlist.js";
 import { log } from "./log.js";
 import { escapeHtml, renderPageShell } from "./shell.js";
@@ -146,6 +146,24 @@ export async function handlePutAllowlistRequest(
     return;
   }
 
+  if (!Array.isArray(obj.bot) || !obj.bot.every((item) => typeof item === "string")) {
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: "'bot' must be an array of non-empty strings" }));
+    return;
+  }
+
+  const trimmedBot = (obj.bot as string[]).map((item) => item.trim());
+  const invalidBot = trimmedBot.find((item) => !isCanonicalBotHost(item));
+  if (invalidBot !== undefined) {
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(
+      JSON.stringify({
+        error: `Invalid bot host "${invalidBot}": must be a host name with an optional port, like bot.example.com.`,
+      }),
+    );
+    return;
+  }
+
   if (obj.notes !== undefined) {
     if (typeof obj.notes !== "object" || obj.notes === null || Array.isArray(obj.notes)) {
       response.writeHead(400, { "Content-Type": "application/json" });
@@ -167,6 +185,7 @@ export async function handlePutAllowlistRequest(
     telegram: [...new Set(obj.telegram as (number | string)[])],
     whatsapp: [...new Set(trimmedWhatsapp)],
     email: [...new Set(trimmedEmail)],
+    bot: [...new Set(trimmedBot)],
     notes: submittedNotes,
   };
 
@@ -200,6 +219,7 @@ export async function handlePutAllowlistRequest(
     ...submitted.telegram.map((entry) => String(entry)),
     ...submitted.whatsapp,
     ...submitted.email,
+    ...submitted.bot,
   ]);
   const prunedNotes: Record<string, string> = {};
   for (const [key, value] of Object.entries(submitted.notes)) {
@@ -300,15 +320,18 @@ const ALLOWLIST_PAGE_CONTENT = `<div class="sb-page-h">
                       <option value="email">Email</option>
                       <option value="telegram">Telegram</option>
                       <option value="whatsapp">WhatsApp</option>
+                      <option value="bot">Bot</option>
                     </select>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
                   </div>
                   <div class="sb-mobile-only">
-                    <div class="sb-seg" id="add-service-seg" role="group" aria-label="Service" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr))">
+                    <!-- Three columns, not one per service: five columns would be narrower than the longest label on a phone screen. -->
+                    <div class="sb-seg" id="add-service-seg" role="group" aria-label="Service" style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr))">
                       <button type="button" class="is-active" data-requires-load disabled data-action="pick-service" data-service="signal" style="height:38px;justify-content:center">Signal</button>
                       <button type="button" data-requires-load disabled data-action="pick-service" data-service="email" style="height:38px;justify-content:center">Email</button>
                       <button type="button" data-requires-load disabled data-action="pick-service" data-service="telegram" style="height:38px;justify-content:center;padding:0 6px">Telegram</button>
                       <button type="button" data-requires-load disabled data-action="pick-service" data-service="whatsapp" style="height:38px;justify-content:center;padding:0 6px">WhatsApp</button>
+                      <button type="button" data-requires-load disabled data-action="pick-service" data-service="bot" style="height:38px;justify-content:center;padding:0 6px">Bot</button>
                     </div>
                   </div>
                 </div>
@@ -365,16 +388,17 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
     shieldBig: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v6c0 4.5 3.4 8.2 8 9 4.6-.8 8-4.5 8-9V6z"></path></svg>'
   };
 
-  var SERVICE_ORDER = ["signal", "email", "telegram", "whatsapp"];
-  var SERVICE_LABEL = { signal: "Signal", email: "Email", telegram: "Telegram", whatsapp: "WhatsApp" };
+  var SERVICE_ORDER = ["signal", "email", "telegram", "whatsapp", "bot"];
+  var SERVICE_LABEL = { signal: "Signal", email: "Email", telegram: "Telegram", whatsapp: "WhatsApp", bot: "Bot" };
 
   var state = {
     signal: [],
     telegram: [],
     whatsapp: [],
     email: [],
+    bot: [],
     notes: {},
-    owner: { signal: [], telegram: [], whatsapp: [], email: [] },
+    owner: { signal: [], telegram: [], whatsapp: [], email: [], bot: [] },
     rejected: [],
     filter: "all",
     search: "",
@@ -431,7 +455,8 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
     return state.signal.map(String).indexOf(key) !== -1 ||
       state.telegram.map(String).indexOf(key) !== -1 ||
       state.whatsapp.map(String).indexOf(key) !== -1 ||
-      state.email.map(String).indexOf(key) !== -1;
+      state.email.map(String).indexOf(key) !== -1 ||
+      state.bot.map(String).indexOf(key) !== -1;
   }
   function rowKey(service, value) { return service + "|" + String(value); }
 
@@ -464,12 +489,29 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
     if (value !== "*" && !/^\\+[1-9]\\d{1,14}$/.test(value)) { return { error: "Use the international format (E.164), like +1234567890." }; }
     return { value: value };
   }
+  function validateBot(raw) {
+    var value = String(raw).trim();
+    if (!value) { return { error: "Enter a host name." }; }
+    // The server accepts a bot entry only when it is a bare host name in the
+    // form the URL parser reports, with no "*", because bot entries are
+    // matched by exact string comparison. The same rule here keeps the error
+    // next to the field instead of surfacing only after the save.
+    var canonical;
+    try {
+      canonical = value.indexOf("*") === -1 && new URL("https://" + value).host === value;
+    } catch (error) {
+      canonical = false;
+    }
+    if (!canonical) { return { error: "Enter only a host name, optionally with a port, like bot.example.com. There is no * for bots." }; }
+    return { value: value };
+  }
 
   var FIELD = {
     signal: { label: "Phone number", placeholder: "+44 7700 900000", hint: "Phone number, UUID, or group ID, or * to allow anyone on Signal.", validate: validateSignal },
     email: { label: "Email address", placeholder: "name@example.com", hint: "Or * to allow anyone on email.", validate: validateEmail },
     telegram: { label: "Numeric user ID", placeholder: "123456789", hint: "A numeric user ID, or * to allow anyone on Telegram.", validate: validateTelegram },
-    whatsapp: { label: "Phone number", placeholder: "+1234567890", hint: "International format, or * to allow anyone on WhatsApp.", validate: validateWhatsapp }
+    whatsapp: { label: "Phone number", placeholder: "+1234567890", hint: "International format, or * to allow anyone on WhatsApp.", validate: validateWhatsapp },
+    bot: { label: "Host name", placeholder: "bot.example.com", hint: "The host name of the other bot. HTTPS only.", validate: validateBot }
   };
 
   function captureData() {
@@ -478,12 +520,14 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
       telegram: state.telegram.slice(),
       whatsapp: state.whatsapp.slice(),
       email: state.email.slice(),
+      bot: state.bot.slice(),
       notes: Object.assign({}, state.notes),
       owner: {
         signal: state.owner.signal.slice(),
         telegram: state.owner.telegram.slice(),
         whatsapp: state.owner.whatsapp.slice(),
-        email: state.owner.email.slice()
+        email: state.owner.email.slice(),
+        bot: state.owner.bot.slice()
       }
     };
   }
@@ -492,6 +536,7 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
     state.telegram = snapshot.telegram;
     state.whatsapp = snapshot.whatsapp;
     state.email = snapshot.email;
+    state.bot = snapshot.bot;
     state.notes = snapshot.notes;
     state.owner = snapshot.owner;
   }
@@ -502,12 +547,16 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
     state.telegram = allowlist.telegram.slice();
     state.whatsapp = allowlist.whatsapp.slice();
     state.email = allowlist.email.slice();
+    state.bot = allowlist.bot.slice();
     state.notes = Object.assign({}, allowlist.notes);
     state.owner = {
       signal: owners.signal.slice(),
       telegram: owners.telegram.slice(),
       whatsapp: owners.whatsapp.slice(),
-      email: owners.email.slice()
+      email: owners.email.slice(),
+      // The owner has no identity on the bot service, so this list is always
+      // empty and no bot row is ever shown as locked.
+      bot: []
     };
   }
 
@@ -562,7 +611,7 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
 
   function computeCounts() {
     var rows = buildRows();
-    var counts = { all: rows.length, signal: 0, email: 0, telegram: 0, whatsapp: 0 };
+    var counts = { all: rows.length, signal: 0, email: 0, telegram: 0, whatsapp: 0, bot: 0 };
     for (var i = 0; i < rows.length; i++) {
       counts[rows[i].service] += 1;
     }
@@ -667,7 +716,8 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
     if (rows.length === 0) {
       if (state.filter !== "all") {
         var label = SERVICE_LABEL[state.filter];
-        html = stateBlock("search", "No " + label + " entries", "Nobody on " + label + " can message the bot.", true);
+        var nobody = state.filter === "bot" ? "No other Stavrobot can message this bot." : "Nobody on " + label + " can message the bot.";
+        html = stateBlock("search", "No " + label + " entries", nobody, true);
       } else if (query) {
         html = stateBlock("search", "No matching entries", "Try a different search.");
       } else {
@@ -853,6 +903,7 @@ const ALLOWLIST_PAGE_SCRIPT = `<script>
         telegram: state.telegram,
         whatsapp: state.whatsapp,
         email: state.email,
+        bot: state.bot,
         notes: state.notes
       })
     }).then(function (response) {

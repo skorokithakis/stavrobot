@@ -54,6 +54,7 @@ import { serveSharedStylesheet, serveFontFile } from "./assets.js";
 import { handleEmailWebhookRequest } from "./email.js";
 import { handlePebbleIndexWebhookRequest } from "./pebble-index.js";
 import { handleOpenAiApiRequest } from "./openai-api.js";
+import { handleBotMessageRequest, handleBotVerifyRequest } from "./bot.js";
 import { initializeEmailTransport } from "./email-api.js";
 import { log } from "./log.js";
 
@@ -76,6 +77,13 @@ export function isPublicRoute(method: string, pathname: string): boolean {
     return true;
   }
   if (method === "POST" && pathname === "/v1/chat/completions") {
+    return true;
+  }
+  // Bot messaging between two Stavrobot instances is public because the peer
+  // cannot send this app's password. The message route checks the bot allowlist
+  // and proves the sender by a call-back before it acts on anything the sender
+  // supplied; the verify route answers only for a token this app issued itself.
+  if (method === "POST" && (pathname === "/bot/message" || pathname === "/bot/verify")) {
     return true;
   }
   // Pages have per-row auth: the route handler checks is_public and enforces auth itself.
@@ -642,6 +650,10 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       (request.method === "POST" && pathname === "/v1/chat/completions")
     ) {
       void handleOpenAiApiRequest(request, response, config.openaiApi?.token, pathname);
+    } else if (request.method === "POST" && pathname === "/bot/message") {
+      void handleBotMessageRequest(request, response, config, pool);
+    } else if (request.method === "POST" && pathname === "/bot/verify") {
+      void handleBotVerifyRequest(request, response);
     } else if (request.method === "GET" && pathname === "/login") {
       serveLoginPage(response, config);
     } else if (request.method === "GET" && pathname === "/login/events") {
