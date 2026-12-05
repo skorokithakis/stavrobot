@@ -57,14 +57,8 @@ import { handleOpenAiApiRequest } from "./openai-api.js";
 import { handleBotMessageRequest, handleBotVerifyRequest } from "./bot.js";
 import { initializeEmailTransport } from "./email-api.js";
 import { log } from "./log.js";
-
-const CSP_HEADER_VALUE =
-  "default-src 'self'; " +
-  "script-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; " +
-  "style-src 'self' 'unsafe-inline'; " +
-  "font-src 'self'; " +
-  "img-src 'self' data:; " +
-  "connect-src 'self'";
+import { CSP_HEADER_VALUE } from "./csp.js";
+import { validatePageHeaders, validatePageMimetype } from "./pages.js";
 
 export function isPublicRoute(method: string, pathname: string): boolean {
   if (method === "POST" && pathname === "/email/webhook") {
@@ -543,7 +537,23 @@ async function handlePageRequest(
     }
 
     log.info(`[stavrobot] Serving page: ${pagePath} (public: ${page.isPublic})`);
-    response.writeHead(200, { "Content-Type": page.mimetype });
+    // Rows written through execute_sql skip the upsert check, and writeHead applies
+    // headers one at a time, so a header Node rejects part-way through would leave
+    // the page's own Content-Security-Policy on the error response. Nothing from the
+    // page is sent unless all of it can be.
+    const invalidMimetype = validatePageMimetype(page.mimetype);
+    const invalidHeader = page.headers === null ? null : validatePageHeaders(page.headers);
+    if (invalidMimetype !== null || invalidHeader !== null) {
+      log.error(`[stavrobot] Refusing to serve page with an unusable header: ${pagePath}`);
+      response.writeHead(500, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Page has an invalid header" }));
+      return;
+    }
+    // Headers given to writeHead replace the headers set earlier with setHeader
+    // under the same case-insensitive name, so a page Content-Security-Policy
+    // replaces the global one instead of being merged with it. Content-Type is
+    // listed last because the page headers are refused it at upsert time.
+    response.writeHead(200, { ...page.headers, "Content-Type": page.mimetype });
     response.end(page.data);
   } catch (error) {
     log.error("[stavrobot] Error handling page request:", error);

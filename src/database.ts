@@ -695,11 +695,12 @@ export interface Page {
   isPublic: boolean;
   queries: Record<string, string> | null;
   mutations: Record<string, string> | null;
+  headers: Record<string, string> | null;
 }
 
 export async function getPageByPath(pool: pg.Pool, path: string): Promise<Page | null> {
   const result = await pool.query(
-    "SELECT mimetype, data, is_public, queries, mutations FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [path],
   );
   if (result.rows.length === 0) {
@@ -717,6 +718,7 @@ export async function getPageByPath(pool: pg.Pool, path: string): Promise<Page |
     isPublic: row.is_public as boolean,
     queries: row.queries as Record<string, string> | null,
     mutations: row.mutations as Record<string, string> | null,
+    headers: row.headers as Record<string, string> | null,
   };
 }
 
@@ -781,6 +783,7 @@ export async function upsertPage(
   isPublic?: boolean,
   queries?: Record<string, string>,
   mutations?: Record<string, string>,
+  headers?: Record<string, string>,
 ): Promise<string> {
   // Fetch the latest existing version (if any) to carry forward unchanged fields
   // and to compute the next version number.
@@ -791,8 +794,9 @@ export async function upsertPage(
     is_public: boolean;
     queries: Record<string, string> | null;
     mutations: Record<string, string> | null;
+    headers: Record<string, string> | null;
   }>(
-    "SELECT version, mimetype, data, is_public, queries, mutations FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT version, mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [path],
   );
 
@@ -802,9 +806,9 @@ export async function upsertPage(
       return "Error: content and mimetype are required when creating a new page.";
     }
     await pool.query(
-      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, version)
-       VALUES ($1, $2, convert_to($3, 'UTF8'), $4, $5, $6, 1)`,
-      [path, mimetype, content, isPublic ?? false, queries !== undefined ? JSON.stringify(queries) : null, mutations !== undefined ? JSON.stringify(mutations) : null],
+      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
+       VALUES ($1, $2, convert_to($3, 'UTF8'), $4, $5, $6, $7, 1)`,
+      [path, mimetype, content, isPublic ?? false, queries !== undefined ? JSON.stringify(queries) : null, mutations !== undefined ? JSON.stringify(mutations) : null, headers !== undefined ? JSON.stringify(headers) : null],
     );
     return `Page created at /pages/${path}`;
   }
@@ -812,8 +816,8 @@ export async function upsertPage(
   const latest = existing.rows[0];
 
   // For updates, at least one field must be provided.
-  if (mimetype === undefined && content === undefined && isPublic === undefined && queries === undefined && mutations === undefined) {
-    return "Error: no fields to update. Provide at least one of mimetype, content, is_public, queries, or mutations.";
+  if (mimetype === undefined && content === undefined && isPublic === undefined && queries === undefined && mutations === undefined && headers === undefined) {
+    return "Error: no fields to update. Provide at least one of mimetype, content, is_public, queries, mutations, or headers.";
   }
 
   const nextVersion = latest.version + 1;
@@ -821,19 +825,20 @@ export async function upsertPage(
   const newIsPublic = isPublic ?? latest.is_public;
   const newQueries = queries !== undefined ? JSON.stringify(queries) : (latest.queries !== null ? JSON.stringify(latest.queries) : null);
   const newMutations = mutations !== undefined ? JSON.stringify(mutations) : (latest.mutations !== null ? JSON.stringify(latest.mutations) : null);
+  const newHeaders = headers !== undefined ? JSON.stringify(headers) : (latest.headers !== null ? JSON.stringify(latest.headers) : null);
 
   if (content !== undefined) {
     await pool.query(
-      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, version)
-       VALUES ($1, $2, convert_to($3, 'UTF8'), $4, $5, $6, $7)`,
-      [path, newMimetype, content, newIsPublic, newQueries, newMutations, nextVersion],
+      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
+       VALUES ($1, $2, convert_to($3, 'UTF8'), $4, $5, $6, $7, $8)`,
+      [path, newMimetype, content, newIsPublic, newQueries, newMutations, newHeaders, nextVersion],
     );
   } else {
     // Carry forward the existing data unchanged.
     await pool.query(
-      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, version)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [path, newMimetype, latest.data, newIsPublic, newQueries, newMutations, nextVersion],
+      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [path, newMimetype, latest.data, newIsPublic, newQueries, newMutations, newHeaders, nextVersion],
     );
   }
 
@@ -849,8 +854,9 @@ export async function deletePage(pool: pg.Pool, path: string): Promise<boolean> 
     is_public: boolean;
     queries: Record<string, string> | null;
     mutations: Record<string, string> | null;
+    headers: Record<string, string> | null;
   }>(
-    "SELECT version, mimetype, data, is_public, queries, mutations FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT version, mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [path],
   );
 
@@ -867,9 +873,9 @@ export async function deletePage(pool: pg.Pool, path: string): Promise<boolean> 
 
   const nextVersion = latest.version + 1;
   await pool.query(
-    `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, version)
-     VALUES ($1, $2, convert_to('', 'UTF8'), $3, $4, $5, $6)`,
-    [path, latest.mimetype, latest.is_public, latest.queries !== null ? JSON.stringify(latest.queries) : null, latest.mutations !== null ? JSON.stringify(latest.mutations) : null, nextVersion],
+    `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
+     VALUES ($1, $2, convert_to('', 'UTF8'), $3, $4, $5, $6, $7)`,
+    [path, latest.mimetype, latest.is_public, latest.queries !== null ? JSON.stringify(latest.queries) : null, latest.mutations !== null ? JSON.stringify(latest.mutations) : null, latest.headers !== null ? JSON.stringify(latest.headers) : null, nextVersion],
   );
   return true;
 }
@@ -882,6 +888,7 @@ export interface PageVersion {
   isPublic: boolean;
   queries: Record<string, string> | null;
   mutations: Record<string, string> | null;
+  headers: Record<string, string> | null;
   createdAt: Date;
 }
 
@@ -896,9 +903,10 @@ export async function readPage(pool: pg.Pool, path: string, version?: number): P
       is_public: boolean;
       queries: Record<string, string> | null;
       mutations: Record<string, string> | null;
+      headers: Record<string, string> | null;
       created_at: Date;
     }>(
-      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, is_public, queries, mutations, created_at FROM pages WHERE path = $1 AND version = $2",
+      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, is_public, queries, mutations, headers, created_at FROM pages WHERE path = $1 AND version = $2",
       [path, version],
     );
   } else {
@@ -910,9 +918,10 @@ export async function readPage(pool: pg.Pool, path: string, version?: number): P
       is_public: boolean;
       queries: Record<string, string> | null;
       mutations: Record<string, string> | null;
+      headers: Record<string, string> | null;
       created_at: Date;
     }>(
-      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, is_public, queries, mutations, created_at FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, is_public, queries, mutations, headers, created_at FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
       [path],
     );
   }
@@ -928,6 +937,7 @@ export async function readPage(pool: pg.Pool, path: string, version?: number): P
     isPublic: row.is_public,
     queries: row.queries,
     mutations: row.mutations,
+    headers: row.headers,
     createdAt: row.created_at,
   };
 }
@@ -961,8 +971,9 @@ export async function restorePageVersion(pool: pg.Pool, path: string, version: n
     is_public: boolean;
     queries: Record<string, string> | null;
     mutations: Record<string, string> | null;
+    headers: Record<string, string> | null;
   }>(
-    "SELECT mimetype, data, is_public, queries, mutations FROM pages WHERE path = $1 AND version = $2",
+    "SELECT mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 AND version = $2",
     [path, version],
   );
   if (sourceResult.rows.length === 0) {
@@ -977,9 +988,9 @@ export async function restorePageVersion(pool: pg.Pool, path: string, version: n
   const nextVersion = (maxResult.rows[0].max_version ?? 0) + 1;
 
   await pool.query(
-    `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, version)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [path, source.mimetype, source.data, source.is_public, source.queries !== null ? JSON.stringify(source.queries) : null, source.mutations !== null ? JSON.stringify(source.mutations) : null, nextVersion],
+    `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [path, source.mimetype, source.data, source.is_public, source.queries !== null ? JSON.stringify(source.queries) : null, source.mutations !== null ? JSON.stringify(source.mutations) : null, source.headers !== null ? JSON.stringify(source.headers) : null, nextVersion],
   );
 
   return `Page '${path}' restored from version ${version} as version ${nextVersion}.`;

@@ -1,17 +1,56 @@
+import http from "http";
 import pg from "pg";
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { upsertPage, deletePage, readPage, listPageVersions, restorePageVersion } from "./database.js";
 import { toolError, toolSuccess } from "./tool-result.js";
+import { CSP_HEADER_VALUE } from "./csp.js";
+
+// The server derives these from the page row or the connection itself. A stored
+// copy would be ignored at best and could desynchronise the response at worst.
+// Trailer is included because Node accepts the name and only fails when the
+// response turns out not to use chunked encoding.
+const RESERVED_PAGE_HEADERS = new Set(["content-type", "content-length", "transfer-encoding", "trailer", "connection", "set-cookie"]);
+
+// Returns a message when Node would reject this name or value, or null when it accepts both.
+function invalidHeaderEntry(name: string, value: string): string | null {
+  try {
+    http.validateHeaderName(name);
+    http.validateHeaderValue(name, value);
+  } catch (error) {
+    return `Error: invalid header '${name}': ${error instanceof Error ? error.message : String(error)}`;
+  }
+  return null;
+}
+
+// Returns a message for toolError() when the headers cannot be stored, or null when they can.
+export function validatePageHeaders(headers: Record<string, string>): string | null {
+  for (const [name, value] of Object.entries(headers)) {
+    if (RESERVED_PAGE_HEADERS.has(name.toLowerCase())) {
+      return `Error: the '${name}' header cannot be set on a page. Set the mimetype for Content-Type; the server manages Content-Length, Transfer-Encoding, Trailer, Connection, and Set-Cookie itself.`;
+    }
+    const message = invalidHeaderEntry(name, value);
+    if (message !== null) {
+      return message;
+    }
+  }
+  return null;
+}
+
+// The mimetype is sent as the Content-Type value, so it has to survive the check a header value gets.
+// Returns a message when it does not, or null when it can be sent.
+export function validatePageMimetype(mimetype: string): string | null {
+  return invalidHeaderEntry("Content-Type", mimetype);
+}
 
 const MANAGE_PAGES_HELP_TEXT = `manage_pages: create, update, delete, read, and version web pages.
 
 Versioning: every upsert creates a new version row. Delete inserts a tombstone (empty data) as a new version. Old versions are never removed, so you can always restore them.
 
 Actions:
-- upsert: create or update a page. Parameters: path (required), mimetype (required for new pages), content (required for new pages), is_public (optional), queries (optional), mutations (optional).
+- upsert: create or update a page. Parameters: path (required), mimetype (required for new pages), content (required for new pages), is_public (optional), queries (optional), mutations (optional), headers (optional).
 - delete: delete a page by path (inserts a tombstone). Parameters: path (required).
-- read: read a page. Parameters: path (required), version (optional integer — omit for latest). Returns the full row including path, version, mimetype, data, is_public, queries, mutations, and created_at. Tombstone versions are returned as-is (empty data).
+- read: read a page. Parameters: path (required), version (optional integer — omit for latest). Returns the full row including path, version, mimetype, data, is_public, queries, mutations, headers, and created_at. Tombstone versions are returned as-is (empty data).
 - list_versions: list all versions of a page. Parameters: path (required). Returns version number, created_at, and whether the version is a tombstone (empty content).
 - restore_version: restore an old version by copying it as a new version. Parameters: path (required), version (required integer). Works for un-deleting too — restore a pre-tombstone version.
 - help: show this help text.
@@ -23,6 +62,14 @@ On an existing page, omit any field to keep its current value. On a new page, co
 The queries parameter maps query names to SQL strings (SELECT/WITH only). Use $param:name placeholders for parameters the client supplies via query string. Page JS fetches data via GET /api/pages/<path>/queries/<name>?param1=value1. The response is a JSON array of row objects. Query endpoints inherit the page's visibility: public pages have public query endpoints (no auth needed), private pages have private query endpoints (auth required; the browser is already authenticated by the page load).
 
 The mutations parameter maps mutation names to SQL strings (any statement, but a single statement per name). Use $param:name placeholders for parameters the client supplies in a JSON body. Page JS runs them via POST /api/pages/<path>/mutations/<name> with a JSON object body whose top-level keys supply the $param:name values. The response is {"rowCount": n, "rows": [...]}. Missing keys return 400. Mutation endpoints ALWAYS require authentication, even for public pages, so they are safe for writes. Unlike queries, mutations are not run in a read-only transaction and may modify data.
+
+Custom headers: the headers parameter maps header names to string values and is served with the page on GET /pages/<path>, and nowhere else. Omit it on an update to keep the page's current headers; pass {} to clear them. Content-Type (set the mimetype instead), Content-Length, Transfer-Encoding, Trailer, Connection, and Set-Cookie are refused.
+
+Content-Security-Policy: every response carries this default policy:
+
+${CSP_HEADER_VALUE}
+
+A page that sets its own Content-Security-Policy header replaces the default completely (the two are never merged), so the page's value must be a full policy: start from the default above and change only what the page needs. Pages share the app's origin with every other page and with the authenticated app itself, so a loose policy on one page weakens them all. Allow only the specific origins the page needs (for example the exact tile hosts in img-src) and never use wildcards such as * or https:.
 
 Security constraint: NEVER set is_public to true unless the user has *explicitly* and *unambiguously* said they want THIS SPECIFIC PAGE publicly accessible. Default to false. Only set true if the user says something clearly intentional such as "make this page public". When in doubt, keep it private.
 
@@ -77,6 +124,7 @@ export function createManagePagesTool(pool: pg.Pool): AgentTool {
       is_public: Type.Optional(Type.Boolean({ description: "Whether the page is publicly accessible without authentication. Defaults to false for new pages." })),
       queries: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Maps query names to SQL strings. Use $param:name placeholders for parameters the client supplies via query string." })),
       mutations: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Maps mutation names to SQL strings. Any statement, but a single statement per name. Use $param:name placeholders for parameters the client supplies in a JSON body. Mutation endpoints always require authentication." })),
+      headers: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Custom response headers served with the page, e.g. a page-specific Content-Security-Policy. Omit to keep the current headers, pass {} to clear them." })),
       version: Type.Optional(Type.Number({ description: "Version number. Used with read and restore_version actions." })),
     }),
     execute: async (
@@ -91,6 +139,7 @@ export function createManagePagesTool(pool: pg.Pool): AgentTool {
         is_public?: boolean;
         queries?: Record<string, string>;
         mutations?: Record<string, string>;
+        headers?: Record<string, string>;
         version?: number;
       };
 
@@ -105,7 +154,14 @@ export function createManagePagesTool(pool: pg.Pool): AgentTool {
           return toolError("Error: path is required for upsert.");
         }
 
-        const message = await upsertPage(pool, raw.path, raw.mimetype, raw.content, raw.is_public, raw.queries, raw.mutations);
+        if (raw.headers !== undefined) {
+          const headerError = validatePageHeaders(raw.headers);
+          if (headerError !== null) {
+            return toolError(headerError);
+          }
+        }
+
+        const message = await upsertPage(pool, raw.path, raw.mimetype, raw.content, raw.is_public, raw.queries, raw.mutations, raw.headers);
         return toolSuccess(message);
       }
 
@@ -139,6 +195,7 @@ export function createManagePagesTool(pool: pg.Pool): AgentTool {
           is_public: page.isPublic,
           queries: page.queries,
           mutations: page.mutations,
+          headers: page.headers,
           created_at: page.createdAt,
         }, null, 2);
 

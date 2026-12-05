@@ -351,7 +351,10 @@ public or private.
 
 - `GET /pages/<path>` (**public route, per-page auth**). Serves the latest version of the
   page with its stored MIME type. Private pages require Basic auth. Deleted or unknown
-  pages return `404`.
+  pages return `404`. A page may define its own response headers (for example a
+  page-specific `Content-Security-Policy`); these are sent with the page itself and
+  replace the app-wide header of the same name, and a page `Content-Security-Policy`
+  replaces the app-wide policy rather than extending it.
 - `GET /api/pages/<path>/queries/<name>` (**public route, per-page auth**). Runs a named
   read-only SQL query stored with the page and returns the rows as a JSON array. Query
   placeholders of the form `$param:foo` are filled from the `?foo=` query string; a

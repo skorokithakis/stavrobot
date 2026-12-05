@@ -601,7 +601,7 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
 | `compactions` | Summarised history snapshots (up_to_message_id boundary); only the latest row per agent is retained |
 | `scratchpad` | Per-agent on-demand knowledge (agent_id FK; title injected, body fetched on read via manage_knowledge) |
 | `cron_entries` | Per-agent scheduled entries (agent_id FK; cron expression or one-shot fire_at). Fired entries are routed to their owning agent. |
-| `pages` | LLM-authored pages (path, mimetype, data BYTEA, is_public, queries JSONB, mutations JSONB, version INTEGER); append-only versioning — each update inserts a new row; empty `data` is a tombstone |
+| `pages` | LLM-authored pages (path, mimetype, data BYTEA, is_public, queries JSONB, mutations JSONB, headers JSONB, version INTEGER); append-only versioning — each update inserts a new row; empty `data` is a tombstone |
 | `agents` | Subagent definitions (name, system_prompt, allowed_tools TEXT[], allowed_plugins TEXT[]) |
 | `interlocutors` | Contact records (display_name, owner bool, enabled bool, mentions_only bool, agent_id FK) |
 | `interlocutor_identities` | Per-channel identifiers (service, identifier; nullable for soft-delete) |
@@ -626,6 +626,24 @@ Migrations are additive `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements.
 - `POST /api/pages/*/mutations/*` is deliberately not public. It always requires Basic
   Auth, regardless of the page's `is_public` flag, and also requires a JSON content type
   as CSRF protection.
+
+### Response headers and Content-Security-Policy
+
+- Every response gets `Content-Security-Policy` through `setHeader` when the request
+  arrives, with the value `CSP_HEADER_VALUE` (`src/csp.ts`). That is the only header the
+  server sets globally.
+- A page row may carry `headers` (JSONB, a name-to-string map). `handlePageRequest`
+  passes them to `writeHead` on the `200` response of `GET /pages/<path>`, where they
+  replace any global header of the same name. A page `Content-Security-Policy` therefore
+  replaces the global policy outright; the two are never merged. Error responses
+  (`401`, `404`, `500`) and the query and mutation endpoints carry global headers only.
+- `manage_pages` validates `headers` before storing them: names and values must pass
+  Node's `http.validateHeaderName`/`http.validateHeaderValue`, and `Content-Type`,
+  `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, and `Set-Cookie` are refused
+  (case-insensitively) because the server or the connection owns them. Rows written by
+  `execute_sql` bypass that check, so `handlePageRequest` runs the same check on the stored
+  mimetype and headers before sending anything; a page that fails it answers `500` with
+  global headers only.
 - `POST /pebble-index/webhook` requires Basic Auth. It accepts a multipart Pebble Index
   ring recording and queues it directly for the main agent.
 - `plugin-runner` and `coder` also enforce Basic Auth on all endpoints.

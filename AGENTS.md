@@ -265,7 +265,7 @@ changes.  This file is the plugin authoring guide used by the coder agent.
 
 ## Pages
 
-- The `pages` table schema: `id` (serial PK), `path` (text), `version` (integer), `mimetype` (text), `data` (BYTEA), `is_public` (boolean, default false), `queries` (JSONB, nullable), `mutations` (JSONB, nullable), `created_at` (timestamptz). Unique constraint on `(path, version)`.
+- The `pages` table schema: `id` (serial PK), `path` (text), `version` (integer), `mimetype` (text), `data` (BYTEA), `is_public` (boolean, default false), `queries` (JSONB, nullable), `mutations` (JSONB, nullable), `headers` (JSONB, nullable), `created_at` (timestamptz). Unique constraint on `(path, version)`.
 - Versioning model: every edit inserts a new version row; a delete inserts a tombstone (empty data). Old versions are never removed.
 - Pages are served at `GET /pages/<path>` — the latest version is returned. If the latest version is a tombstone (empty data), the page is treated as deleted (404).
 - `is_public` controls auth: false requires authentication, true is publicly accessible.
@@ -273,6 +273,7 @@ changes.  This file is the plugin authoring guide used by the coder agent.
 - The `/pages/` prefix is whitelisted in `isPublicRoute` so the route is reachable without a session cookie, but the route handler enforces auth for non-public pages.
 - Named queries: pages can define SQL queries in the `queries` JSONB column, fetchable via `GET /api/pages/<path>/queries/<name>`.
 - Named mutations: pages can define SQL mutations in the `mutations` JSONB column, run via `POST /api/pages/<path>/mutations/<name>`. Mutation endpoints always require auth even for public pages, require a JSON content type (CSRF protection), allow any SQL verb but only a single statement, and are not run in a read-only transaction.
+- Custom headers: pages can define response headers in the `headers` JSONB column (a name-to-string map), sent on the 200 response of `GET /pages/<path>` only. They are validated at `manage_pages` upsert with `http.validateHeaderName`/`http.validateHeaderValue`; `Content-Type`, `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, and `Set-Cookie` are refused. The same check runs on the stored mimetype and headers before a page is served. A page `Content-Security-Policy` replaces the global one (`CSP_HEADER_VALUE` in `src/csp.ts`) and is never merged with it.
 
 ## General rules
 

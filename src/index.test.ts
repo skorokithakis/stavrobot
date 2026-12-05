@@ -8,6 +8,7 @@ import type { Config } from "./config.js";
 import { log } from "./log.js";
 import { enqueueMessage } from "./queue.js";
 import { saveAttachment } from "./uploads.js";
+import { CSP_HEADER_VALUE } from "./csp.js";
 
 // Mock queue and uploads so handleChatRequest tests don't need real infrastructure.
 vi.mock("./queue.js", () => ({
@@ -717,6 +718,42 @@ function sendRawRequest(server: http.Server, rawRequest: string): Promise<string
     socket.on("error", reject);
   });
 }
+
+describe("page response headers", () => {
+  it("serves a page's own Content-Security-Policy in place of the global one", async () => {
+    const pagePolicy = "default-src 'self'; img-src https://tiles.example.com";
+    const pool = {
+      query: vi.fn().mockImplementation((text: string, values: string[]) => {
+        const isKnownPage = values[0] === "map";
+        return Promise.resolve({
+          rows: isKnownPage ? [{ mimetype: "text/html", data: Buffer.from("<h1>Map</h1>"), is_public: true, queries: null, mutations: null, headers: { "Content-Security-Policy": pagePolicy } }] : [],
+          rowCount: isKnownPage ? 1 : 0,
+        } as unknown as QueryResult);
+      }),
+    } as unknown as Pool;
+    const server = createAppServer({} as unknown as Config, pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const pageResponse = await sendRawRequest(server, "GET /pages/map HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(pageResponse.startsWith("HTTP/1.1 200 ")).toBe(true);
+      // Counting occurrences also catches the two policies being sent side by side,
+      // which a browser would apply as one intersection rather than the page's policy.
+      const policyCount = pageResponse.toLowerCase().split("content-security-policy:").length - 1;
+      expect(policyCount).toBe(1);
+      expect(pageResponse).toContain(`Content-Security-Policy: ${pagePolicy}\r\n`);
+      expect(pageResponse).not.toContain(CSP_HEADER_VALUE);
+
+      // A missing page keeps the global policy only.
+      const missingResponse = await sendRawRequest(server, "GET /pages/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(missingResponse.startsWith("HTTP/1.1 404 ")).toBe(true);
+      expect(missingResponse).toContain(`Content-Security-Policy: ${CSP_HEADER_VALUE}`);
+      expect(missingResponse).not.toContain(pagePolicy);
+    } finally {
+      server.close();
+    }
+  });
+});
 
 describe("createAppServer request URL parsing", () => {
   it("ignores a malformed Host header, rejects a malformed request target, and keeps serving", async () => {
