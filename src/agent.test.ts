@@ -37,7 +37,6 @@ vi.mock("./database.js", () => ({
 }));
 vi.mock("./config.js", () => ({
   loadPostgresConfig: vi.fn().mockReturnValue({}),
-  OWNER_CHANNELS: [],
 }));
 vi.mock("./log.js", () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },

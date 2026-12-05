@@ -5,6 +5,7 @@ import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { Agent, type AgentTool, type AgentToolResult, type AgentMessage, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
+import { CHANNEL_BEHAVIOUR, CHANNEL_NAMES, getChannel } from "../channels.js";
 import type { FileAttachment } from "../uploads.js";
 import { getApiKey, AuthError } from "../auth.js";
 import { executeSql, loadMessages, saveMessage, saveCompaction, loadLatestCompaction, loadAllMemories, upsertMemory, deleteMemory, upsertScratchpad, deleteScratchpad, readScratchpad, createCronEntry, updateCronEntry, deleteCronEntry, listCronEntries, loadAllScratchpadTitles, getMainAgentId, isOwnerIdentity, loadAgent, type Memory, type Agent as AgentRow } from "../database.js";
@@ -31,7 +32,6 @@ import {
   buildPromptSuffix,
   AUTO_SEARCH_MIN_LENGTH,
   AUTO_SEARCH_LIMIT,
-  AUTO_SEARCH_SOURCES,
   buildAutoSearchBlock,
   pendingAutoSearchBlocks,
   estimateTokens,
@@ -63,7 +63,6 @@ export {
   AUTO_SEARCH_MIN_LENGTH,
   AUTO_SEARCH_LIMIT,
   AUTO_SEARCH_SNIPPET_LENGTH,
-  AUTO_SEARCH_SOURCES,
   buildAutoSearchBlock,
   pendingAutoSearchBlocks,
   CHARS_PER_TOKEN,
@@ -103,12 +102,10 @@ let compactionInProgress = false;
 // turns corrupting agent.state. Set on entry, cleared in a finally block.
 let handlePromptInProgress = false;
 
-// Inbound chat sources whose subagents are nudged when they end a turn without
-// a send tool call but left text that the queue would forward to the main
-// agent. Other sources (agent, email, cli, cron, etc.) are not nudged.
-const CHAT_TRIGGER_SOURCES = ["signal", "telegram", "whatsapp"];
-
-const SEND_TOOL_NAMES = ["send_signal_message", "send_telegram_message", "send_whatsapp_message", "send_email"];
+// A call to any of these tools stops the nudge. Only the tool name is checked,
+// not the recipient, so a send to someone else on another channel also counts.
+// The names come from the channel table.
+const SEND_TOOL_NAMES: ReadonlySet<string> = new Set(CHANNEL_NAMES.map((channelName) => CHANNEL_BEHAVIOUR[channelName].sendToolName));
 
 const NO_SEND_NUDGE_TEXT = "[System notice] You finished your turn without sending anything to the person or group who messaged you. They do not see your final response; only the main agent does. If any part of it was meant for them, send it now with the send tool for this channel. If you chose not to reply, do not send anything. Then give your final response for the main agent again, or exactly NOTHING_TO_REPORT if you have nothing for it.";
 
@@ -922,7 +919,7 @@ async function runHandlePrompt(
   if (
     isMainAgent &&
     source !== undefined &&
-    AUTO_SEARCH_SOURCES.includes(source) &&
+    getChannel(source)?.autoSearch === true &&
     resolvedMessage !== undefined &&
     resolvedMessage.length >= AUTO_SEARCH_MIN_LENGTH
   ) {
@@ -1029,7 +1026,7 @@ async function runHandlePrompt(
         const message = event.message;
         if (message.role === "assistant") {
           const assistantMessage = message as unknown as AssistantMessage;
-          if (assistantMessage.content.some((block) => block.type === "toolCall" && SEND_TOOL_NAMES.includes(block.name))) {
+          if (assistantMessage.content.some((block) => block.type === "toolCall" && SEND_TOOL_NAMES.has(block.name))) {
             sendToolCallObserved = true;
           }
           if (assistantMessage.stopReason === "error" || assistantMessage.stopReason === "aborted") {
@@ -1086,7 +1083,7 @@ async function runHandlePrompt(
       if (
         !isMainAgent &&
         source !== undefined &&
-        CHAT_TRIGGER_SOURCES.includes(source) &&
+        getChannel(source)?.nudgesSilentSubagent === true &&
         !sendToolCallObserved &&
         !agent.state.errorMessage &&
         shouldForwardSubagentFinalText(extractFinalAssistantText(agent.state.messages))

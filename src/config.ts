@@ -1,5 +1,6 @@
 import fs from "fs";
 import TOML from "@iarna/toml";
+import type { ChannelName } from "./channels.js";
 import { log } from "./log.js";
 
 const SYSTEM_PROMPT_PATH = "prompts/system-prompt.txt";
@@ -55,15 +56,11 @@ export interface OpenaiApiConfig {
   token: string;
 }
 
-export interface OwnerConfig {
+// The per-channel identity fields are typed from the channel table, so a channel
+// added there can be given an owner identity here without editing this file.
+export type OwnerConfig = {
   name: string;
-  signal?: string;
-  telegram?: string;
-  whatsapp?: string;
-  email?: string;
-}
-
-export const OWNER_CHANNELS: (keyof OwnerConfig)[] = ["signal", "telegram", "whatsapp", "email"];
+} & Partial<Record<ChannelName, string>>;
 
 export interface Config {
   provider: string;

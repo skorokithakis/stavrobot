@@ -1,4 +1,5 @@
 import type { Config } from "./config.js";
+import { type ChannelName, toChannelName } from "./channels.js";
 import type { Participant } from "./queue.js";
 import { log } from "./log.js";
 import { sendSignalTyping } from "./signal.js";
@@ -10,8 +11,6 @@ const TELEGRAM_REFRESH_INTERVAL_MS = 4_000;
 // that period keeps the indicator alive without sending more traffic than needed.
 const SIGNAL_REFRESH_INTERVAL_MS = 10_000;
 const WHATSAPP_REFRESH_INTERVAL_MS = 10_000;
-
-type TypingSource = "telegram" | "signal" | "whatsapp";
 
 interface TypingChannel {
   refreshIntervalMs: number;
@@ -25,16 +24,12 @@ interface TypingChannel {
 // after a later clear and re-showing the indicator.
 let typingChain: Promise<void> = Promise.resolve();
 
-function isTypingSource(source: string | undefined): source is TypingSource {
-  return source === "telegram" || source === "signal" || source === "whatsapp";
-}
-
 function createTypingChannel(
-  source: TypingSource,
+  channelName: ChannelName,
   sender: string,
   config: Config,
 ): TypingChannel | undefined {
-  switch (source) {
+  switch (channelName) {
     case "telegram": {
       const botToken = config.telegram?.botToken;
       if (botToken === undefined) {
@@ -61,7 +56,15 @@ function createTypingChannel(
         show: async (): Promise<void> => sendWhatsappPresence(sender, "composing"),
         clear: async (): Promise<void> => sendWhatsappPresence(sender, "paused"),
       };
+    case "email":
+      // Email has no typing indicator.
+      return undefined;
   }
+  // Compile-time only: this line fails to compile when a channel is added to the
+  // channel table without a case above. It is deliberately not a throw, because
+  // the indicator is cosmetic and must never fail a turn.
+  channelName satisfies never;
+  return undefined;
 }
 
 export function startTypingIndicator(
@@ -71,7 +74,8 @@ export function startTypingIndicator(
   participant: Participant | undefined,
   addressedToBot: boolean | undefined,
 ): () => void {
-  if (!isTypingSource(source) || sender === undefined) {
+  const channelName = toChannelName(source);
+  if (channelName === undefined || sender === undefined) {
     return () => {};
   }
   // Only a group message that addresses the bot gets answered, so only that
@@ -80,7 +84,7 @@ export function startTypingIndicator(
     return () => {};
   }
 
-  const channel = createTypingChannel(source, sender, config);
+  const channel = createTypingChannel(channelName, sender, config);
   if (channel === undefined) {
     return () => {};
   }

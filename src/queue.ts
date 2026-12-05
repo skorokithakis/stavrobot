@@ -11,6 +11,7 @@ import { sendWhatsappTextMessage } from "./whatsapp-api.js";
 import type { FileAttachment } from "./uploads.js";
 import { getMainAgentId, isOwnerIdentity, resolveInterlocutor, loadAgent } from "./database.js";
 import { log } from "./log.js";
+import { getChannel, toChannelName } from "./channels.js";
 import { shouldForwardSubagentFinalText } from "./subagent-report.js";
 import { startTypingIndicator } from "./typing.js";
 
@@ -19,21 +20,12 @@ export { NOTHING_TO_REPORT } from "./subagent-report.js";
 export const MAX_RETRIES = 3;
 const RETRY_DELAY_MS = 30_000;
 
-// Sources that require allowlist + interlocutor lookup before routing.
-// All other external sources route directly to the main agent.
-const GATED_SOURCES: string[] = ["signal", "telegram", "whatsapp", "email"];
-
-// Channels where the owner interacts in real-time. Used to decide whether an
-// incoming message while the agent is busy should steer the running turn
-// instead of being queued behind it.
-const INTERACTIVE_SOURCES: string[] = ["signal", "telegram", "whatsapp", "email"];
-
 function isInteractiveOwnerMessage(source: string | undefined, sender: string | undefined): boolean {
   if (source === undefined) {
     // CLI calls have no source and are always from the owner.
     return true;
   }
-  return INTERACTIVE_SOURCES.includes(source) && sender !== undefined && isOwnerIdentity(source, sender);
+  return getChannel(source)?.ownerMessagesSteer === true && sender !== undefined && isOwnerIdentity(source, sender);
 }
 
 // Whether the message currently being processed belongs to the owner's
@@ -203,7 +195,7 @@ async function resolveTargetAgent(
 
   // Non-gated external sources (e.g. pendant) route directly to the main agent
   // without allowlist or interlocutor checks.
-  if (!GATED_SOURCES.includes(source)) {
+  if (getChannel(source)?.gated !== true) {
     return {
       agentId: mainAgentId,
       senderIdentityId: undefined,
@@ -228,14 +220,10 @@ async function resolveTargetAgent(
   }
 
   // Mentions-only is a cost-saving measure, not a security boundary, so it sits
-  // next to the interlocutor lookup rather than in the allowlist. Only Signal and
-  // Telegram can report that a message addresses the bot; on any other source
-  // the flag would drop every message, so it has no effect there.
-  if (
-    interlocutor.mentionsOnly &&
-    (source === "signal" || source === "telegram") &&
-    addressedToBot !== true
-  ) {
+  // next to the interlocutor lookup rather than in the allowlist. The gate only
+  // applies to channels that report that a message addresses the bot; on any
+  // other source the flag would drop every message, so it has no effect there.
+  if (interlocutor.mentionsOnly && getChannel(source)?.reportsMentions === true && addressedToBot !== true) {
     return { dropReason: "mentions_only" };
   }
 
@@ -280,24 +268,46 @@ async function sendErrorToSource(
   config: Config,
   message: string,
 ): Promise<void> {
-  if (source === "signal" && sender !== undefined) {
-    try {
-      await sendSignalMessage(sender, message);
-    } catch (sendError) {
-      log.error(`[stavrobot] Failed to send Signal error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
-    }
-  } else if (source === "telegram" && sender !== undefined) {
-    try {
-      await sendTelegramMessage(config.telegram!.botToken, sender, message);
-    } catch (sendError) {
-      log.error(`[stavrobot] Failed to send Telegram error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
-    }
-  } else if (source === "whatsapp" && sender !== undefined) {
-    try {
-      await sendWhatsappTextMessage(sender, message);
-    } catch (sendError) {
-      log.error(`[stavrobot] Failed to send WhatsApp error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
-    }
+  // A source that is not a channel in the table, or a missing sender, sends
+  // nothing.
+  const channelName = toChannelName(source);
+  if (channelName === undefined || sender === undefined) {
+    return;
+  }
+  switch (channelName) {
+    case "signal":
+      try {
+        await sendSignalMessage(sender, message);
+      } catch (sendError) {
+        log.error(`[stavrobot] Failed to send Signal error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+      }
+      break;
+    case "telegram":
+      try {
+        await sendTelegramMessage(config.telegram!.botToken, sender, message);
+      } catch (sendError) {
+        log.error(`[stavrobot] Failed to send Telegram error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+      }
+      break;
+    case "whatsapp":
+      try {
+        await sendWhatsappTextMessage(sender, message);
+      } catch (sendError) {
+        log.error(`[stavrobot] Failed to send WhatsApp error notification: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+      }
+      break;
+    case "email":
+      // No notice. Email has never been sent an error notification, and this
+      // switch only preserves that; adding one means writing a transport here.
+      break;
+    default:
+      // Compile-time only: this line fails to compile when a channel is added
+      // to the table without a case above. TypeScript does not narrow a
+      // switched value after cases that break, so the check has to be a case of
+      // its own. It is deliberately not a throw: this function runs inside
+      // the catch block of processQueue, and a throw here would end the queue
+      // loop with `processing` still true, so the queue would never run again.
+      channelName satisfies never;
   }
 }
 

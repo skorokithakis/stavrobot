@@ -1,7 +1,8 @@
 import fs from "fs";
 import pg from "pg";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { loadPostgresConfig, OWNER_CHANNELS } from "./config.js";
+import { loadPostgresConfig } from "./config.js";
+import { CHANNEL_BEHAVIOUR, CHANNEL_NAMES } from "./channels.js";
 import { encodeToToon } from "./toon.js";
 import type { OwnerConfig } from "./config.js";
 import { log } from "./log.js";
@@ -112,7 +113,10 @@ export async function seedOwner(pool: pg.Pool, ownerConfig: OwnerConfig): Promis
 
   // Upsert each configured identity for the owner.
   const identities: Array<{ service: string; identifier: string }> = [];
-  for (const channel of OWNER_CHANNELS) {
+  for (const channel of CHANNEL_NAMES) {
+    if (!CHANNEL_BEHAVIOUR[channel].ownerIdentityInConfig) {
+      continue;
+    }
     const value = ownerConfig[channel];
     if (value !== undefined) {
       const identifier = channel === "email" ? value.toLowerCase() : value;

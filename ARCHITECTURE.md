@@ -91,14 +91,18 @@ sent the message within the group.
 
 An interlocutor with `mentions_only` set drops messages that do not address the bot. The
 gate runs in `resolveTargetAgent` after the interlocutor lookup and only applies to
-`signal` and `telegram`, the channels that can report a mention; on every other source
+the channels whose record in the channel table (`src/channels.ts`, field `reportsMentions`)
+says they can report a mention; on every other source
 the flag has no effect, because those channels cannot detect a mention and the flag would
 drop everything. Dropped messages are not recorded as rejected senders and log a single
 text-free info line instead of the warn-level unresolved-target line. Owner direct chats
 return earlier in `resolveTargetAgent`, so the flag does not affect them.
 
 Owner messages arriving while a turn is in progress are **steered** into the running
-turn via `Agent.steer()` rather than queued. Non-owner messages are always queued.
+turn via `Agent.steer()` rather than queued. This applies to a message from an owner
+identity on a channel with `ownerMessagesSteer` set in the channel table
+(`src/channels.ts`), and to a direct call with no source (the CLI), which is always
+treated as the owner. Non-owner messages are always queued.
 A message with one or more attachments is never steered, because a steered message
 carries text only and the files would be lost. It is queued and runs as its own turn
 with its attachments, even when its sender would otherwise qualify for steering.
@@ -112,10 +116,11 @@ failure instead of silent state corruption.
 While a turn runs, the chat that triggered it shows a typing indicator (`src/typing.ts`),
 started after routing succeeds (so dropped messages never show it) and stopped in a
 `finally` around that single attempt, which clears it on success, error, `/stop` abort and
-before the 30 s retry sleep. It only applies to `telegram`, `signal` and `whatsapp`
-entries that have a sender; a group message shows it only when the message addresses the
-bot (`addressedToBot`), since unaddressed group chatter is not answered. Every other
-source (cron, email, cli, agent, plugins) gets nothing. Telegram refreshes `sendChatAction
+before the 30 s retry sleep. It only applies to channel entries that have a sender and a
+transport in the `createTypingChannel` switch (`telegram`, `signal` and `whatsapp`; the
+`email` case returns no indicator); a group message shows it only when the message
+addresses the bot (`addressedToBot`), since unaddressed group chatter is not answered. Every other
+source (cron, cli, agent, plugins) gets nothing. Telegram refreshes `sendChatAction
 action=typing` every 4 s and clears the timer on stop, because the client hides the
 indicator itself. Signal refreshes `POST /typing` on the bridge every 10 s and sends
 `{ stop: true }` on stop. WhatsApp sends `sendPresenceUpdate('composing', jid)` every
@@ -233,14 +238,15 @@ message from the main agent, or anything else. A final that is empty or exactly
 turns are not forwarded. The forward is enqueued without being awaited, because the
 main agent's turn runs behind the current one in the same queue.
 
-A subagent turn triggered by an inbound chat message (source `signal`, `telegram`, or
-`whatsapp`) is nudged when it ends without any call to `send_signal_message`,
-`send_telegram_message`, `send_whatsapp_message`, or `send_email`, but only if its final
-text is one the queue would forward to the main agent (non-empty and not
-`NOTHING_TO_REPORT`). That catches a reply that was written in the final text by
-mistake. An empty or `NOTHING_TO_REPORT` final is a deliberate silence and is not
-nudged, so a reply is not required. Any send-tool call counts, even if its result is an
-error. The nudge is a system-notice user message prompted once more within the same turn
+A subagent turn triggered by an inbound chat message is nudged when it ends without a call
+to a send tool, but only if its final text is one the queue would forward to the main agent
+(non-empty and not `NOTHING_TO_REPORT`). Which chat channels are nudged
+(`nudgesSilentSubagent`) and which tool names count as a send (`sendToolName`) are recorded
+per channel in the channel table (`src/channels.ts`). That catches a reply that was written
+in the final text by mistake. An empty or `NOTHING_TO_REPORT` final is a deliberate silence
+and is not nudged, so a reply is not required. Any send-tool call counts, even if its result
+is an error. The nudge is a system-notice user message prompted once more within the same
+turn
 (persisted like a steered message). At most one nudge is sent; if the nudged turn still
 makes no send call, the turn is accepted and its last text is returned. Turns triggered
 by `agent`, email, CLI, cron, or any other non-chat source, and all main agent turns, are
@@ -850,14 +856,36 @@ requests. The request holds the HTTP connection open for the whole agent turn.
 
 Internal sources (`cli`, `cron`, `coder`, `plugin:*`, `upload`) route to the main agent
 by default. Cron entries carry an explicit target agent (the entry's owner), so a fired
-entry goes to that agent instead. External sources (`signal`, `telegram`, `whatsapp`,
-`email`) go through allowlist + interlocutor lookup to determine the target agent. Any
-other source (such as `pebble-index`) routes directly to the main agent without those
-gates. Every message needs both a source and a sender, and a message missing either is
-dropped, with one exception: `openai-api` has no per-device identity, so it is let through
+entry goes to that agent instead. External sources that are chat channels (the channels
+with `gated` set in the channel table) go through allowlist + interlocutor lookup to
+determine the target agent. Any other source (such as `pebble-index`) routes directly to the
+main agent without those gates. Every message needs both a source and a sender, and a
+message missing either is dropped, with one exception: `openai-api` has no per-device
+identity, so it is let through
 without a sender. A senderless message is labelled with its source name, so the agent
-sees `Sender: openai-api`. `openai-api` is not in `GATED_SOURCES` or `INTERACTIVE_SOURCES`,
-so it never steers a running turn and never triggers a typing indicator.
+sees `Sender: openai-api`. `openai-api` is not a channel in the channel table
+(`src/channels.ts`), so it never steers a running turn and never triggers a typing indicator.
+
+## Channels (src/channels.ts)
+
+`src/channels.ts` is the source of truth for which chat channels exist (`signal`,
+`telegram`, `whatsapp`, `email`) and how each one behaves. Each channel is one record
+in the `CHANNEL_BEHAVIOUR` table, and every behaviour is a required field of that record
+(`gated`, `ownerMessagesSteer`, `reportsMentions`, `nudgesSilentSubagent`, `autoSearch`,
+`ownerIdentityInConfig`, `sendToolName`), so a channel added without one of them does not
+compile. The file imports nothing from the project, so any module can read it without an
+import cycle.
+
+Code that branches on a channel reads the table through `getChannel(source)?.<field>`, or
+`toChannelName(source)` when it needs the channel name itself. A source string comes from
+`POST /chat` and can be any text, so the lookup matches only the table's own keys and any
+other value is "not a channel". Two behaviours need channel-specific transport code and
+have no field: the typing indicator (`createTypingChannel` in `src/typing.ts`) and the
+error notification sent when a turn fails (`sendErrorToSource` in `src/queue.ts`). Each is
+a `switch` over the channel name with a case for every channel, so these two files also
+name each channel. The compiler rejects a channel in the table that has no case. The check
+is compile-time only and never throws at run time, because `sendErrorToSource` runs inside
+the queue's error handler, where a throw would stop the queue.
 
 ---
 
@@ -905,6 +933,7 @@ uses a 3 s connection timeout to keep a slow typing request from delaying `/send
 | `src/openai-api.ts` | OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` handler |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |
 | `src/queue.ts` | Single-threaded message queue, routing, steering logic, retry |
+| `src/channels.ts` | Table of the chat channels and their behaviour; the source of truth for which channels exist |
 | `src/typing.ts` | Typing/presence indicator for the chat that triggered a turn |
 | `src/database.ts` | All SQL queries, schema init, migrations |
 | `src/config.ts` | Config loading and validation; loads prompt files |

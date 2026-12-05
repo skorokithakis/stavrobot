@@ -4,7 +4,6 @@ import type { Pool, QueryResult } from "pg";
 // Mock config and log dependencies so the module loads without real infrastructure.
 vi.mock("./config.js", () => ({
   loadPostgresConfig: vi.fn().mockReturnValue({}),
-  OWNER_CHANNELS: [],
 }));
 vi.mock("./log.js", () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },

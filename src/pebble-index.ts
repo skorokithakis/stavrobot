@@ -8,10 +8,11 @@ import { log } from "./log.js";
 // The source is "pebble-index", named after the product rather than the company,
 // because Pebble may ship other devices that warrant their own source. It is a fixed
 // string rather than something read off the request (e.g. the User-Agent header)
-// because sources are compared exactly against the routing lists in queue.ts, so a
-// value that drifts between firmware releases would silently change routing and
-// fragment message history. Devices are told apart by the "client" field instead,
-// which becomes the sender.
+// because sources are compared exactly when a message is routed (against the channel
+// table in src/channels.ts for chat channels, and against the routing rules in
+// queue.ts for everything else), so a value that drifts between firmware releases
+// would silently change routing and fragment message history. Devices are told apart
+// by the "client" field instead, which becomes the sender.
 export async function handlePebbleIndexWebhookRequest(
   request: http.IncomingMessage,
   response: http.ServerResponse,

@@ -16,7 +16,6 @@ export function buildPromptSuffix(publicHostname: string): string {
 export const AUTO_SEARCH_MIN_LENGTH = 10;
 export const AUTO_SEARCH_LIMIT = 5;
 export const AUTO_SEARCH_SNIPPET_LENGTH = 200;
-export const AUTO_SEARCH_SOURCES = ["signal", "telegram", "whatsapp", "email"];
 
 function buildKeywordSnippet(text: string, query: string): string {
   const words = query.split(/\s+/).filter((word) => word.length > 2);
