@@ -248,6 +248,8 @@ const ALLOWLIST_PAGE_CONTENT = `<div class="sb-page-h">
     <div class="sb-mobile-only">
       <div class="sb-stack" style="gap:12px">
         <p class="sb-muted" style="margin:0;font-size:14px">Only these identities can message Stavrobot. Each change saves at once.</p>
+        <!-- The add button sits above the service tabs because adding is not scoped to the selected tab; everything below the tabs is. -->
+        <button class="sb-btn sb-btn-primary sb-btn-lg sb-btn-block" type="button" data-requires-load disabled data-action="open-add"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add an entry</button>
         <div style="overflow-x:auto;margin:0 -16px;padding:0 16px">
           <div class="sb-seg allowlist-seg" role="group" aria-label="Filter by service"></div>
         </div>
@@ -256,7 +258,6 @@ const ALLOWLIST_PAGE_CONTENT = `<div class="sb-page-h">
           <input class="sb-input sb-input-lg" type="search" id="allowlist-search-mobile" aria-label="Search identifiers and notes" placeholder="Search">
         </div>
         <span class="sb-feedback" id="feedback-mobile" role="status" hidden></span>
-        <button class="sb-btn sb-btn-primary sb-btn-lg sb-btn-block" type="button" data-requires-load disabled data-action="open-add"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>Add an entry</button>
       </div>
     </div>
 
