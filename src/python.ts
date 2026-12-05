@@ -27,8 +27,10 @@ export function createRunPythonTool(): AgentTool {
       "Execute a Python script. The code runs via uv and can use any pip package by " +
       "specifying dependencies. Returns stdout and stderr from the script. " +
       "Input files can be passed via the `files` parameter as absolute paths under " +
-      `/tmp/stavrobot-temp/. They will be available to the script at /tmp/input/<filename>. ` +
-      "Output files should be written by the script to /tmp/output/. They will be returned and saved locally (25 MB total limit). " +
+      `/tmp/stavrobot-temp/. They will be available to the script at input/<filename> ` +
+      "(relative to the script's working directory). Output files should be written by " +
+      "the script to output/ (relative to the script's working directory). They will be " +
+      "returned and saved locally (25 MB total limit). " +
       "Scripts are killed after 30 seconds.",
     parameters: Type.Object({
       code: Type.String({ description: "The Python code to execute." }),
@@ -39,7 +41,7 @@ export function createRunPythonTool(): AgentTool {
       ),
       files: Type.Optional(
         Type.Array(Type.String(), {
-          description: `Absolute paths to files under /tmp/stavrobot-temp/ to pass as input. Each file will be available to the script at /tmp/input/<filename>.`,
+          description: `Absolute paths to files under /tmp/stavrobot-temp/ to pass as input. Each file will be available to the script at input/<filename>, relative to the script's working directory.`,
         }),
       ),
     }),

@@ -319,12 +319,13 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
 ```
 /plugins/<name>/
   manifest.json          # bundle manifest (name, description, config schema, init)
-  config.json            # runtime config + permissions array (written by plugin-runner)
+  config.json            # runtime config (owned by the plugin's user, so plugin code can edit it)
   <tool-name>/
     manifest.json        # tool manifest (name, description, entrypoint, parameters, async?)
     <entrypoint>         # executable script (any language, run via shebang)
 
 /plugins/.git-installed/<name>   # empty marker file; presence means git-installed (non-editable)
+/plugins/.permissions/<name>.json # JSON array of permitted tool names; root-owned (`plugin-permissions.ts`)
 ```
 
 ### Git-installed vs editable plugins
@@ -346,8 +347,8 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   so a crash cannot leave a partial marker directory behind. If the directory already
   exists, startup does nothing, so a later `git init` does not reclassify a plugin.
 - Directory scans (`loadBundles`, `migrateExistingPlugins`) skip all dot-prefixed
-  entries (`.git-installed`, its temp directory, `.tmp-install-*`); valid plugin names
-  never start with a dot.
+  entries (`.git-installed`, `.permissions`, `.git-installed-tmp`, `.tmp-install-*`); valid
+  plugin names never start with a dot.
 
 ### Updating git-installed plugins
 - Every git command on an existing checkout (the `HEAD` and `origin/HEAD`
@@ -410,7 +411,7 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
 - A plugin can wrap an MCP (Model Context Protocol) server instead of scripts: its
   `manifest.json` declares `"type": "mcp"`, and its tools come from the live server, not
   from tool directories. The plugin directory holds `manifest.json` and `config.json`
-  (`permissions`, plus the server spec under the single `server` key), and may also hold
+  (the server spec under the single `server` key), and may also hold
   files a server needs, such as copied credentials.
 - Supported spec shapes (an object or a JSON string is accepted; a Claude Desktop
   `"type": "stdio" | "http"` key is accepted and ignored, `command` vs `url` selects the
@@ -476,7 +477,8 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   these helpers.
 - Scripts are spawned with `spawn(entrypoint, [], { uid, gid })` — never as root.
 - `config.json` is never returned to the LLM agent; only key presence/absence is
-  reported. The `permissions` key in `config.json` is set via the web UI only.
+  reported. `config.json` holds no permissions; the user sets them through the web UI
+  only, and the runner stores them outside the plugin directory (see Permissions).
 - The app's plugin config proxy (`GET /api/settings/plugins/<name>/config`) likewise
   never returns secret config values to the browser: it rewrites the plugin-runner
   response to `{ schema, set, values }`, where `schema` holds only each key's
@@ -491,6 +493,15 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   or open a connection to it, even though they share the default network with `app`.
   `pg-backup` needs the database to dump it; nothing else that runs LLM-controlled code
   does.
+- `python-runner` (`run_python`) gives each call a fresh `/tmp/python-runner-run-<random>/`
+  directory with a root-owned, mode 0711 parent. The root server writes the input files
+  into `input/` while it is still root-owned, using `O_EXCL|O_NOFOLLOW` and `fchown`, and
+  only then hands `input/` and `output/` to the `pythonrunner` user. The script runs with
+  the run directory as its working directory, reads `input/<filename>` and writes
+  `output/`. It starts in its own process group, which is sent `SIGKILL` when the run
+  ends, and the run directory is deleted afterwards. A process that calls `setsid` can
+  escape the group kill. All runs share the one `pythonrunner` user, so the per-run
+  directories prevent planted symlinks but do not isolate runs from each other.
 
 ### Tool execution (sync)
 - `plugin-runner` receives `POST /bundles/<plugin>/tools/<tool>/run` with JSON body.
@@ -542,9 +553,28 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
 - Timeout: 5 minutes.
 
 ### Permissions
-- `config.json` contains a `permissions` array: `["*"]` = all tools, `[]` = disabled,
-  explicit list = only those tools.
-- Checked on every tool run (read fresh from disk, no restart needed).
+- Each plugin has a `permissions` array: `["*"]` = all tools, `[]` = disabled,
+  explicit list = only those tools. The HTTP API is unchanged: `GET /bundles` and
+  `GET /bundles/<name>` include `permissions`, and `/configure` accepts the
+  `permissions` key inside `config`.
+- The value is stored in `/plugins/.permissions/<name>.json` (`plugin-permissions.ts`),
+  not in `config.json`. That directory is root-owned with mode `0700`, so neither
+  plugin code nor the coder agent can read or change the file; both run as the plugin's
+  user and could edit `config.json`. Plugin names match `[a-z0-9-]+`, so a name cannot
+  escape the directory. The file is written by `/configure`, git `install` and `add-mcp`
+  (both `["*"]`), deleted by `remove`, and read on every tool run (no restart needed)
+  and by `GET /bundles`.
+- A missing file means `["*"]`. A file that exists but cannot be read or is not an
+  array of strings means `[]`, so a damaged file disables the plugin rather than
+  opening it up. `/create` writes `["*"]` too, so a plugin deleted by hand and recreated
+  under the same name does not inherit the old file.
+- Startup migration (`migratePermissions`, run from `loadBundles`): for a plugin with
+  no permissions file, a valid `permissions` array is taken from `config.json`, or
+  `["*"]` if there is none, and written to the file. The key is then removed from
+  `config.json`. The migration runs once per plugin; afterwards `config.json` never
+  holds permissions and is ignored if a plugin writes the key itself. A `permissions`
+  key in a cloned repository's `config.json` is never adopted, because `install`
+  writes the file first.
 - The LLM cannot modify permissions; the `configure` action strips the `permissions`
   key before forwarding to `plugin-runner`.
 - Plugins with an empty `permissions` array are hidden from the agent entirely (treated

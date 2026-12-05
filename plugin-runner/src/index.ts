@@ -12,6 +12,7 @@ import {
   resolveConfigSchema,
 } from "./bundle-registry.js";
 import { readPluginConfig } from "./plugin-config.js";
+import { readPluginPermissions } from "./plugin-permissions.js";
 import { callTool, connect, translateCallToolResult } from "./mcp-client.js";
 import { getPluginUserIds } from "./plugin-user.js";
 import {
@@ -74,15 +75,10 @@ function checkToolPermissions(
   toolName: string,
   response: http.ServerResponse,
 ): boolean {
-  // Read permissions fresh from config.json so changes take effect without a
-  // restart. Fall back to ["*"] if the value is missing or malformed.
-  const configPath = path.join(bundleDir, "config.json");
-  const configObject = readPluginConfig(configPath) ?? {};
-  const rawPermissions = configObject["permissions"];
-  const permissions: string[] =
-    Array.isArray(rawPermissions) && rawPermissions.every((item) => typeof item === "string")
-      ? (rawPermissions as string[])
-      : ["*"];
+  // Read permissions fresh on every call so changes take effect without a
+  // restart. A missing file means the plugin has never been restricted, and
+  // an unreadable or malformed one denies the call.
+  const permissions = readPluginPermissions(path.dirname(bundleDir), bundleName) ?? ["*"];
 
   if (permissions.length === 0) {
     console.log(`[stavrobot-plugin-runner] Tool ${bundleName}/${toolName} rejected: plugin is disabled`);

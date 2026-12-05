@@ -156,7 +156,7 @@ Tools can read their plugin's configuration from `../config.json` relative to th
 
 ## Permissions
 
-Each plugin has a `permissions` key in `config.json` that controls which of the plugin's tools the LLM is allowed to call. It is added automatically at install time and managed by the user via the web settings page — plugin authors do not need to declare or manage it.
+Each plugin has a `permissions` list that controls which of the plugin's tools the LLM is allowed to call. The user manages it on the web settings page, and `plugin-runner` stores it in its own file, outside the plugin directory. Plugin authors do not declare or manage it, and it is not part of `config.json`.
 
 - `["*"]` (the default) means all tools are available.
 - `[]` means the plugin is disabled entirely.
@@ -164,12 +164,11 @@ Each plugin has a `permissions` key in `config.json` that controls which of the 
 
 ```json
 {
-  "api_key": "your-api-key-here",
-  "permissions": ["tool_a", "tool_b"]
+  "api_key": "your-api-key-here"
 }
 ```
 
-Tools must not read or depend on the `permissions` key. It is reserved for the system.
+A `permissions` key in `config.json` has no effect, so tools must not read it, write it, or depend on it. Older versions kept the list there; `plugin-runner` moves it out the first time it starts up.
 
 ## Plugin instructions
 

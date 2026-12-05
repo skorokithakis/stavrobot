@@ -185,4 +185,21 @@ describe("handleConfigure typed value validation", () => {
     expect(JSON.parse(fs.readFileSync(attackerConfigPath, "utf-8"))).toEqual({ label: "label" });
     expect(JSON.parse(fs.readFileSync(victimConfigPath, "utf-8"))).toEqual(victimConfig);
   });
+
+  // config.json is writable by the plugin's own user, so permissions saved
+  // from the web UI must go to the runner-owned file instead.
+  it("stores permissions outside config.json", async () => {
+    const pluginsDir = makeTempDir();
+    const bundleDir = path.join(pluginsDir, PLUGIN_NAME);
+    fs.mkdirSync(bundleDir);
+
+    const response = await configure(bundleDir, { permissions: ["convert"] });
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(fs.readFileSync(path.join(pluginsDir, ".permissions", `${PLUGIN_NAME}.json`), "utf-8"))).toEqual([
+      "convert",
+    ]);
+    // A permissions-only save has no reason to touch config.json.
+    expect(fs.existsSync(path.join(bundleDir, "config.json"))).toBe(false);
+  });
 });

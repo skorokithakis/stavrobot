@@ -4,6 +4,12 @@ import path from "path";
 import { getCachedTools } from "./mcp-client.js";
 import { getPluginUserIds } from "./plugin-user.js";
 import { readPluginConfig, writePluginConfig } from "./plugin-config.js";
+import {
+  isValidPermissions,
+  pluginPermissionsPath,
+  readPluginPermissions,
+  writePluginPermissions,
+} from "./plugin-permissions.js";
 
 export const PLUGINS_DIR = "/plugins";
 export const GIT_INSTALLED_DIR_NAME = ".git-installed";
@@ -241,42 +247,56 @@ function isToolManifest(manifest: unknown): manifest is ToolManifest {
   return true;
 }
 
-// Read the permissions array from config.json. If config.json doesn't exist,
-// has no permissions key, or the value is malformed (not an array of strings),
-// write ["*"] to config.json and return it. This ensures all existing plugins
-// get the default and the value is always valid when returned.
+// Return the permissions a plugin currently has, migrating them once from
+// config.json if the runner-owned file does not exist yet.
+//
+// Permissions used to live in config.json, which the plugin's own user owns.
+// Plugin code and the coder agent both run as that user, so a plugin could
+// edit its own permissions, or re-enable itself after the user disabled it.
+// The plugin user must therefore never have a way to change the value that
+// decides what the plugin may do, so the value now lives outside the plugin
+// directory.
 export function migratePermissions(bundleDir: string, pluginName: string): string[] {
+  const pluginsDir = path.dirname(bundleDir);
+  const storedPermissions = readPluginPermissions(pluginsDir, pluginName);
+  if (storedPermissions !== null) {
+    return storedPermissions;
+  }
+
+  // The permissions in config.json were set through the web UI before the
+  // runner-owned file existed, so they are the user's choice and are kept.
+  // Anything else, including a malformed value, falls back to ["*"], which
+  // is what a plugin without a permissions key always had.
   const configPath = path.join(bundleDir, "config.json");
-  const configObject = readPluginConfig(configPath) ?? {};
+  const configObject = readPluginConfig(configPath);
+  const configPermissions = configObject?.["permissions"];
+  const permissions = isValidPermissions(configPermissions) ? configPermissions : ["*"];
 
-  const rawPermissions = configObject["permissions"];
-  const isValidPermissions =
-    Array.isArray(rawPermissions) &&
-    rawPermissions.every((item) => typeof item === "string");
+  writePluginPermissions(pluginsDir, pluginName, permissions);
 
-  if (isValidPermissions) {
-    return rawPermissions as string[];
+  // config.json must never hold permissions after this point, so that no
+  // reader is ever tempted to trust it again. The file is rewritten through
+  // the no-follow helper, because the plugin user owns the directory.
+  if (configObject !== null && "permissions" in configObject) {
+    delete configObject["permissions"];
+
+    // The plugin user may not exist yet during early startup; log and continue.
+    let owner: { uid: number; gid: number } | undefined;
+    try {
+      owner = getPluginUserIds(pluginName);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[stavrobot-plugin-runner] Could not chown config.json for "${pluginName}" during permissions migration: ${message}`
+      );
+    }
+    writePluginConfig(configPath, JSON.stringify(configObject, null, 2), owner);
   }
-
-  // Write the default permissions. Existing config keys are preserved.
-  const merged = { ...configObject, permissions: ["*"] };
-
-  // The plugin user may not exist yet during early startup; log and continue.
-  let owner: { uid: number; gid: number } | undefined;
-  try {
-    owner = getPluginUserIds(pluginName);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn(
-      `[stavrobot-plugin-runner] Could not chown config.json for "${pluginName}" during permissions migration: ${message}`
-    );
-  }
-  writePluginConfig(configPath, JSON.stringify(merged, null, 2), owner);
 
   console.log(
-    `[stavrobot-plugin-runner] Wrote default permissions ["*"] to config.json for plugin "${pluginName}"`
+    `[stavrobot-plugin-runner] Migrated permissions for plugin "${pluginName}" to ${pluginPermissionsPath(pluginsDir, pluginName)}`
   );
-  return ["*"];
+  return permissions;
 }
 
 export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
@@ -388,9 +408,6 @@ export function loadBundles(pluginsDir: string = PLUGINS_DIR): void {
       tools.push({ toolDir, manifest: rawToolManifest });
     }
 
-    // Ensure config.json has a permissions key. If missing, write the default
-    // ["*"] so all existing plugins are treated as fully enabled. This runs on
-    // every loadBundles() call, which is safe because existing values win.
     const permissions = migratePermissions(bundleDir, bundleName);
 
     loadedBundles.push({ bundleDir, manifest: rawBundleManifest, type: "script", tools, permissions });

@@ -2,6 +2,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import http from "http";
+import { execFileSync } from "child_process";
 import { Readable } from "stream";
 
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
@@ -34,6 +35,16 @@ vi.mock("./bundle-registry.js", async (importOriginal) => {
 });
 
 import { handleRunTool } from "./index.js";
+import { handleConfigure } from "./plugin-lifecycle.js";
+import { writePluginPermissions } from "./plugin-permissions.js";
+
+async function readRequestBody(request: http.IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) {
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks).toString("utf-8");
+}
 
 const BUNDLE_NAME = "mcp-plugin";
 const TOOL_NAME = "search";
@@ -95,7 +106,12 @@ function callResult(content: unknown[], extra: Record<string, unknown> = {}): Ca
   return { content, ...extra } as unknown as CallToolResult;
 }
 
+let pluginsDir: string;
 let bundleDir: string;
+
+function setPermissions(permissions: string[]): void {
+  writePluginPermissions(pluginsDir, BUNDLE_NAME, permissions);
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -107,8 +123,13 @@ beforeEach(() => {
   loadBundlesMock.mockReset();
   findBundleMock.mockReset();
 
-  bundleDir = makeTempDir();
-  fs.writeFileSync(path.join(bundleDir, "config.json"), JSON.stringify({ permissions: ["*"] }));
+  // The permissions file lives next to the plugin directory, not inside it, so
+  // the bundle needs a directory of its own to keep the file out of the real
+  // parent of the test's temporary directory.
+  pluginsDir = makeTempDir();
+  bundleDir = path.join(pluginsDir, BUNDLE_NAME);
+  fs.mkdirSync(bundleDir);
+  setPermissions(["*"]);
   findBundleMock.mockReturnValue(makeMcpBundle(bundleDir));
 });
 
@@ -202,7 +223,7 @@ describe("handleRunTool for MCP bundles", () => {
   });
 
   it("rejects a disabled MCP plugin without starting its server", async () => {
-    fs.writeFileSync(path.join(bundleDir, "config.json"), JSON.stringify({ permissions: [] }));
+    setPermissions([]);
 
     const response = makeResponse();
     await handleRunTool(
@@ -219,7 +240,7 @@ describe("handleRunTool for MCP bundles", () => {
   });
 
   it("rejects a non-permitted MCP tool without starting its server", async () => {
-    fs.writeFileSync(path.join(bundleDir, "config.json"), JSON.stringify({ permissions: ["other"] }));
+    setPermissions(["other"]);
 
     const response = makeResponse();
     await handleRunTool(
@@ -231,6 +252,71 @@ describe("handleRunTool for MCP bundles", () => {
 
     expect(response.statusCode).toBe(403);
     expect(JSON.parse(response.body)).toEqual({ error: "Tool not permitted" });
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(callToolMock).not.toHaveBeenCalled();
+  });
+
+  // config.json belongs to the plugin's own user, so plugin code and the coder
+  // agent can both write it. Permissions used to be read from there, which let
+  // a plugin turn itself back on after the user disabled it.
+  it("keeps a disabled plugin disabled when the plugin grants itself permissions in config.json", async () => {
+    setPermissions([]);
+    fs.writeFileSync(path.join(bundleDir, "config.json"), JSON.stringify({ permissions: ["*"] }));
+
+    const response = makeResponse();
+    await handleRunTool(
+      BUNDLE_NAME,
+      TOOL_NAME,
+      makeRequest({ query: "hello" }),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(403);
+    expect(JSON.parse(response.body)).toEqual({ error: "Plugin is disabled" });
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(callToolMock).not.toHaveBeenCalled();
+  });
+
+  it("denies every tool when the permissions file cannot be parsed", async () => {
+    fs.writeFileSync(path.join(pluginsDir, ".permissions", `${BUNDLE_NAME}.json`), "{not json");
+
+    const response = makeResponse();
+    await handleRunTool(
+      BUNDLE_NAME,
+      TOOL_NAME,
+      makeRequest({ query: "hello" }),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(403);
+    expect(JSON.parse(response.body)).toEqual({ error: "Plugin is disabled" });
+    expect(connectMock).not.toHaveBeenCalled();
+  });
+
+  // The plugin's own user owns config.json and can make it unwritable to the
+  // runner, for example by replacing it with a FIFO. That must not stop the
+  // user from disabling the plugin.
+  it("lets the user disable a plugin whose config.json the plugin made unwritable", async () => {
+    execFileSync("mkfifo", [path.join(bundleDir, "config.json")]);
+
+    const configureResponse = makeResponse();
+    await handleConfigure(
+      makeRequest({ name: BUNDLE_NAME, config: { permissions: [] } }),
+      configureResponse as unknown as http.ServerResponse,
+      readRequestBody,
+    );
+    expect(configureResponse.statusCode).toBe(200);
+
+    const runResponse = makeResponse();
+    await handleRunTool(
+      BUNDLE_NAME,
+      TOOL_NAME,
+      makeRequest({ query: "hello" }),
+      runResponse as unknown as http.ServerResponse,
+    );
+
+    expect(runResponse.statusCode).toBe(403);
+    expect(JSON.parse(runResponse.body)).toEqual({ error: "Plugin is disabled" });
     expect(connectMock).not.toHaveBeenCalled();
     expect(callToolMock).not.toHaveBeenCalled();
   });

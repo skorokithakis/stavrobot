@@ -146,9 +146,9 @@ describe("handleAddMcp", () => {
       instructions: "Use search carefully.",
     });
     expect(readJson(path.join(bundleDir, "config.json"))).toEqual({
-      permissions: ["*"],
       server: { command: "npx", args: ["-y", "@example/mcp-server"], env: { TOKEN: "secret" } },
     });
+    expect(readJson(path.join(pluginsDir, ".permissions", "my-mcp.json"))).toEqual(["*"]);
     expect(fs.statSync(bundleDir).mode & 0o777).toBe(0o700);
     expect(connectMock).toHaveBeenCalledWith("my-mcp");
   });

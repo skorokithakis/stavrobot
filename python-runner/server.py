@@ -18,8 +18,13 @@ from http import HTTPStatus
 PORT = 3003
 TIMEOUT_SECONDS = 30
 SIGKILL_GRACE_SECONDS = 5
+KILLED_PROCESS_WAIT_SECONDS = 3
 CONFIG_PATH = "/root/config/config.toml"
 MAX_FILE_TRANSFER_BYTES = 25 * 1024 * 1024  # 25 MB
+RUN_TEMP_DIR_PREFIX = "python-runner-run-"
+INPUT_DIR_NAME = "input"
+OUTPUT_DIR_NAME = "output"
+SCRIPT_NAME = "script.py"
 
 
 def load_config() -> str:
@@ -72,56 +77,84 @@ def build_script_content(code: str, dependencies: list[str]) -> str:
     return metadata + code
 
 
-def materialize_input_files(files: list[dict[str, str]], uid: int, gid: int) -> None:
-    """Delete and recreate /tmp/input/, then write each file into it."""
-    input_dir = "/tmp/input"
-    shutil.rmtree(input_dir, ignore_errors=True)
-    os.makedirs(input_dir)
-    # Allow the pythonrunner user to enter and read the directory.
+def create_run_temp_dir(uid: int, gid: int) -> str:
+    """Create a fresh run directory with input/ and output/ subdirectories.
+
+    The parent is root-owned with mode 0711: the pythonrunner user can traverse
+    into the subdirectories but cannot create, rename or remove entries in the
+    parent, so it cannot swap a subdirectory for a symlink that root would later
+    follow. Every run gets its own random directory, so a process left behind by
+    an earlier run finds no path it could have prepared in advance.
+    """
+    run_dir = tempfile.mkdtemp(prefix=RUN_TEMP_DIR_PREFIX)
+    try:
+        os.chmod(run_dir, 0o711)
+        input_dir = os.path.join(run_dir, INPUT_DIR_NAME)
+        output_dir = os.path.join(run_dir, OUTPUT_DIR_NAME)
+        os.mkdir(input_dir, 0o700)
+        # mkdir's mode is filtered by the umask, so set it explicitly.
+        os.chmod(input_dir, 0o700)
+        os.mkdir(output_dir, 0o700)
+        os.chmod(output_dir, 0o700)
+        os.chown(output_dir, uid, gid)
+    except BaseException:
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
+    return run_dir
+
+
+def write_input_file(input_dir: str, filename: str, data: bytes, uid: int, gid: int) -> None:
+    """Write one input file as root, then hand its ownership to the pythonrunner user."""
+    file_path = os.path.join(input_dir, filename)
+    # O_EXCL and O_NOFOLLOW make the kernel refuse to follow a symlink or to open
+    # anything that already exists, so root writes only to a file it has just
+    # created. A plain open() would follow a symlink and let root overwrite or,
+    # with the chown below, take ownership of an arbitrary root-owned file.
+    descriptor = os.open(
+        file_path,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o644,
+    )
+    with os.fdopen(descriptor, "wb") as input_file:
+        input_file.write(data)
+        # fchown acts on the already open file, so it cannot be redirected to
+        # another path between the write and the ownership change.
+        os.fchown(input_file.fileno(), uid, gid)
+        os.fchmod(input_file.fileno(), 0o644)
+
+
+def hand_off_input_dir(input_dir: str, uid: int, gid: int) -> None:
+    """Give the input directory and everything in it to the pythonrunner user.
+
+    This runs after all input files are written. Until then the directory is
+    root-owned with mode 0700, so no other user can create entries in it.
+    """
+    for name in os.listdir(input_dir):
+        # lchown does not follow symlinks, unlike chown.
+        os.lchown(os.path.join(input_dir, name), uid, gid)
     os.chown(input_dir, uid, gid)
-    os.chmod(input_dir, 0o755)
-
-    for file_entry in files:
-        filename = file_entry["filename"]
-        data = base64.b64decode(file_entry["data"])
-        file_path = os.path.join(input_dir, filename)
-        with open(file_path, "wb") as output_file:
-            output_file.write(data)
-        os.chown(file_path, uid, gid)
-        os.chmod(file_path, 0o644)
 
 
-def prepare_output_dir(uid: int, gid: int) -> None:
-    """Delete and recreate /tmp/output/ so the pythonrunner user can write to it."""
-    output_dir = "/tmp/output"
-    shutil.rmtree(output_dir, ignore_errors=True)
-    os.makedirs(output_dir)
-    os.chown(output_dir, uid, gid)
-    # Allow the pythonrunner user to read and write the directory.
-    os.chmod(output_dir, 0o755)
-
-
-def collect_output_files() -> tuple[list[dict[str, str]], str]:
-    """Scan /tmp/output/ for regular files and base64-encode them.
+def collect_output_files(output_dir: str) -> tuple[list[dict[str, str]], str]:
+    """Scan the run's output/ directory for regular files and base64-encode them.
 
     Returns a tuple of (files list, warning message). The warning is non-empty
     only when the total size exceeds the limit, in which case files is empty.
     """
-    output_dir = "/tmp/output"
-    try:
-        entries = os.listdir(output_dir)
-    except OSError:
-        return [], ""
+    entries = os.listdir(output_dir)
 
     # Open with O_NOFOLLOW so the kernel refuses to follow symlinks atomically.
     # This prevents a TOCTOU race where a background process left behind by the
     # script could swap a regular file for a symlink between a check and the open.
     # Without this, the root process would follow the symlink and read arbitrary files.
+    # O_NONBLOCK stops the open itself from blocking: opening a named pipe for
+    # reading normally waits for a writer, and a leftover process could open the
+    # pipe for writing to keep the root thread waiting forever.
     safe_files: list[tuple[str, int]] = []
     for name in entries:
         file_path = os.path.join(output_dir, name)
         try:
-            fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW)
+            fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             continue
         stat = os.fstat(fd)
@@ -130,21 +163,65 @@ def collect_output_files() -> tuple[list[dict[str, str]], str]:
             continue
         safe_files.append((file_path, fd))
 
-    total_size = sum(os.fstat(fd).st_size for _, fd in safe_files)
-    if total_size > MAX_FILE_TRANSFER_BYTES:
-        for _, fd in safe_files:
-            os.close(fd)
-        warning = f"Output files ({total_size} bytes) exceed the 25 MB limit and were not returned."
-        print(f"[python-runner] {warning}", file=sys.stderr)
-        return [], warning
-
+    # The size limit is enforced on the bytes actually read, not on the sizes
+    # reported before reading: a process left behind by the script shares the
+    # pythonrunner user and can grow a file after it has been checked. Each read
+    # stops one byte past what is still allowed, which is enough to tell that the
+    # limit was crossed without reading an unbounded amount.
     result = []
-    for file_path, fd in safe_files:
+    remaining = MAX_FILE_TRANSFER_BYTES
+    for index, (file_path, fd) in enumerate(safe_files):
         with os.fdopen(fd, "rb") as file_handle:
-            encoded = base64.b64encode(file_handle.read()).decode()
+            data = file_handle.read(remaining + 1)
+        if len(data) > remaining:
+            for _, unclosed_fd in safe_files[index + 1 :]:
+                os.close(unclosed_fd)
+            warning = "Output files exceed the 25 MB limit and were not returned."
+            print(f"[python-runner] {warning}", file=sys.stderr)
+            return [], warning
+        remaining -= len(data)
+        encoded = base64.b64encode(data).decode()
         result.append({"filename": os.path.basename(file_path), "data": encoded})
 
     return result, ""
+
+
+def collect_output_after_kill(process: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    """Return the output of a SIGKILLed process group without waiting indefinitely.
+
+    A descendant that called setsid is not in the group, so the SIGKILL did not
+    reach it, and it may keep the stdout or stderr pipe open. Reading until end
+    of file would then never finish and the request thread would never release
+    the run directory. After a short wait the pipes are closed instead, and
+    whatever was read until then is returned.
+    """
+    try:
+        return process.communicate(timeout=KILLED_PROCESS_WAIT_SECONDS)
+    except subprocess.TimeoutExpired as expired:
+        print(
+            "[python-runner] A process outside the killed group still holds the output pipes, "
+            "returning the output collected so far",
+            file=sys.stderr,
+        )
+        # The exception carries what was read before the wait ran out.
+        stdout_bytes = expired.stdout or b""
+        stderr_bytes = expired.stderr or b""
+        process.stdout.close()
+        process.stderr.close()
+        return stdout_bytes, stderr_bytes
+
+
+def signal_process_group(process: subprocess.Popen[bytes], signal_number: int) -> None:
+    """Send a signal to every process in the run's process group.
+
+    ProcessLookupError means no process is left in the group, which is the normal
+    case once the script and anything it spawned have exited. A process that calls
+    setsid leaves the group and is not reached.
+    """
+    try:
+        os.killpg(process.pid, signal_number)
+    except ProcessLookupError:
+        pass
 
 
 def run_script(
@@ -152,54 +229,55 @@ def run_script(
     dependencies: list[str],
     files: list[dict[str, str]],
 ) -> tuple[str, list[dict[str, str]]]:
-    """Write code to a temp file, execute it via uv run, and return output and output files."""
+    """Execute code via uv run in a fresh run directory and return its output and output files."""
     try:
         uid, gid = get_pythonrunner_ids()
     except KeyError:
         return "Failed to spawn process: pythonrunner user not found.", []
 
-    script_content = build_script_content(code, dependencies)
-
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        suffix=".py",
-        dir="/tmp",
-        delete=False,
-        prefix="python-runner-",
-    ) as script_file:
-        script_file.write(script_content)
-        script_path = script_file.name
-
-    # Make the temp file readable by the pythonrunner user.
-    os.chmod(script_path, 0o644)
-
-    materialize_input_files(files, uid, gid)
-    prepare_output_dir(uid, gid)
-
-    print(
-        f"[python-runner] Spawning uv run {script_path} as uid={uid} gid={gid}",
-        file=sys.stderr,
-    )
-
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "UV_CACHE_DIR": "/tmp/uv-cache",
-        "UV_PYTHON_INSTALL_DIR": "/opt/uv/python",
-        "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
-        "REQUESTS_CA_BUNDLE": "/etc/ssl/certs/ca-certificates.crt",
-    }
+    run_dir = create_run_temp_dir(uid, gid)
+    input_dir = os.path.join(run_dir, INPUT_DIR_NAME)
+    output_dir = os.path.join(run_dir, OUTPUT_DIR_NAME)
+    script_path = os.path.join(run_dir, SCRIPT_NAME)
 
     try:
+        for file_entry in files:
+            data = base64.b64decode(file_entry["data"])
+            write_input_file(input_dir, file_entry["filename"], data, uid, gid)
+        hand_off_input_dir(input_dir, uid, gid)
+
+        with open(script_path, "x") as script_file:
+            script_file.write(build_script_content(code, dependencies))
+        # The script must be readable by the pythonrunner user.
+        os.chmod(script_path, 0o644)
+
+        print(
+            f"[python-runner] Spawning uv run in {run_dir} as uid={uid} gid={gid}",
+            file=sys.stderr,
+        )
+
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "UV_CACHE_DIR": "/tmp/uv-cache",
+            "UV_PYTHON_INSTALL_DIR": "/opt/uv/python",
+            "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
+            "REQUESTS_CA_BUNDLE": "/etc/ssl/certs/ca-certificates.crt",
+        }
+
         try:
             process = subprocess.Popen(
                 ["uv", "run", script_path],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd="/tmp",
+                cwd=run_dir,
                 env=env,
                 user=uid,
                 group=gid,
                 extra_groups=[],
+                # The script becomes the leader of its own process group, so
+                # background processes it spawns share that group and can be
+                # killed together with it.
+                start_new_session=True,
             )
         except (OSError, subprocess.SubprocessError) as error:
             print(f"[python-runner] Failed to spawn process: {error}", file=sys.stderr)
@@ -207,15 +285,23 @@ def run_script(
 
         timed_out = False
         try:
-            stdout_bytes, stderr_bytes = process.communicate(timeout=TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            process.send_signal(signal.SIGTERM)
             try:
-                stdout_bytes, stderr_bytes = process.communicate(timeout=SIGKILL_GRACE_SECONDS)
+                stdout_bytes, stderr_bytes = process.communicate(timeout=TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
-                process.kill()
-                stdout_bytes, stderr_bytes = process.communicate()
+                timed_out = True
+                signal_process_group(process, signal.SIGTERM)
+                try:
+                    stdout_bytes, stderr_bytes = process.communicate(timeout=SIGKILL_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    signal_process_group(process, signal.SIGKILL)
+                    stdout_bytes, stderr_bytes = collect_output_after_kill(process)
+        finally:
+            # Anything the script left behind must not outlive the run, whether it
+            # succeeded, failed or timed out. The earlier group signals do not
+            # guarantee that: a process may ignore SIGTERM, and the kill above runs
+            # only when the script itself was still alive at the end of the grace
+            # period.
+            signal_process_group(process, signal.SIGKILL)
 
         stdout = stdout_bytes.decode(errors="replace")
         stderr = stderr_bytes.decode(errors="replace")
@@ -234,7 +320,7 @@ def run_script(
             )
             return output if output else timeout_message, []
 
-        output_files, size_warning = collect_output_files()
+        output_files, size_warning = collect_output_files(output_dir)
         if size_warning:
             output += ("\n" if output else "") + size_warning
 
@@ -258,12 +344,7 @@ def run_script(
         return output, output_files
 
     finally:
-        try:
-            os.unlink(script_path)
-        except OSError:
-            pass
-        shutil.rmtree("/tmp/input", ignore_errors=True)
-        shutil.rmtree("/tmp/output", ignore_errors=True)
+        shutil.rmtree(run_dir, ignore_errors=True)
 
 
 class RequestHandler(http.server.BaseHTTPRequestHandler):
@@ -320,6 +401,10 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         files: list[dict[str, str]] = []
+        # Input files are created with O_EXCL, so two files with the same
+        # basename would otherwise fail the whole run instead of the last one
+        # silently winning.
+        filenames: set[str] = set()
         total_decoded_size = 0
         for index, file_entry in enumerate(raw_files):
             if not isinstance(file_entry, dict):
@@ -354,6 +439,13 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                     {"error": f"files[{index}]: 'data' is not valid base64"},
                 )
                 return
+            if safe_name in filenames:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"files[{index}]: duplicate filename {safe_name}"},
+                )
+                return
+            filenames.add(safe_name)
             total_decoded_size += len(decoded_data)
             if total_decoded_size > MAX_FILE_TRANSFER_BYTES:
                 self._send_json(

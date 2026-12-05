@@ -129,3 +129,36 @@ describe("loadBundles for MCP bundles", () => {
     expect(getCachedToolsMock).not.toHaveBeenCalled();
   });
 });
+
+describe("loadBundles permissions migration", () => {
+  // Permissions used to live in config.json. A plugin the user disabled before
+  // the move must stay disabled, and config.json must not keep a value that the
+  // plugin's own user can edit.
+  it("moves the permissions out of config.json once and keeps a disabled plugin disabled", () => {
+    const pluginsDir = makePluginsDir();
+    const bundleDir = path.join(pluginsDir, "local");
+    const configFile = path.join(bundleDir, "config.json");
+    const permissionsFile = path.join(pluginsDir, ".permissions", "local.json");
+
+    writeJson(path.join(bundleDir, "manifest.json"), {
+      name: "local",
+      description: "Local plugin",
+    });
+    writeJson(configFile, { permissions: [], apiKey: "secret" });
+
+    loadBundles(pluginsDir);
+
+    expect(getBundles()[0].permissions).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(permissionsFile, "utf-8"))).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(configFile, "utf-8"))).toEqual({ apiKey: "secret" });
+
+    // The user's later choice is written to the runner-owned file only, so the
+    // migration must not run again and resurrect anything from config.json.
+    writeJson(permissionsFile, ["convert"]);
+    writeJson(configFile, { apiKey: "secret", permissions: ["*"] });
+    loadBundles(pluginsDir);
+
+    expect(getBundles()[0].permissions).toEqual(["convert"]);
+    expect(JSON.parse(fs.readFileSync(configFile, "utf-8"))).toEqual({ apiKey: "secret", permissions: ["*"] });
+  });
+});

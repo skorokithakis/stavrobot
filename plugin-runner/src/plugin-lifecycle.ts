@@ -16,6 +16,11 @@ import {
 } from "./bundle-registry.js";
 import { ensurePluginUser, removePluginUser, getPluginUserIds, derivePluginUsername } from "./plugin-user.js";
 import { readPluginConfig, writePluginConfig } from "./plugin-config.js";
+import {
+  isValidPermissions,
+  removePluginPermissions,
+  writePluginPermissions,
+} from "./plugin-permissions.js";
 import { connect, disconnect, parseMcpServerSpec } from "./mcp-client.js";
 import {
   runScript,
@@ -428,6 +433,11 @@ export async function handleCreate(
   // behind; a newly created editable plugin must not inherit it.
   removeGitInstalledMarker(pluginName);
 
+  // The same applies to the permissions file: a recreated plugin must not
+  // inherit the permissions of the one deleted by hand, so it starts with
+  // every tool allowed like an installed or added one.
+  writePluginPermissions(PLUGINS_DIR, pluginName, ["*"]);
+
   fs.mkdirSync(destDir, { recursive: true });
 
   const manifest = { name: pluginName, description };
@@ -520,10 +530,11 @@ export async function handleAddMcp(
     config: MCP_CONFIG_SCHEMA,
   };
   fs.writeFileSync(path.join(destDir, "manifest.json"), JSON.stringify(manifest, null, 2));
-  fs.writeFileSync(
-    path.join(destDir, "config.json"),
-    JSON.stringify({ permissions: ["*"], server }, null, 2)
-  );
+  fs.writeFileSync(path.join(destDir, "config.json"), JSON.stringify({ server }, null, 2));
+  // A new plugin starts with every tool allowed. Writing the file now, rather
+  // than leaving it to the migration, keeps the migration from ever adopting
+  // a permissions value that the repository happens to ship.
+  writePluginPermissions(pluginsDir, pluginName, ["*"]);
 
   const { uid, gid } = ensurePluginUser(pluginName);
   execFileSync("chown", ["-R", `${uid}:${gid}`, destDir], { stdio: "pipe" });
@@ -654,6 +665,11 @@ export async function handleInstall(
 
   // The clone is in place, so it is now a git-installed plugin.
   writeGitInstalledMarker(pluginName);
+
+  // A new plugin starts with every tool allowed. Writing the file now, rather
+  // than leaving it to the migration, keeps the migration from ever adopting
+  // a permissions value that the cloned repository happens to ship.
+  writePluginPermissions(PLUGINS_DIR, pluginName, ["*"]);
 
   const { uid, gid } = ensurePluginUser(pluginName);
   execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, destDir], { stdio: "pipe" });
@@ -1030,6 +1046,7 @@ export async function handleRemove(
   console.log(`[stavrobot-plugin-runner] Removing plugin "${pluginName}" from ${pluginDir}`);
   fs.rmSync(pluginDir, { recursive: true, force: true });
   removeGitInstalledMarker(pluginName);
+  removePluginPermissions(PLUGINS_DIR, pluginName);
   fs.rmSync(`/cache/${pluginName}`, { recursive: true, force: true });
   removePluginUser(pluginName);
 
@@ -1105,15 +1122,12 @@ export async function handleConfigure(
   let providedPermissions: string[] | undefined;
   if ("permissions" in providedConfig) {
     const rawPermissions = providedConfig["permissions"];
-    if (
-      !Array.isArray(rawPermissions) ||
-      !rawPermissions.every((item) => typeof item === "string")
-    ) {
+    if (!isValidPermissions(rawPermissions)) {
       response.writeHead(400, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "permissions must be an array of strings" }));
       return;
     }
-    providedPermissions = rawPermissions as string[];
+    providedPermissions = rawPermissions;
     delete providedConfig["permissions"];
   }
 
@@ -1162,27 +1176,40 @@ export async function handleConfigure(
 
   const configPath = path.join(bundle.bundleDir, "config.json");
 
-  // Read the existing config so we can merge rather than replace. If the file
-  // doesn't exist or can't be parsed, start from an empty object.
-  const existingConfigObject = readPluginConfig(configPath) ?? {};
-
-  const mergedConfig: Record<string, unknown> = { ...existingConfigObject, ...providedConfig };
+  // Permissions go to the runner-owned file and never into config.json, which
+  // the plugin's own user can edit. The file is written before config.json so
+  // that a config write that fails cannot leave the permissions unsaved.
   if (providedPermissions !== undefined) {
-    mergedConfig["permissions"] = providedPermissions;
+    writePluginPermissions(path.dirname(bundle.bundleDir), pluginName, providedPermissions);
   }
 
   const warnings: string[] = [];
-  if (manifestConfig !== undefined) {
-    for (const [key, meta] of Object.entries(manifestConfig)) {
-      if (meta.required && !(key in mergedConfig)) {
-        warnings.push(`Missing required config key: ${key} (${meta.description})`);
+  // The plugin user owns config.json and can make it unwritable to the runner,
+  // for example by replacing it with a FIFO or a hard link. A request that
+  // carries only permissions changes nothing in config.json, so it must not
+  // write the file at all: failing there would otherwise stop the user from
+  // disabling such a plugin, which is exactly when the save has to work. Such
+  // a request reports no missing-key warnings either, since it reads no config
+  // to check them against.
+  if (providedPermissions === undefined || hasNonPermissionsKeys) {
+    // Read the existing config so we can merge rather than replace. If the file
+    // doesn't exist or can't be parsed, start from an empty object.
+    const existingConfigObject = readPluginConfig(configPath) ?? {};
+
+    const mergedConfig: Record<string, unknown> = { ...existingConfigObject, ...providedConfig };
+
+    if (manifestConfig !== undefined) {
+      for (const [key, meta] of Object.entries(manifestConfig)) {
+        if (meta.required && !(key in mergedConfig)) {
+          warnings.push(`Missing required config key: ${key} (${meta.description})`);
+        }
       }
     }
-  }
 
-  // Fix ownership of config.json so the plugin user can read it.
-  const { uid, gid } = getPluginUserIds(pluginName);
-  writePluginConfig(configPath, JSON.stringify(mergedConfig, null, 2), { uid, gid });
+    // Fix ownership of config.json so the plugin user can read it.
+    const { uid, gid } = getPluginUserIds(pluginName);
+    writePluginConfig(configPath, JSON.stringify(mergedConfig, null, 2), { uid, gid });
+  }
 
   // The next use reconnects with the new spec.
   if (serverChanged) {
