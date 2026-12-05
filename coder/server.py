@@ -1,13 +1,16 @@
 """HTTP server that receives coding task requests and spawns claude -p as a subprocess."""
 
 import base64
+import errno
 import hmac
 import http.server
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -31,6 +34,12 @@ CODER_CREDENTIALS_PATH = "/home/coder/.claude/.credentials.json"
 CLAUDE_UPDATE_INTERVAL_SECONDS = 24 * 60 * 60
 CLAUDE_UPDATE_TIMEOUT_SECONDS = 600
 PLUGIN_NAME_RE = re.compile(r"^[a-z0-9-]+$")
+# O_NOFOLLOW makes opening a symlink fail with ELOOP, so an entry is never
+# followed outside the directory whose descriptor it is opened relative to.
+DIRECTORY_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# Claude credentials are a small JSON object, so anything much larger is not a
+# credentials refresh.
+MAX_CREDENTIALS_BYTES = 1_000_000
 
 # Delays before each retry of post_result, in seconds. The initial attempt is
 # immediate and each entry here is one additional retry, so the whole array is
@@ -104,51 +113,168 @@ def ensure_plugin_user(plugin_name: str, uid: int, gid: int) -> None:
         print(f"[stavrobot-coder] Warning: useradd/groupadd not available, skipping user creation for {username}")
 
 
+def open_claude_dir(plugin_dir_fd: int, create: bool) -> int | None:
+    """Open the plugin's .claude directory without following symlinks, relative to the plugin directory descriptor.
+
+    With create, a missing entry is created and a non-directory one (a symlink to a
+    directory is rejected by O_NOFOLLOW, so it counts as non-directory) is replaced
+    by a fresh directory. Without create, a missing or non-directory entry yields
+    None: the plugin user may have removed or replaced it, and there is nothing to
+    copy back from.
+    """
+    try:
+        claude_dir_fd = os.open(".claude", DIRECTORY_OPEN_FLAGS, dir_fd=plugin_dir_fd)
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+            raise
+        # The except clause unbinds its name once the block ends, so the reason is
+        # kept in a name of its own.
+        failure = error.errno
+    else:
+        return claude_dir_fd
+    if not create:
+        print("[stavrobot-coder] Warning: the plugin's .claude is missing or not a directory; keeping the existing credentials")
+        return None
+    if failure != errno.ENOENT:
+        os.unlink(".claude", dir_fd=plugin_dir_fd)
+    os.mkdir(".claude", mode=0o700, dir_fd=plugin_dir_fd)
+    return os.open(".claude", DIRECTORY_OPEN_FLAGS, dir_fd=plugin_dir_fd)
+
+
 def setup_plugin_credentials(plugin_dir: str, uid: int, gid: int) -> None:
-    """Copy claude credentials into the plugin directory so claude can run as the plugin user."""
-    plugin_claude_dir = os.path.join(plugin_dir, ".claude")
-    plugin_credentials = os.path.join(plugin_claude_dir, ".credentials.json")
-    # A symlink here could redirect credential writes to an attacker-controlled path.
-    if os.path.islink(plugin_claude_dir):
-        os.remove(plugin_claude_dir)
-    os.makedirs(plugin_claude_dir, exist_ok=True)
-    # Re-check after makedirs to close the TOCTOU window between the symlink removal
-    # above and the directory creation: a racing plugin could have replaced the newly
-    # created directory with a symlink before we get here.
-    if os.path.islink(plugin_claude_dir):
-        raise RuntimeError(f"Race condition detected: {plugin_claude_dir} is a symlink after makedirs")
-    # Guard against the credentials file itself being a symlink, which would cause
-    # shutil.copy2 (running as root) to overwrite the symlink target instead of
-    # creating a regular file.
-    if os.path.islink(plugin_credentials):
-        os.unlink(plugin_credentials)
-    shutil.copy2(CODER_CREDENTIALS_PATH, plugin_credentials)
-    # Use lchown instead of chown so that if a symlink somehow exists at these paths
-    # we change ownership of the symlink itself rather than following it.
-    os.lchown(plugin_claude_dir, uid, gid)
-    os.chmod(plugin_claude_dir, 0o700)
-    os.lchown(plugin_credentials, uid, gid)
-    os.chmod(plugin_credentials, 0o600)
+    """Copy claude credentials into the plugin directory so claude can run as the plugin user.
+
+    The plugin user owns the plugin directory and can swap an entry for a symlink
+    between a path-based check and the operation that follows it, so every step
+    below the plugin directory is resolved relative to an open descriptor with
+    O_NOFOLLOW instead of by path.
+    """
+    plugin_dir_fd = os.open(plugin_dir, DIRECTORY_OPEN_FLAGS)
+    try:
+        claude_dir_fd = open_claude_dir(plugin_dir_fd, create=True)
+        try:
+            os.fchown(claude_dir_fd, uid, gid)
+            os.fchmod(claude_dir_fd, 0o700)
+            with open(CODER_CREDENTIALS_PATH, "rb") as source:
+                try:
+                    os.unlink(".credentials.json", dir_fd=claude_dir_fd)
+                except FileNotFoundError:
+                    pass
+                credentials_fd = os.open(
+                    ".credentials.json",
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    mode=0o600,
+                    dir_fd=claude_dir_fd,
+                )
+                with open(credentials_fd, "wb") as target:
+                    shutil.copyfileobj(source, target)
+                    os.fchown(credentials_fd, uid, gid)
+        finally:
+            os.close(claude_dir_fd)
+    finally:
+        os.close(plugin_dir_fd)
+
+
+def read_plugin_credentials(claude_dir_fd: int) -> bytes | None:
+    """Return the plugin's .credentials.json content, or None when it must not be copied back.
+
+    The task ran untrusted code as the plugin user, so the entry may be a symlink,
+    a hard link or a non-file planted to make this root process read something that
+    is not credentials, or a file that claude did not write. Only a regular file
+    with a single link, a small size and valid JSON content is returned; the caller
+    keeps the old credentials for anything else.
+    """
+
+    def warn(reason: str) -> None:
+        print(f"[stavrobot-coder] Warning: the plugin's .credentials.json is {reason}; keeping the existing credentials")
+
+    try:
+        credentials_fd = os.open(
+            ".credentials.json",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=claude_dir_fd,
+        )
+    except OSError as error:
+        # Any failure to open is a rejection rather than an error, since the
+        # plugin user can put any kind of entry here (a symlink gives ELOOP, a
+        # Unix socket gives ENXIO) and none of them is something to copy back.
+        warn(f"missing or could not be opened as a regular file ({error.strerror})")
+        return None
+    try:
+        info = os.fstat(credentials_fd)
+        if not stat.S_ISREG(info.st_mode):
+            warn("not a regular file")
+            return None
+        if info.st_nlink != 1:
+            warn(f"hard-linked ({info.st_nlink} links)")
+            return None
+        if info.st_size >= MAX_CREDENTIALS_BYTES:
+            warn(f"too large ({info.st_size} bytes)")
+            return None
+        # Read one byte more than the limit, because the plugin user may still be
+        # writing to the file after the size was checked.
+        content = b""
+        while len(content) <= MAX_CREDENTIALS_BYTES:
+            chunk = os.read(credentials_fd, MAX_CREDENTIALS_BYTES + 1 - len(content))
+            if not chunk:
+                break
+            content += chunk
+    finally:
+        os.close(credentials_fd)
+    if len(content) > MAX_CREDENTIALS_BYTES:
+        warn("too large")
+        return None
+    try:
+        json.loads(content)
+    except (ValueError, RecursionError):
+        warn("not valid JSON")
+        return None
+    return content
+
+
+def replace_coder_credentials(content: bytes) -> None:
+    """Atomically replace the coder's credentials file with content.
+
+    The replacement keeps the ownership and mode of the file it replaces, since
+    os.replace would otherwise leave a root-owned 0600 file where the user may have
+    had a readable one. When there is no file to keep them from, the coder user
+    gets a 0600 file, as that is the account the credentials belong to.
+    """
+    temp_fd, temp_path = tempfile.mkstemp(prefix=".credentials.", dir=os.path.dirname(CODER_CREDENTIALS_PATH))
+    try:
+        try:
+            old_info = os.stat(CODER_CREDENTIALS_PATH)
+        except FileNotFoundError:
+            old_info = None
+        with open(temp_fd, "wb") as target:
+            target.write(content)
+            if old_info is None:
+                os.fchown(temp_fd, CODER_UID, CODER_GID)
+                os.fchmod(temp_fd, 0o600)
+            else:
+                os.fchown(temp_fd, old_info.st_uid, old_info.st_gid)
+                os.fchmod(temp_fd, stat.S_IMODE(old_info.st_mode))
+        os.replace(temp_path, CODER_CREDENTIALS_PATH)
+    except BaseException:
+        os.unlink(temp_path)
+        raise
 
 
 def teardown_plugin_credentials(plugin_dir: str) -> None:
     """Copy refreshed credentials back to the coder home and clean up the plugin copy."""
-    plugin_claude_dir = os.path.join(plugin_dir, ".claude")
-    plugin_credentials = os.path.join(plugin_claude_dir, ".credentials.json")
-    if os.path.islink(plugin_claude_dir):
-        # If the plugin replaced the directory with a symlink, just remove the symlink
-        # rather than following it and deleting whatever it points to.
-        os.remove(plugin_claude_dir)
-        return
-    if os.path.exists(plugin_credentials):
-        # The plugin's claude subprocess ran as the plugin user and could have replaced
-        # .credentials.json with a symlink. Since this copy runs as root, following a
-        # symlink here would allow the plugin to read arbitrary root-owned files.
-        if os.path.islink(plugin_credentials):
-            print(f"[stavrobot-coder] Warning: {plugin_credentials} is a symlink; skipping credential copy-back")
-        else:
-            shutil.copy2(plugin_credentials, CODER_CREDENTIALS_PATH)
-    shutil.rmtree(plugin_claude_dir, ignore_errors=True)
+    plugin_dir_fd = os.open(plugin_dir, DIRECTORY_OPEN_FLAGS)
+    try:
+        claude_dir_fd = open_claude_dir(plugin_dir_fd, create=False)
+        if claude_dir_fd is not None:
+            try:
+                content = read_plugin_credentials(claude_dir_fd)
+            finally:
+                os.close(claude_dir_fd)
+            if content is not None:
+                replace_coder_credentials(content)
+    finally:
+        shutil.rmtree(".claude", dir_fd=plugin_dir_fd, ignore_errors=True)
+        os.close(plugin_dir_fd)
 
 
 def make_auth_header() -> str:
@@ -326,7 +452,14 @@ def run_coding_task(task_id: str, message: str, plugin: str) -> None:
         result_text = f"Coding task failed: {error}"
     finally:
         if credentials_set_up:
-            teardown_plugin_credentials(cwd)
+            try:
+                teardown_plugin_credentials(cwd)
+            except Exception as error:
+                # This runs in a finally block, so an exception here would replace
+                # the task's result and the app would never hear that the task
+                # finished. A failed cleanup leaves the plugin's credentials copy
+                # behind, which is worth a warning but not a lost result.
+                print(f"[stavrobot-coder] Warning: credential cleanup for task {task_id} failed: {error}")
 
     print(f"[stavrobot-coder] Posting result for task {task_id}, length: {len(result_text)}")
     post_result(result_text)
