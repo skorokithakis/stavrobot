@@ -3,7 +3,7 @@ import path from "path";
 
 import { getCachedTools } from "./mcp-client.js";
 import { getPluginUserIds } from "./plugin-user.js";
-import { removeIfSymlink } from "./script-runner.js";
+import { readPluginConfig, writePluginConfig } from "./plugin-config.js";
 
 export const PLUGINS_DIR = "/plugins";
 export const GIT_INSTALLED_DIR_NAME = ".git-installed";
@@ -247,11 +247,7 @@ function isToolManifest(manifest: unknown): manifest is ToolManifest {
 // get the default and the value is always valid when returned.
 export function migratePermissions(bundleDir: string, pluginName: string): string[] {
   const configPath = path.join(bundleDir, "config.json");
-  const rawConfig = readJsonFile(configPath);
-  const configObject =
-    typeof rawConfig === "object" && rawConfig !== null
-      ? (rawConfig as Record<string, unknown>)
-      : {};
+  const configObject = readPluginConfig(configPath) ?? {};
 
   const rawPermissions = configObject["permissions"];
   const isValidPermissions =
@@ -264,20 +260,18 @@ export function migratePermissions(bundleDir: string, pluginName: string): strin
 
   // Write the default permissions. Existing config keys are preserved.
   const merged = { ...configObject, permissions: ["*"] };
-  removeIfSymlink(configPath);
-  fs.writeFileSync(configPath, JSON.stringify(merged, null, 2));
 
-  // Fix ownership so the plugin user can read the file.
+  // The plugin user may not exist yet during early startup; log and continue.
+  let owner: { uid: number; gid: number } | undefined;
   try {
-    const { uid, gid } = getPluginUserIds(pluginName);
-    fs.chownSync(configPath, uid, gid);
+    owner = getPluginUserIds(pluginName);
   } catch (error) {
-    // The plugin user may not exist yet during early startup; log and continue.
     const message = error instanceof Error ? error.message : String(error);
     console.warn(
       `[stavrobot-plugin-runner] Could not chown config.json for "${pluginName}" during permissions migration: ${message}`
     );
   }
+  writePluginConfig(configPath, JSON.stringify(merged, null, 2), owner);
 
   console.log(
     `[stavrobot-plugin-runner] Wrote default permissions ["*"] to config.json for plugin "${pluginName}"`

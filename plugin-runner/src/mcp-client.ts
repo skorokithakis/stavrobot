@@ -11,6 +11,7 @@ import {
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 import { getPluginUserIds } from "./plugin-user.js";
+import { readPluginConfig } from "./plugin-config.js";
 import { buildScriptEnv, TOOL_TIMEOUT_MS } from "./script-runner.js";
 import type { CallToolResult, Tool, Transport } from "@modelcontextprotocol/client";
 import type { ToolManifest, ToolParamSchema } from "./bundle-registry.js";
@@ -292,20 +293,14 @@ export function translateCallToolResult(result: CallToolResult): TranslatedToolR
 
 function readServerSpec(pluginName: string): McpServerSpec {
   const configPath = path.join(PLUGINS_DIR, pluginName, "config.json");
-  const content = fs.readFileSync(configPath, "utf-8");
-  let config: unknown;
-  try {
-    config = JSON.parse(content) as unknown;
-  } catch {
-    // The JSON.parse message quotes part of config.json, which can contain secrets.
+  // The helper reports a missing file, a symlink, and a file that is not a JSON
+  // object the same way. The parse message is still not used, because it can
+  // quote part of config.json, which can contain secrets.
+  const record = readPluginConfig(configPath);
+  if (record === null) {
     throw new Error(`Plugin "${pluginName}" has an invalid config.json`);
   }
 
-  if (typeof config !== "object" || config === null || Array.isArray(config)) {
-    throw new Error(`Plugin "${pluginName}" has an invalid config.json`);
-  }
-
-  const record = config as Record<string, unknown>;
   if (!("server" in record)) {
     throw new Error(`Plugin "${pluginName}" has no 'server' key in config.json`);
   }

@@ -350,12 +350,26 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   never start with a dot.
 
 ### Updating git-installed plugins
+- Every git command on an existing checkout (the `HEAD` and `origin/HEAD`
+  `rev-parse`s, `fetch --all`, `remote set-head origin --auto`, the changelog
+  `log`, and both `reset --hard` calls, including the rollback after a failed
+  sync init) runs as the plugin's own user, with only `PATH` and `HOME` in its
+  environment and `HOME` set to `/cache/<name>/home`. The plugin user owns
+  `.git/config`, and settings such as `core.fsmonitor` or `core.sshCommand` run
+  commands, so git must never read that file as root. Consequently git no longer
+  sees root's `~/.ssh`, `~/.git-credentials`, or `~/.gitconfig`, so an update can
+  only fetch from a remote that needs no credentials.
+- The initial clone in `install` still runs as root, because it works in a fresh
+  temporary directory that holds no plugin-controlled config yet. The checkout is
+  chowned to the plugin user right after, which is what lets git accept it: the
+  image sets no `safe.directory` wildcard, so any git command that runs as root on
+  a plugin-owned checkout would fail.
+- Files written during a reset are created by the plugin user, so no chown is
+  needed after it.
 - `update` records `git rev-parse HEAD`, fetches, runs
   `git remote set-head origin --auto` (so clones without an `origin/HEAD` ref and
   remotes whose default branch was renamed both resolve), then resets hard to
-  `origin/HEAD` and records HEAD again. It chowns the checkout after the reset on every
-  update, because the reset runs as root and can restore modified or deleted tracked
-  files.
+  `origin/HEAD` and records HEAD again.
 - If HEAD did not change, `update` returns with `changed: false`. It skips the init
   script (sync and async), config defaults, and the instructions relay.
 - If HEAD changed, it computes a bounded changelog (`git log --oneline -n 21
@@ -368,8 +382,8 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   instructions:"), so the agent can relay instructions from both install and update
   responses.
 - If the sync init fails, `update` resets the checkout back to the pre-update commit
-  (and re-chowns it) before returning 500, so the next update still sees a change and
-  retries the init. Async init failures are reported through the callback and do not
+  before returning 500, so the next update still sees a change and retries the
+  init. Async init failures are reported through the callback and do not
   roll back the checkout.
 
 ### Plugin config schema
@@ -434,6 +448,32 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   `plugin-runner` via `useradd --system`).
 - The plugin directory is `chmod 700` and owned by that user, so plugins cannot read
   each other's files or `config.json`.
+- The plugin user can still replace its own `config.json` with a symlink to another
+  plugin's `config.json`, so the root runner never follows one (`plugin-config.ts`).
+  Reads by `configure`, the manifest-default application, the permissions
+  migration, and `update`'s missing-config check open the file with `O_NOFOLLOW` and
+  treat a symlink, a directory, or a file that is not a JSON object as an absent
+  config, so the other plugin's values are never merged into the attacker's
+  config. Every read of a plugin's `config.json` by the root runner uses this
+  helper, so no root read of a plugin-owned `config.json` follows a symlink or
+  reads a file that is not a regular file. Both the read and the write open are
+  non-blocking, because the plugin user can replace the file with a FIFO and a
+  blocking open would stall the single-threaded runner.
+  Writes (`configure`, manifest defaults, the permissions migration) remove any
+  existing symlink, then open or create the file with `O_NOFOLLOW` and
+  `O_NONBLOCK` but without truncating. They check through the descriptor that it
+  is a regular file with a single link and fail otherwise, and only then
+  truncate, write, and set ownership with `fchown` on the open file rather than
+  by path. A symlink, FIFO, or hard link planted in the gap before the open
+  therefore makes the write fail instead of redirecting it or emptying the
+  linked file.
+- The plugin user owns `/cache/<name>/`, so it can also swap that directory's
+  entries for symlinks. The runner's `chmod 700` of `/cache/<name>/home` before a
+  script runs is done with `fchmod` on a descriptor opened with `O_DIRECTORY`
+  and `O_NOFOLLOW`, so a symlink planted there fails instead of having its target
+  chmodded.
+- `manifest.json` reads in `loadBundles` and `writeMcpInstructions` do not use
+  these helpers.
 - Scripts are spawned with `spawn(entrypoint, [], { uid, gid })` — never as root.
 - `config.json` is never returned to the LLM agent; only key presence/absence is
   reported. The `permissions` key in `config.json` is set via the web UI only.

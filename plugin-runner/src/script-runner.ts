@@ -325,7 +325,19 @@ export async function runScript(
   fs.mkdirSync(uvCacheDir, { recursive: true });
   removeIfSymlink(homeDir);
   fs.mkdirSync(homeDir, { recursive: true });
-  fs.chmodSync(homeDir, 0o700);
+  // The plugin user owns /cache/<name>, so it can swap the directory for a
+  // symlink between the checks above and here. chmod follows symlinks, which
+  // would let the plugin change the mode of any directory; changing the mode
+  // of the directory the descriptor points to cannot be redirected that way.
+  const homeDescriptor = fs.openSync(
+    homeDir,
+    fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    fs.fchmodSync(homeDescriptor, 0o700);
+  } finally {
+    fs.closeSync(homeDescriptor);
+  }
   execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, `/cache/${pluginName}`], { stdio: "pipe" });
 
   return new Promise<ScriptResult>((resolve) => {

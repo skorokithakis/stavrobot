@@ -3,6 +3,7 @@ import http from "http";
 import path from "path";
 import { fileURLToPath } from "url";
 import type { Pool } from "pg";
+import type { Config } from "./config.js";
 import { loadConfig } from "./config.js";
 import { loadAllowlist } from "./allowlist.js";
 import { initInternalFetch } from "./internal-fetch.js";
@@ -572,8 +573,35 @@ async function main(): Promise<void> {
     initializeEmailTransport(config.email);
   }
 
-  const server = http.createServer((request: http.IncomingMessage, response: http.ServerResponse): void => {
-    const url = new URL(request.url || "/", `http://${request.headers.host}`);
+  const server = createAppServer(config, pool);
+  const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
+  server.listen(port, () => {
+    log.info(`Server listening on port ${port}`);
+  });
+
+  if (config.authFile !== undefined) {
+    startBackgroundTokenRefresh(config);
+  }
+}
+
+export function createAppServer(config: Config, pool: Pool): http.Server {
+  return http.createServer((request: http.IncomingMessage, response: http.ServerResponse): void => {
+    // The request target is resolved against a fixed base instead of the Host header.
+    // The Host header is attacker-controlled, and a malformed value (for example one
+    // containing a space) used to make this constructor throw outside every try/catch,
+    // which terminated the process before authentication ran. Only the pathname and
+    // search parameters are read from the result, so the fixed base has no effect on
+    // routing. An absolute-form target can still be malformed enough to throw, which is
+    // answered as a bad request rather than an uncaught exception.
+    let url: URL;
+    try {
+      url = new URL(request.url || "/", "http://localhost");
+    } catch {
+      log.warn("[stavrobot] Rejecting request with a malformed request target:", request.url);
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Malformed request target" }));
+      return;
+    }
     const pathname = url.pathname;
 
     response.setHeader("Content-Security-Policy", CSP_HEADER_VALUE);
@@ -687,15 +715,6 @@ async function main(): Promise<void> {
       response.end(JSON.stringify({ error: "Not found" }));
     }
   });
-
-  const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
-  server.listen(port, () => {
-    log.info(`Server listening on port ${port}`);
-  });
-
-  if (config.authFile !== undefined) {
-    startBackgroundTokenRefresh(config);
-  }
 }
 
 // Only run main() when this file is the entry point, not when imported by tests.

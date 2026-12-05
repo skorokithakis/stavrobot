@@ -50,6 +50,25 @@ export async function handleEmailWebhook(payload: EmailWebhookPayload): Promise<
   const subject = parsed.subject ?? "";
   const bodyText = parsed.text ?? (parsed.html !== undefined && parsed.html !== false ? "" : "");
 
+  const formattedMessage =
+    subject !== ""
+      ? `Subject: ${subject}\n\n${bodyText}`
+      : bodyText;
+
+  // The allowlist is checked after parsing but before any attachment is saved. Parsing
+  // has to come first because the display name recorded for a rejected sender is read
+  // from the parsed headers. Saving must come after because the webhook is reachable by
+  // anyone who knows its secret, and attachments from senders that are dropped here
+  // would otherwise sit in the uploads directory until its retention period expires.
+  if (!isInAllowlist("email", from)) {
+    const fromDisplayName = parsed.from?.value[0]?.name;
+    const senderLabel =
+      fromDisplayName !== undefined && fromDisplayName.trim() !== "" ? fromDisplayName : undefined;
+    recordRejectedSender("email", from, senderLabel);
+    log.info("[stavrobot] Email from disallowed address:", from);
+    return;
+  }
+
   const attachments: FileAttachment[] = [];
   for (const attachment of parsed.attachments) {
     const filename = attachment.filename ?? `attachment-${attachments.length + 1}`;
@@ -64,20 +83,6 @@ export async function handleEmailWebhook(payload: EmailWebhookPayload): Promise<
       mimeType,
       size: content.length,
     });
-  }
-
-  const formattedMessage =
-    subject !== ""
-      ? `Subject: ${subject}\n\n${bodyText}`
-      : bodyText;
-
-  if (!isInAllowlist("email", from)) {
-    const fromDisplayName = parsed.from?.value[0]?.name;
-    const senderLabel =
-      fromDisplayName !== undefined && fromDisplayName.trim() !== "" ? fromDisplayName : undefined;
-    recordRejectedSender("email", from, senderLabel);
-    log.info("[stavrobot] Email from disallowed address:", from);
-    return;
   }
 
   log.info("[stavrobot] Enqueueing email message from:", from);

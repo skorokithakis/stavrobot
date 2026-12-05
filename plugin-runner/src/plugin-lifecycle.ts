@@ -15,6 +15,7 @@ import {
   resolveConfigField,
 } from "./bundle-registry.js";
 import { ensurePluginUser, removePluginUser, getPluginUserIds, derivePluginUsername } from "./plugin-user.js";
+import { readPluginConfig, writePluginConfig } from "./plugin-config.js";
 import { connect, disconnect, parseMcpServerSpec } from "./mcp-client.js";
 import {
   runScript,
@@ -106,6 +107,23 @@ function describeMcpTools(tools: ToolManifest[]): string {
 
 export function isEditable(pluginName: string, pluginsDir: string = PLUGINS_DIR): boolean {
   return !fs.existsSync(gitInstalledMarkerPath(pluginName, pluginsDir));
+}
+
+// Run git on an existing plugin checkout as the plugin's own user. The plugin
+// user owns .git/config, so settings such as core.fsmonitor or core.sshCommand
+// in it would run arbitrary commands, and they must not run as root in this
+// container. Git only reads config it can reach through HOME and the system
+// config, so HOME points at the plugin's own cache directory and the rest of
+// the runner's environment (root's HOME included) is withheld. The checkout is
+// owned by the plugin user, which is also what makes git accept it without a
+// safe.directory wildcard.
+function runPluginGit(pluginName: string, pluginDir: string, args: string[]): string {
+  const { uid, gid } = getPluginUserIds(pluginName);
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env["PATH"],
+    HOME: `/cache/${pluginName}/home`,
+  };
+  return execFileSync("git", ["-C", pluginDir, ...args], { uid, gid, env }).toString();
 }
 
 // Backfill markers for plugins that were git-installed before marker files
@@ -287,11 +305,7 @@ function applyConfigDefaults(
   }
 
   const configPath = path.join(bundleDir, "config.json");
-  const existingConfig = readJsonFile(configPath);
-  const existingConfigObject =
-    typeof existingConfig === "object" && existingConfig !== null
-      ? (existingConfig as Record<string, unknown>)
-      : {};
+  const existingConfigObject = readPluginConfig(configPath) ?? {};
 
   // Existing values take precedence over defaults.
   const merged = { ...defaults, ...existingConfigObject };
@@ -307,9 +321,7 @@ function applyConfigDefaults(
     return appliedKeys;
   }
 
-  removeIfSymlink(configPath);
-  fs.writeFileSync(configPath, JSON.stringify(merged, null, 2));
-  fs.chownSync(configPath, uid, gid);
+  writePluginConfig(configPath, JSON.stringify(merged, null, 2), { uid, gid });
 
   console.log(
     `[stavrobot-plugin-runner] Applied default config keys for plugin in ${bundleDir}: ${[...appliedKeys].join(", ")}`
@@ -826,35 +838,31 @@ export async function handleUpdate(
 
   // Remember both the commit and the instructions before touching the checkout
   // so we can tell whether this update actually changed anything.
-  const oldHead = execFileSync("git", ["-C", pluginDir, "rev-parse", "HEAD"]).toString().trim();
+  const oldHead = runPluginGit(pluginName, pluginDir, ["rev-parse", "HEAD"]).trim();
   const previousRawManifest = readJsonFile(path.join(pluginDir, "manifest.json"));
   const previousInstructions = isBundleManifest(previousRawManifest)
     ? previousRawManifest.instructions
     : undefined;
 
-  execFileSync("git", ["-C", pluginDir, "fetch", "--all"]);
+  runPluginGit(pluginName, pluginDir, ["fetch", "--all"]);
   // Fix clones that have no origin/HEAD ref (for example, clones from a remote
   // that had no default branch at clone time) and follow a renamed default
   // branch. Without this, reset --hard origin/HEAD fails with "ambiguous
   // argument".
-  execFileSync("git", ["-C", pluginDir, "remote", "set-head", "origin", "--auto"]);
+  runPluginGit(pluginName, pluginDir, ["remote", "set-head", "origin", "--auto"]);
 
-  const targetHead = execFileSync("git", ["-C", pluginDir, "rev-parse", "origin/HEAD"])
-    .toString()
-    .trim();
+  const targetHead = runPluginGit(pluginName, pluginDir, ["rev-parse", "origin/HEAD"]).trim();
   let displayedChangelog: string[] = [];
   if (targetHead !== oldHead) {
     // Read a bounded changelog before the reset so a failure here leaves the
     // working tree untouched.
-    const changelogOutput = execFileSync("git", [
-      "-C",
-      pluginDir,
+    const changelogOutput = runPluginGit(pluginName, pluginDir, [
       "log",
       "--oneline",
       "-n",
       String(CHANGELOG_MAX_LINES + 1),
       `${oldHead}..origin/HEAD`,
-    ]).toString().trim();
+    ]).trim();
     const changelogLines = changelogOutput === "" ? [] : changelogOutput.split("\n");
     displayedChangelog = changelogLines.slice(0, CHANGELOG_MAX_LINES);
     if (changelogLines.length > CHANGELOG_MAX_LINES) {
@@ -862,12 +870,10 @@ export async function handleUpdate(
     }
   }
 
-  // Re-apply ownership after the git reset to fix any new/restored/changed files.
   const { uid, gid } = getPluginUserIds(pluginName);
 
-  execFileSync("git", ["-C", pluginDir, "reset", "--hard", "origin/HEAD"]);
-  execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, pluginDir], { stdio: "pipe" });
-  const newHead = execFileSync("git", ["-C", pluginDir, "rev-parse", "HEAD"]).toString().trim();
+  runPluginGit(pluginName, pluginDir, ["reset", "--hard", "origin/HEAD"]);
+  const newHead = runPluginGit(pluginName, pluginDir, ["rev-parse", "HEAD"]).trim();
 
   if (newHead === oldHead) {
     console.log(
@@ -905,8 +911,7 @@ export async function handleUpdate(
       console.error(`[stavrobot-plugin-runner] Init script failed for "${pluginName}" during update: ${message}`);
       // Roll the checkout back so the next update still sees a change and
       // retries the init instead of treating the broken commit as applied.
-      execFileSync("git", ["-C", pluginDir, "reset", "--hard", oldHead]);
-      execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, pluginDir], { stdio: "pipe" });
+      runPluginGit(pluginName, pluginDir, ["reset", "--hard", oldHead]);
       response.writeHead(500, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: `Init script failed: ${message}` }));
       return;
@@ -947,11 +952,7 @@ export async function handleUpdate(
   }
 
   if (updatedManifest?.config !== undefined) {
-    const existingConfig = readJsonFile(path.join(pluginDir, "config.json"));
-    const existingKeys =
-      typeof existingConfig === "object" && existingConfig !== null
-        ? new Set(Object.keys(existingConfig as Record<string, unknown>))
-        : new Set<string>();
+    const existingKeys = new Set(Object.keys(readPluginConfig(path.join(pluginDir, "config.json")) ?? {}));
 
     const missingConfig = Object.entries(updatedManifest.config)
       .filter(([key, meta]) => meta.required && !existingKeys.has(key))
@@ -1163,11 +1164,7 @@ export async function handleConfigure(
 
   // Read the existing config so we can merge rather than replace. If the file
   // doesn't exist or can't be parsed, start from an empty object.
-  const existingConfig = readJsonFile(configPath);
-  const existingConfigObject =
-    typeof existingConfig === "object" && existingConfig !== null
-      ? (existingConfig as Record<string, unknown>)
-      : {};
+  const existingConfigObject = readPluginConfig(configPath) ?? {};
 
   const mergedConfig: Record<string, unknown> = { ...existingConfigObject, ...providedConfig };
   if (providedPermissions !== undefined) {
@@ -1183,12 +1180,9 @@ export async function handleConfigure(
     }
   }
 
-  removeIfSymlink(configPath);
-  fs.writeFileSync(configPath, JSON.stringify(mergedConfig, null, 2));
-
   // Fix ownership of config.json so the plugin user can read it.
   const { uid, gid } = getPluginUserIds(pluginName);
-  fs.chownSync(configPath, uid, gid);
+  writePluginConfig(configPath, JSON.stringify(mergedConfig, null, 2), { uid, gid });
 
   // The next use reconnects with the new spec.
   if (serverChanged) {

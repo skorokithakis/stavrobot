@@ -3,6 +3,7 @@ import os from "os";
 import path from "path";
 import http from "http";
 import { execFileSync } from "child_process";
+import type { ExecFileSyncOptions } from "child_process";
 import { Readable } from "stream";
 
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
@@ -39,6 +40,23 @@ vi.mock("./script-runner.js", async (importOriginal) => {
 vi.mock("./bundle-registry.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./bundle-registry.js")>();
   return { ...actual, loadBundles: loadBundlesMock, findBundle: findBundleMock };
+});
+
+// Record the options of every child process the runner spawns. The update code
+// under test must hand git the plugin user's uid/gid; the pass-through keeps
+// the real git so the rest of the file still exercises a genuine update.
+const { execFileSyncRecorded } = vi.hoisted(() => ({
+  execFileSyncRecorded: vi.fn<
+    (file: string, args?: readonly string[], options?: ExecFileSyncOptions) => unknown
+  >(),
+}));
+
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>();
+  execFileSyncRecorded.mockImplementation((file, args, options) =>
+    actual.execFileSync(file, args ?? [], options as ExecFileSyncOptions),
+  );
+  return { ...actual, execFileSync: execFileSyncRecorded };
 });
 
 import { handleUpdate } from "./plugin-lifecycle.js";
@@ -364,5 +382,39 @@ describe("handleUpdate for git-installed plugins", () => {
     expect(message).toContain("Change 25");
     expect(message).toContain("(more commits not shown.)");
     expect(message).not.toContain("Change 05");
+  });
+
+  it("runs every git command on the checkout as the plugin user", async () => {
+    const repo = createRepo({ name: "my-plugin", description: "Test plugin" });
+    updateOrigin(
+      repo,
+      (dir) => writeManifest(dir, { name: "my-plugin", description: "New description" }),
+      "Change the plugin",
+    );
+
+    bundleState.pluginDir = repo.pluginDir;
+    const response = makeResponse();
+    await runUpdate(response);
+
+    expect(response.statusCode).toBe(200);
+    expect(JSON.parse(response.body)).toMatchObject({ changed: true });
+
+    const pluginUserId = { uid: process.getuid?.() ?? 0, gid: process.getgid?.() ?? 0 };
+    const gitCalls = execFileSyncRecorded.mock.calls.filter(
+      ([file, args]) => file === "git" && args?.[1] === repo.pluginDir,
+    );
+    expect(gitCalls.map(([, args]) => args?.[2])).toEqual([
+      "rev-parse",
+      "fetch",
+      "remote",
+      "rev-parse",
+      "log",
+      "reset",
+      "rev-parse",
+    ]);
+    for (const options of gitCalls.map((call) => call[2])) {
+      expect(options).toMatchObject(pluginUserId);
+      expect(options?.["env"]).toMatchObject({ HOME: "/cache/my-plugin/home" });
+    }
   });
 });

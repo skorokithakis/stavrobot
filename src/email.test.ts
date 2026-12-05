@@ -19,7 +19,11 @@ vi.mock("./uploads.js", () => ({
   saveAttachment: vi.fn(),
 }));
 
-import { handleEmailWebhookRequest } from "./email.js";
+import { handleEmailWebhook, handleEmailWebhookRequest } from "./email.js";
+import { simpleParser } from "mailparser";
+import { isInAllowlist, recordRejectedSender } from "./allowlist.js";
+import { saveAttachment } from "./uploads.js";
+import { enqueueMessage } from "./queue.js";
 
 function makeConfig(overrides: Partial<EmailConfig> = {}): EmailConfig {
   return {
@@ -120,5 +124,43 @@ describe("handleEmailWebhookRequest", () => {
 
     const parsed = JSON.parse(response.body!);
     expect(parsed.ok).toBe(true);
+  });
+});
+
+describe("handleEmailWebhook", () => {
+  const parsedMail = {
+    subject: "Quarterly report",
+    text: "See the attached file.",
+    html: false,
+    from: { value: [{ address: "stranger@example.com", name: "A Stranger" }] },
+    attachments: [{ filename: "report.pdf", contentType: "application/pdf", content: Buffer.from("pdf") }],
+  };
+
+  beforeEach(() => {
+    vi.mocked(simpleParser).mockResolvedValue(parsedMail as unknown as Awaited<ReturnType<typeof simpleParser>>);
+  });
+
+  it("saves no attachment from a disallowed sender", async () => {
+    vi.mocked(isInAllowlist).mockReturnValue(false);
+
+    await handleEmailWebhook({ from: "Stranger@Example.com", to: "bot@example.com", raw: "raw email content" });
+
+    expect(saveAttachment).not.toHaveBeenCalled();
+    expect(recordRejectedSender).toHaveBeenCalledWith("email", "stranger@example.com", "A Stranger");
+    expect(enqueueMessage).not.toHaveBeenCalled();
+  });
+
+  it("still saves attachments from an allowed sender", async () => {
+    vi.mocked(isInAllowlist).mockReturnValue(true);
+    vi.mocked(saveAttachment).mockResolvedValue({ storedPath: "/tmp/stavrobot-temp/upload-1.pdf", storedFilename: "upload-1.pdf" });
+
+    await handleEmailWebhook({ from: "owner@example.com", to: "bot@example.com", raw: "raw email content" });
+
+    expect(saveAttachment).toHaveBeenCalledOnce();
+    expect(saveAttachment).toHaveBeenCalledWith(Buffer.from("pdf"), "report.pdf", "application/pdf");
+    expect(recordRejectedSender).not.toHaveBeenCalled();
+    expect(vi.mocked(enqueueMessage).mock.calls[0][3]).toEqual([
+      { storedPath: "/tmp/stavrobot-temp/upload-1.pdf", originalFilename: "report.pdf", mimeType: "application/pdf", size: 3 },
+    ]);
   });
 });

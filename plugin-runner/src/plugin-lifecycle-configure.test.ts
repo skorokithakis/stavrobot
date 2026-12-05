@@ -163,4 +163,26 @@ describe("handleConfigure typed value validation", () => {
       mode: "fast",
     });
   });
+
+  // The plugin user owns its directory, so it can swap config.json for a
+  // symlink to another plugin's config. The runner must read that as "no
+  // config", never merge the other plugin's secrets, and leave a regular file
+  // behind.
+  it("does not read or merge a config.json that is a symlink to another plugin's config", async () => {
+    const attackerDir = makeTempDir();
+    const victimDir = makeTempDir();
+    const victimConfigPath = path.join(victimDir, "config.json");
+    const victimConfig = { apiKey: "victim-secret", server: { token: "victim-token" } };
+    fs.writeFileSync(victimConfigPath, JSON.stringify(victimConfig));
+    fs.symlinkSync(victimConfigPath, path.join(attackerDir, "config.json"));
+
+    const response = await configure(attackerDir, { label: "label" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).not.toContain("victim");
+    const attackerConfigPath = path.join(attackerDir, "config.json");
+    expect(fs.lstatSync(attackerConfigPath).isSymbolicLink()).toBe(false);
+    expect(JSON.parse(fs.readFileSync(attackerConfigPath, "utf-8"))).toEqual({ label: "label" });
+    expect(JSON.parse(fs.readFileSync(victimConfigPath, "utf-8"))).toEqual(victimConfig);
+  });
 });

@@ -9,9 +9,9 @@ import {
   getBundles,
   findBundle,
   findTool,
-  readJsonFile,
   resolveConfigSchema,
 } from "./bundle-registry.js";
+import { readPluginConfig } from "./plugin-config.js";
 import { callTool, connect, translateCallToolResult } from "./mcp-client.js";
 import { getPluginUserIds } from "./plugin-user.js";
 import {
@@ -77,11 +77,7 @@ function checkToolPermissions(
   // Read permissions fresh from config.json so changes take effect without a
   // restart. Fall back to ["*"] if the value is missing or malformed.
   const configPath = path.join(bundleDir, "config.json");
-  const rawConfig = readJsonFile(configPath);
-  const configObject =
-    typeof rawConfig === "object" && rawConfig !== null
-      ? (rawConfig as Record<string, unknown>)
-      : {};
+  const configObject = readPluginConfig(configPath) ?? {};
   const rawPermissions = configObject["permissions"];
   const permissions: string[] =
     Array.isArray(rawPermissions) && rawPermissions.every((item) => typeof item === "string")
@@ -153,8 +149,7 @@ function handleGetBundleConfig(bundleName: string, response: http.ServerResponse
   // effective type here rather than making the app repeat the legacy rules.
   const schema = resolveConfigSchema(bundleName, bundle.manifest.config);
   const configPath = path.join(bundle.bundleDir, "config.json");
-  const rawValues = readJsonFile(configPath);
-  const values = typeof rawValues === "object" && rawValues !== null ? rawValues : {};
+  const values = readPluginConfig(configPath) ?? {};
 
   console.log(`[stavrobot-plugin-runner] Returning config for bundle "${bundleName}"`);
   response.writeHead(200, { "Content-Type": "application/json" });

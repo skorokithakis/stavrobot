@@ -175,7 +175,9 @@ docker compose up --build
 The API is available at `http://localhost:10567/chat`. See [HTTP API](#http-api) for the
 full list of endpoints.
 
-**Note:** Docker Compose only exposes the app on `localhost:10567`. To make it accessible externally, set up a reverse proxy (e.g. Nginx, Caddy) pointing to `localhost:10567`. This is required for Signal webhooks and for the `publicHostname` setting, which is used for links the bot sends (login, pages). Telegram needs no publicly reachable endpoint or webhook because the app long-polls it. You can also expose the port directly, but this is not recommended as traffic will be unencrypted.
+**Note:** By default, Docker Compose publishes the app on `localhost:10567` only, so it is not reachable from other machines. To make it accessible externally, set up a reverse proxy (e.g. Nginx, Caddy) pointing to `localhost:10567`. This is required for Signal webhooks and for the `publicHostname` setting, which is used for links the bot sends (login, pages). Telegram needs no publicly reachable endpoint or webhook because the app long-polls it.
+
+To expose the app directly instead, set `STAVROBOT_BIND_ADDRESS` in `.env` to `0.0.0.0` or a LAN IP. The app then listens on port 10567 of that address. This is not recommended outside a trusted network: traffic sent directly to this port is unencrypted HTTP, and the only protection is HTTP Basic authentication, which sends the password in a form anyone on the network path can read.
 
 ### Without Docker
 

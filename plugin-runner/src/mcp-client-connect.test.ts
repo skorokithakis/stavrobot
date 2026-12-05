@@ -93,15 +93,14 @@ const { FakeClient, FakeTransport, clientInstances, transportInstances } = vi.ho
   return { FakeClient, FakeTransport, clientInstances, transportInstances };
 });
 
-vi.mock("fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("fs")>();
-  const fakeFs = {
-    ...actual,
-    readFileSync: (): string =>
-      JSON.stringify({ permissions: ["*"], server: { url: "https://example.com/mcp" } }),
-  };
-  return { ...fakeFs, default: fakeFs };
-});
+// The connection code reads its server spec through the config helper, which
+// reads from a file descriptor rather than by path.
+vi.mock("./plugin-config.js", () => ({
+  readPluginConfig: (): Record<string, unknown> => ({
+    permissions: ["*"],
+    server: { url: "https://example.com/mcp" },
+  }),
+}));
 
 vi.mock("./plugin-user.js", () => ({
   getPluginUserIds: (): { uid: number; gid: number } => ({ uid: 1000, gid: 1000 }),

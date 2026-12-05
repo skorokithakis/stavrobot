@@ -14,8 +14,6 @@ RUN uv python install 3.14
 # The standalone Python from python-build-standalone has OpenSSL compiled to look for
 # CA certs at /etc/ssl/cert.pem, which doesn't exist on Debian. Symlink to the actual bundle.
 RUN ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem
-# Plugin directories are owned by per-plugin system users, but git commands run as root.
-RUN git config --global --add safe.directory '*'
 RUN chmod 700 /root
 WORKDIR /app
 COPY --from=build /app/package.json /app/package-lock.json* ./
