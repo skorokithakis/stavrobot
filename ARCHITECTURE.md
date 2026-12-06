@@ -1005,13 +1005,15 @@ reveal which tokens exist.
 
 A host name in `from` is text the sender chose, so a message is accepted only after the
 sender proves that it runs at that host. The receiving bot makes a `POST https://<from>/bot/verify`
-call-back with `{ token, to, digest }`, with a 5 s timeout and redirects refused. Only the
+call-back with `{ token, to, digest }`, with a 10 s timeout and redirects refused. Only the
 peer that received the message sends this request, so the host in `from` is the host that
 must answer.
 
 The token is the proof. A sending bot draws 32 random bytes before each send and keeps
 the token in memory, together with the `to` it was sent to and the sha256 of the message,
-for exactly as long as that send is in progress. The token is bound to those two values,
+for exactly as long as that send is in progress. The send has a 30 s timeout that covers
+the request, the peer's call-back and the read of the reply, so a token never lives longer
+than that. The token is bound to those two values,
 because an unbound token only proves that this bot sent something to someone. A peer
 that received a token could then forward it to a third bot that also trusts this bot. With
 the binding, the call-back succeeds only for the bot the message was addressed to, and only

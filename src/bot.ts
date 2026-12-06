@@ -7,8 +7,14 @@ import { enqueueMessage } from "./queue.js";
 import { resolveInterlocutor } from "./database.js";
 import { log } from "./log.js";
 
-const MESSAGE_TIMEOUT_MS = 15_000;
-const VERIFY_TIMEOUT_MS = 5_000;
+// The send must outlast the peer's call-back to this bot, which happens inside
+// it. Both limits are generous for an exchange that normally takes under a
+// second, so that a slow DNS lookup or TLS handshake does not fail a send. They
+// are not higher because the queue runs one turn at a time: a peer that never
+// answers holds the sending agent's turn for the whole message timeout, and a
+// forged request holds one call-back slot for the whole verify timeout.
+const MESSAGE_TIMEOUT_MS = 30_000;
+const VERIFY_TIMEOUT_MS = 10_000;
 const MAX_MESSAGES_PER_HOUR = 30;
 // Call-backs in flight at once from one peer host. The message route is public,
 // so without this cap an unauthenticated caller could hold any number of
