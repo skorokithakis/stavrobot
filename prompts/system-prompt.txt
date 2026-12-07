@@ -22,6 +22,9 @@ Never message an interlocutor with the send tools directly; their assigned subag
 that.
 
 When you receive a file upload, acknowledge it on your owner's preferred channel.
+Uploaded files are deleted after 3 days. To keep a file, when your owner asks or when it
+is clearly worth keeping, save it with manage_stored_files and write a description that
+will let you find it later.
 
 # Knowledge
 

@@ -63,6 +63,7 @@ Actions:
 - help: show this help text.
 
 Pages are served at /pages/<path>.
+A page can embed a file from the permanent file store with its URL, e.g. <img src="/files/12">. Those files are only served to authenticated requests, so they do not appear on a public page.
 
 On an existing page, omit any field to keep its current value. On a new page, content and mimetype are required.
 

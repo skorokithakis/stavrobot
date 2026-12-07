@@ -1057,6 +1057,61 @@ export async function deleteScratchpad(pool: pg.Pool, agentId: number, id: numbe
 
 const MAX_SQL_RESULT_BYTES = 50 * 1024;
 
+export interface StoredFile {
+  id: number;
+  filename: string;
+  mimetype: string;
+  size: number;
+  description: string;
+  createdAt: Date;
+}
+
+function rowToStoredFile(row: Record<string, unknown>): StoredFile {
+  return {
+    id: row["id"] as number,
+    filename: row["filename"] as string,
+    mimetype: row["mimetype"] as string,
+    // pg returns BIGINT columns as strings, because a JavaScript number cannot
+    // hold every 64-bit integer.
+    size: Number(row["size"]),
+    description: row["description"] as string,
+    createdAt: row["created_at"] as Date,
+  };
+}
+
+const STORED_FILE_COLUMNS = "id, filename, mimetype, size, description, created_at";
+
+export async function insertStoredFile(pool: pg.Pool, filename: string, mimetype: string, size: number, description: string): Promise<number> {
+  const result = await pool.query<{ id: number }>(
+    "INSERT INTO stored_files (filename, mimetype, size, description) VALUES ($1, $2, $3, $4) RETURNING id",
+    [filename, mimetype, size, description],
+  );
+  return result.rows[0].id;
+}
+
+export async function listStoredFiles(pool: pg.Pool): Promise<StoredFile[]> {
+  const result = await pool.query<Record<string, unknown>>(
+    `SELECT ${STORED_FILE_COLUMNS} FROM stored_files ORDER BY id DESC`,
+  );
+  return result.rows.map(rowToStoredFile);
+}
+
+export async function loadStoredFile(pool: pg.Pool, id: number): Promise<StoredFile | null> {
+  const result = await pool.query<Record<string, unknown>>(
+    `SELECT ${STORED_FILE_COLUMNS} FROM stored_files WHERE id = $1`,
+    [id],
+  );
+  if (result.rows.length === 0) {
+    return null;
+  }
+  return rowToStoredFile(result.rows[0]);
+}
+
+export async function deleteStoredFile(pool: pg.Pool, id: number): Promise<number> {
+  const result = await pool.query("DELETE FROM stored_files WHERE id = $1", [id]);
+  return result.rowCount ?? 0;
+}
+
 export async function executeSql(pool: pg.Pool, sql: string): Promise<string> {
   const result = await pool.query(sql);
 

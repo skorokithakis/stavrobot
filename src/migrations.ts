@@ -264,6 +264,22 @@ const migrations: Migration[] = [
       WHERE NOT EXISTS (SELECT 1 FROM schema_version)
     `);
   },
+
+  // Migration 1: the persistent file store. The bytes live on disk under
+  // /app/data/files/<id> (see src/stored-files.ts); this table only holds the
+  // metadata, so a database restore does not bring the files back.
+  async (client) => {
+    await client.query(`
+      CREATE TABLE stored_files (
+        id SERIAL PRIMARY KEY,
+        filename TEXT NOT NULL,
+        mimetype TEXT NOT NULL,
+        size BIGINT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

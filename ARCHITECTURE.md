@@ -282,6 +282,7 @@ every `Agent.prompt()` call.
 | `run_python` | ✓ | |
 | `manage_pages` | ✓ | |
 | `manage_uploads` | ✓ | |
+| `manage_stored_files` | ✓ | |
 | `db_search` | ✓ | |
 | `manage_files` | ✓ | |
 | `manage_interlocutors` | ✓ | |
@@ -318,6 +319,32 @@ params, and truncated result at `info` level.
 - The automatic pre-turn search in `src/agent/index.ts` calls `runSearch` with the
   main agent id, so it only returns main-agent knowledge rows.
 - Default limit: 10 rows per table; max: 20.
+
+---
+
+### Stored files (src/stored-files.ts)
+
+Uploaded and generated files live under `/tmp/stavrobot-temp` and the scheduler deletes them
+after 3 days. The `manage_stored_files` tool (`src/stored-files-tool.ts`) copies a file from
+that directory into a permanent store: the row in `stored_files` holds the metadata and the
+bytes are written to `/app/data/files/<id>` (`./data/app/files` on the host). The disk name is
+the row id only, so the filename is never part of a store path.
+
+- `save` only accepts a source under `TEMP_ATTACHMENTS_DIR` and copies it (the original stays
+  where it is). The row is inserted first and removed again if the copy fails, so no row
+  points at a missing file.
+- `get` copies the stored file into a fresh `output-*` directory under `TEMP_ATTACHMENTS_DIR`
+  and returns that path, which is what the send tools, plugin file parameters and `run_python`
+  accept. That copy is swept by the scheduler like any other temporary file; the stored
+  original stays. The output name is `path.basename` of the stored filename, so a hostile
+  filename cannot place the copy outside its output directory.
+- `list` filters case-insensitively on filename and description, newest first. `delete` looks the
+  row up, removes the file (a file that is already missing is accepted) and then the row, so a
+  delete that fails part-way can be run again.
+- The store is not covered by `pg-backup`, which only dumps the database: the rows would be
+  restored but the files would be missing. `./data/app/files` must be backed up separately.
+- Subagents get the tool only when `allowed_tools` lists it; nothing grants it by default.
+- The files are served at `GET /files/<id>` (see "Stored files" under "Web UI").
 
 ---
 
@@ -912,6 +939,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
 | `interlocutors` | Contact records (display_name, owner bool, enabled bool, mentions_only bool, agent_id FK) |
 | `interlocutor_identities` | Per-channel identifiers (service, identifier; nullable for soft-delete) |
 | `message_embeddings` | OpenAI vector embeddings for semantic search (vector(1536)) |
+| `stored_files` | Metadata of the permanent file store (filename, mimetype, size BIGINT, description); the bytes are on disk at `/app/data/files/<id>`, not in the database |
 
 Schema is initialised at startup via `initializeSchema*` functions in `src/database.ts`.
 Migrations are additive `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements.
@@ -1015,6 +1043,27 @@ public.
   `/signal/captcha`, which use the centered no-nav variant.
 - The database explorer reads the schema from `GET /api/explorer/tables/<table>`, where
   each column carries `name`, `type`, `nullable`, and `primaryKey`.
+
+### Stored files
+
+Files the agent has saved with `manage_stored_files` are served so that agent-written pages can
+embed them (for example `<img src="/files/12">`).
+
+- `GET /files/<id>` (**always requires auth**) is handled by `handleStoredFileRequest`
+  in `src/index.ts`. It streams the file from `/app/data/files/<id>` with
+  `Content-Type` set to the row's mimetype and `Content-Length` set to the size of the file
+  on disk. An id that is not an integer in the range of the `SERIAL` column (1 to
+  2147483647), an unknown id or a file that is missing on disk is answered with `404`. The mimetype is validated with the same check as a page's mimetype
+  (`validatePageMimetype`) before it is sent.
+- Every `/files` response carries `Content-Security-Policy: sandbox`, which replaces the
+  global `CSP_HEADER_VALUE`; the two are never sent together. The policy is chosen in
+  `createAppServer`, where the header is set, so the 401 of the central auth check carries it too. Stored files
+  come from arbitrary senders and share the origin of the authenticated web UI, so an
+  HTML or SVG file opened directly at `/files/<id>` must not be able to run a script with
+  that origin. `X-Content-Type-Options: nosniff` stays in force.
+- The route is not in `isPublicRoute`, so the central Basic auth check covers it. There
+  is no public access: a stored file does not load for a visitor of a public page.
+- Range requests and caching headers are not supported.
 
 ### Shared UI assets and shell
 
@@ -1466,6 +1515,8 @@ uses a 3 s connection timeout to keep a slow typing request from delaying `/send
 | `src/config.ts` | Config loading and validation; loads prompt files |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
 | `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools |
+| `src/stored-files.ts` | Permanent file store: the directory constant, the disk path for an id, and the row-by-id lookup used by `GET /files/<id>` (`handleStoredFileRequest` in `src/index.ts`) |
+| `src/stored-files-tool.ts` | `manage_stored_files` tool (save, list, get, delete) |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |
 | `src/approvals.ts` | Approval check before `run_plugin_tool` reaches plugin-runner; pending requests with their secrets (in memory) and grants (JSON file); `approve()` (Telegram, by request ID), `approveWithSecret()` (web, by secret) and `revoke()` |
 | `src/approvals-page.ts` | `GET /approvals` page and the `/api/approvals` endpoints |

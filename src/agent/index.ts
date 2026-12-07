@@ -20,6 +20,7 @@ import { createManageAgentsTool } from "../agents.js";
 import { createSendAgentMessageTool } from "../send-agent-message.js";
 import { createSearchTool, runSearch } from "../search.js";
 import { createManageUploadsTool } from "../upload-tools.js";
+import { createManageStoredFilesTool } from "../stored-files-tool.js";
 import { encodeToToon } from "../toon.js";
 import { log } from "../log.js";
 import { AbortError, TurnProgressPersistedError } from "../errors.js";
@@ -495,7 +496,7 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   if (knownModel === undefined && config.baseUrl === undefined) {
     log.warn(`[stavrobot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
   }
-  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
+  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createManageStoredFilesTool(pool), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
   tools.push(
     createManagePluginsTool({ coderEnabled: config.coder !== undefined }),
     createRunPluginToolTool(),

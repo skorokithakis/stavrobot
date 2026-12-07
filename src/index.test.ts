@@ -1,5 +1,8 @@
+import fs from "node:fs/promises";
 import http from "http";
 import net from "net";
+import os from "node:os";
+import path from "node:path";
 import { Readable } from "stream";
 import { describe, it, expect, vi } from "vitest";
 import { createAppServer, handlePageQueryRequest, handlePageMutationRequest, checkBasicAuth, readRequestBody, handleChatRequest, isPublicRoute } from "./index.js";
@@ -9,6 +12,7 @@ import { log } from "./log.js";
 import { enqueueMessage } from "./queue.js";
 import { saveAttachment } from "./uploads.js";
 import { CSP_HEADER_VALUE } from "./csp.js";
+import { getStoredFile } from "./stored-files.js";
 
 // Mock queue and uploads so handleChatRequest tests don't need real infrastructure.
 vi.mock("./queue.js", () => ({
@@ -20,6 +24,13 @@ vi.mock("./uploads.js", () => ({
   handleUploadRequest: vi.fn(),
   saveAttachment: vi.fn().mockResolvedValue({ storedPath: "/tmp/upload-test.txt", storedFilename: "upload-test.txt" }),
 }));
+
+// The route is tested against a file the test writes itself, so the lookup is
+// replaced. The store directory the module computes itself is not writable here.
+vi.mock("./stored-files.js", async () => {
+  const actual = await vi.importActual<typeof import("./stored-files.js")>("./stored-files.js");
+  return { ...actual, getStoredFile: vi.fn() };
+});
 
 // Minimal mock of http.IncomingMessage with only the fields the handler reads.
 function makeMockRequest(headers: Record<string, string> = {}): http.IncomingMessage {
@@ -769,6 +780,51 @@ describe("page response headers", () => {
       expect(vi.mocked(pool.query)).not.toHaveBeenCalled();
     } finally {
       server.close();
+    }
+  });
+});
+
+describe("stored file route", () => {
+  it("requires auth and answers with the sandbox policy in place of the global one", async () => {
+    const password = "secret";
+    const authorization = `Authorization: Basic ${Buffer.from(`user:${password}`).toString("base64")}\r\n`;
+    const storedDirectory = await fs.mkdtemp(path.join(os.tmpdir(), "stavrobot-stored-route-"));
+    await fs.writeFile(path.join(storedDirectory, "12"), "image bytes");
+    vi.mocked(getStoredFile).mockResolvedValue({
+      filePath: path.join(storedDirectory, "12"),
+      file: { id: 12, filename: "photo.png", mimetype: "image/png", size: 11, description: "", createdAt: new Date() },
+    });
+    const server = createAppServer({ password } as unknown as Config, {} as unknown as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const unauthorizedResponse = await sendRawRequest(server, "GET /files/12 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(unauthorizedResponse.startsWith("HTTP/1.1 401 ")).toBe(true);
+      const unauthorizedPolicyCount = unauthorizedResponse.toLowerCase().split("content-security-policy:").length - 1;
+      expect(unauthorizedPolicyCount).toBe(1);
+      expect(unauthorizedResponse).toContain("Content-Security-Policy: sandbox\r\n");
+      expect(unauthorizedResponse).not.toContain(CSP_HEADER_VALUE);
+
+      const servedResponse = await sendRawRequest(server, `GET /files/12 HTTP/1.1\r\nHost: localhost\r\n${authorization}Connection: close\r\n\r\n`);
+      expect(servedResponse.startsWith("HTTP/1.1 200 ")).toBe(true);
+      // Counting also catches the two policies being sent side by side.
+      const policyCount = servedResponse.toLowerCase().split("content-security-policy:").length - 1;
+      expect(policyCount).toBe(1);
+      expect(servedResponse).toContain("Content-Security-Policy: sandbox\r\n");
+      expect(servedResponse).not.toContain(CSP_HEADER_VALUE);
+      expect(servedResponse).toContain("Content-Type: image/png\r\n");
+      expect(servedResponse).toContain("Content-Length: 11\r\n");
+      expect(servedResponse.endsWith("image bytes")).toBe(true);
+
+      for (const idText of ["1.5", "2147483648"]) {
+        const invalidIdResponse = await sendRawRequest(server, `GET /files/${idText} HTTP/1.1\r\nHost: localhost\r\n${authorization}Connection: close\r\n\r\n`);
+        expect(invalidIdResponse.startsWith("HTTP/1.1 404 ")).toBe(true);
+      }
+      expect(vi.mocked(getStoredFile)).not.toHaveBeenCalledWith(expect.anything(), 1.5);
+      expect(vi.mocked(getStoredFile)).not.toHaveBeenCalledWith(expect.anything(), 2147483648);
+    } finally {
+      server.close();
+      await fs.rm(storedDirectory, { recursive: true, force: true });
     }
   });
 });

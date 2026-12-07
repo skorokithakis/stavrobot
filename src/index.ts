@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from "crypto";
+import { createReadStream, type Stats } from "node:fs";
+import fs from "node:fs/promises";
 import http from "http";
 import path from "path";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "url";
 import type { Pool } from "pg";
 import type { Config } from "./config.js";
@@ -58,6 +61,7 @@ import { handleBotMessageRequest, handleBotVerifyRequest } from "./bot.js";
 import { initializeEmailTransport } from "./email-api.js";
 import { log } from "./log.js";
 import { CSP_HEADER_VALUE } from "./csp.js";
+import { getStoredFile, isStoredFileId } from "./stored-files.js";
 import { validatePageHeaders, validatePageMimetype } from "./pages.js";
 import { registerApprovalMessageSender, registerApprovalNotifier } from "./approvals.js";
 import { notifyOwnerOfApprovalRequest } from "./approval-notifier.js";
@@ -627,6 +631,75 @@ async function handlePageRequest(
   }
 }
 
+// The route is not in isPublicRoute, so the central Basic auth check in
+// createAppServer has already run when this is called.
+async function handleStoredFileRequest(
+  response: http.ServerResponse,
+  pool: Pool,
+  pathname: string,
+): Promise<void> {
+  try {
+    const idText = pathname.slice("/files/".length);
+    // Only digits are accepted, so a text such as "1e2" is not read as the id 100.
+    const id = /^\d+$/.test(idText) ? Number(idText) : 0;
+    if (!isStoredFileId(id)) {
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    const stored = await getStoredFile(pool, id);
+    if (stored === null) {
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    // The mimetype is written by the agent, so it gets the same check a page's
+    // mimetype gets before it is used as a header value.
+    const invalidMimetype = validatePageMimetype(stored.file.mimetype);
+    if (invalidMimetype !== null) {
+      log.error(`[stavrobot] Refusing to serve stored file ${id} with an unusable mimetype: ${invalidMimetype}`);
+      response.writeHead(500, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Stored file has an invalid mimetype" }));
+      return;
+    }
+
+    // The file is checked before any header is sent, so a file that is missing
+    // on disk is still answered as a not-found instead of a broken 200.
+    let stats: Stats;
+    try {
+      stats = await fs.stat(stored.filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+      log.warn(`[stavrobot] Stored file ${id} has a row but no file on disk: ${stored.filePath}`);
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
+    }
+
+    log.info(`[stavrobot] Serving stored file ${id} (${stored.file.mimetype}, ${stats.size} bytes)`);
+    response.writeHead(200, {
+      "Content-Type": stored.file.mimetype,
+      "Content-Length": stats.size,
+    });
+    // pipeline tears the source stream down on every exit, a client disconnect
+    // included, so no file handle is left open. A failure from here on comes
+    // after the status line, so it cannot be answered with an error status
+    // any more; it is logged and the response stays cut short.
+    await pipeline(createReadStream(stored.filePath), response).catch((error: Error) => {
+      log.error(`[stavrobot] Error while streaming stored file ${id}:`, error);
+    });
+  } catch (error) {
+    log.error("[stavrobot] Error handling stored file request:", error);
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    response.writeHead(500, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: errorMessage }));
+  }
+}
+
 async function main(): Promise<void> {
   const config = loadConfig();
   if (config.password === undefined) {
@@ -679,14 +752,23 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
     // search parameters are read from the result, so the fixed base has no effect on
     // routing. An absolute-form target can still be malformed enough to throw, which is
     // answered as a bad request rather than an uncaught exception.
-    response.setHeader("Content-Security-Policy", CSP_HEADER_VALUE);
-    response.setHeader("X-Content-Type-Options", "nosniff");
-
-    let url: URL;
+    let url: URL | null = null;
     try {
       url = new URL(request.url || "/", "http://localhost");
     } catch {
       log.warn("[stavrobot] Rejecting request with a malformed request target:", request.url);
+    }
+
+    // Stored files come from arbitrary senders and share the origin of the
+    // authenticated web UI, so a stored HTML or SVG file opened directly must
+    // not run any script with that origin. The policy is chosen here, where
+    // the header is set, so every /files response carries the sandbox instead of
+    // the policy that allows same-origin scripts: the 401 of the central auth
+    // check, the 404 of an unknown id and the file itself alike.
+    response.setHeader("Content-Security-Policy", url !== null && url.pathname.startsWith("/files/") ? "sandbox" : CSP_HEADER_VALUE);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+
+    if (url === null) {
       response.writeHead(400, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Malformed request target" }));
       return;
@@ -820,6 +902,8 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handlePageMutationRequest(request, response, pathname, pool);
     } else if (request.method === "GET" && pathname.startsWith("/pages/")) {
       void handlePageRequest(request, response, pathname, config.password, pool);
+    } else if (request.method === "GET" && pathname.startsWith("/files/")) {
+      void handleStoredFileRequest(response, pool, pathname);
     } else {
       response.writeHead(404, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Not found" }));

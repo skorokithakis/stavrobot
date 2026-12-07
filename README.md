@@ -22,6 +22,7 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Self-programming.** The agent can program and extend itself.
 - **Sandboxed Python execution.** Arbitrary Python with pip dependencies via `uv`, isolated from the host environment.
 - **Scheduling.** The agent can schedule its own recurring or one-shot tasks.
+- **Permanent file storage.** Files that arrive by upload or that the agent produces are temporary and deleted after 3 days. The agent can save the ones worth keeping in a permanent file store (`./data/app/files` on the host) with a description, and find, send or delete them later. The hourly `pg-backup` job only dumps the database, not this directory, so back up `./data/app/files` yourself.
 
 ## Quickstart
 
@@ -365,6 +366,16 @@ public or private.
   supply the `$param:foo` placeholders; a missing key returns `400`, and a non-JSON
   content type returns `415` (CSRF protection). Unlike queries, mutations are not
   public even when the page is, and are not run in a read-only transaction.
+
+### Stored files
+
+Files the agent has saved in its permanent file store are served so that pages can embed them.
+
+- `GET /files/<id>` (**always requires auth**). Streams the stored file with its MIME type.
+  There is no public access, so a stored file does not load for a visitor of a public page.
+- Every response from this route is sent with `Content-Security-Policy: sandbox` in place
+  of the policy the rest of the web UI uses. Stored files come from anyone who sends the
+  bot a file, so an HTML or SVG file opened directly must not be able to run a script.
 
 ### Database explorer
 
