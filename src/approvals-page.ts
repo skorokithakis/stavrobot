@@ -182,7 +182,7 @@ const APPROVALS_PAGE_SCRIPT = `<script>
     block.style.cssText = "overflow-wrap:anywhere;white-space:pre-wrap;max-height:12rem;overflow:auto";
     block.textContent = request.parameters.map(function (parameter) {
       return parameter.name === null ? parameter.escaped : parameter.name + ": " + parameter.escaped;
-    }).join("\n");
+    }).join("\\n");
     return block;
   }
 
