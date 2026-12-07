@@ -25,7 +25,7 @@ vi.mock("./stored-files.js", async () => {
     get STORED_FILES_DIR(): string {
       return storedDir;
     },
-    storedFilePath: (id: number) => path.join(storedDir, String(id)),
+    storedFilePath: (id: string) => path.join(storedDir, id),
     getStoredFile: vi.fn(),
   };
 });
@@ -72,22 +72,25 @@ describe("createManageStoredFilesTool", () => {
     const sourcePath = path.join(tempDir, "upload-abc.txt");
     await fs.writeFile(sourcePath, "hello");
 
-    vi.mocked(insertStoredFile).mockResolvedValue(7);
-
     const result = await tool.execute("call-2", { action: "save", path: sourcePath, description: "  a greeting  " });
 
-    expect(asText(result.content)).toBe("File saved with id 7. It is available at /files/7.");
-    expect(insertStoredFile).toHaveBeenCalledWith(expect.anything(), "upload-abc.txt", "text/plain", 5, "a greeting");
-    expect(await fs.readFile(path.join(storedDir, "7"), "utf-8")).toBe("hello");
+    // The id is the name of the row and of the file, so it is read back from
+    // the insert and checked to be the 22-character ShortUUID the column expects.
+    const id = vi.mocked(insertStoredFile).mock.calls[0][1];
+    expect(id).toMatch(/^[1-9A-HJ-NP-Za-km-z]{22}$/);
+    expect(asText(result.content)).toBe(`File saved with id ${id}. It is available at /files/${id}.`);
+    expect(insertStoredFile).toHaveBeenCalledWith(expect.anything(), id, "upload-abc.txt", "text/plain", 5, "a greeting");
+    expect(await fs.readFile(path.join(storedDir, id), "utf-8")).toBe("hello");
     expect(await fs.readFile(sourcePath, "utf-8")).toBe("hello");
   });
 
   it("get writes the copy inside its output directory for a hostile filename", async () => {
+    // "3" is an id from before the ShortUUID migration, kept to cover the old rows.
     await fs.writeFile(path.join(storedDir, "3"), "image bytes");
     vi.mocked(getStoredFile).mockResolvedValue({
       filePath: path.join(storedDir, "3"),
       file: {
-        id: 3,
+        id: "3",
         filename: "../../escaped.txt",
         mimetype: "text/plain",
         size: 11,
@@ -96,7 +99,7 @@ describe("createManageStoredFilesTool", () => {
       },
     });
 
-    const result = await tool.execute("call-3", { action: "get", id: 3 });
+    const result = await tool.execute("call-3", { action: "get", id: "3" });
 
     const message = asText(result.content);
     expect(message).toContain("copied to ");
@@ -107,11 +110,11 @@ describe("createManageStoredFilesTool", () => {
     expect(await fs.readdir(tempDir)).toEqual([path.basename(path.dirname(outputPath))]);
   });
 
-  it("answers a tool error for an id that is not an integer in the range of the id column", async () => {
+  it("answers a tool error for an id outside the id pattern", async () => {
     for (const action of ["get", "delete"]) {
-      for (const id of [1.5, 2147483648]) {
+      for (const id of ["", "../12", "a/b", "v3sbQ2dYGDQ37oUhK2cJ4uXX", 12, "a b"]) {
         const result = await tool.execute("call-5", { action, id });
-        expect(asText(result.content)).toBe(`Error: id must be an integer between 1 and 2147483647 for ${action}.`);
+        expect(asText(result.content)).toBe(`Error: id must be 1 to 22 letters and digits for ${action}.`);
       }
     }
     expect(getStoredFile).not.toHaveBeenCalled();
@@ -125,11 +128,10 @@ describe("createManageStoredFilesTool", () => {
     // so deleting the source in the insert is the only way to make the copy fail.
     vi.mocked(insertStoredFile).mockImplementation(async () => {
       await fs.unlink(sourcePath);
-      return 9;
     });
 
     await expect(tool.execute("call-4", { action: "save", path: sourcePath, description: "doomed" })).rejects.toMatchObject({ code: "ENOENT" });
 
-    expect(deleteStoredFile).toHaveBeenCalledWith(expect.anything(), 9);
+    expect(deleteStoredFile).toHaveBeenCalledWith(expect.anything(), expect.stringMatching(/^[1-9A-HJ-NP-Za-km-z]{22}$/));
   });
 });

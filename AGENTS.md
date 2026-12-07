@@ -284,7 +284,8 @@ changes.  This file is the plugin authoring guide used by the coder agent.
 
 ## Stored files
 
-- The `stored_files` table schema: `id` (serial PK), `filename` (text), `mimetype` (text), `size` (bigint), `description` (text, default ''), `created_at` (timestamptz). The bytes are not in the database: they live at `/app/data/files/<id>` (`./data/app/files` on the host), named by the row id only. The filename is metadata and is never part of a store path.
+- The `stored_files` table schema: `id` (TEXT PK), `filename` (text), `mimetype` (text), `size` (bigint), `description` (text, default ''), `created_at` (timestamptz).
+- The id is a ShortUUID (`short-uuid`'s `generate()`, 22 base58 characters) that the app generates and passes to `insertStoredFile`; the database does not assign ids. Rows that predate migration 2 keep their old numeric ids as text (e.g. `'12'`), and their files keep their names on disk. `isStoredFileId` (`/^[A-Za-z0-9]{1,22}$/`) accepts both forms, and every id is checked with it before it reaches Postgres or the filesystem. The bytes are not in the database: they live at `/app/data/files/<id>` (`./data/app/files` on the host), named by the row id only. The filename is metadata and is never part of a store path.
 - The LLM agent manages stored files via the `manage_stored_files` tool (`src/stored-files-tool.ts`).
 - Files are served at `GET /files/<id>` by `handleStoredFileRequest` in `src/index.ts`. The route is never added to `isPublicRoute`, so the central Basic auth check covers it; there are no public stored files.
 - Every `/files` response must carry `Content-Security-Policy: sandbox` in place of the global `CSP_HEADER_VALUE` (never both). Stored files come from arbitrary senders and share the origin of the authenticated web UI, so an HTML or SVG file opened directly must not run a script. Keep `X-Content-Type-Options: nosniff`. The stored mimetype is validated with `validatePageMimetype` before it is sent.

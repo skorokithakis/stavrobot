@@ -280,6 +280,19 @@ const migrations: Migration[] = [
       )
     `);
   },
+
+  // Migration 2: the id becomes an application-generated ShortUUID, so that a
+  // /files/<id> URL cannot be enumerated. The application inserts the id, so
+  // the SERIAL column is replaced by a plain TEXT column. The integer ids of
+  // existing rows are kept as text ("12"), which is why the column is altered
+  // rather than replaced: the id is also the name of the file on disk, and
+  // renaming those is out of scope here. The default goes first because it is
+  // what depends on the sequence; once it is gone, the sequence can be dropped.
+  async (client) => {
+    await client.query("ALTER TABLE stored_files ALTER COLUMN id DROP DEFAULT");
+    await client.query("ALTER TABLE stored_files ALTER COLUMN id TYPE TEXT");
+    await client.query("DROP SEQUENCE stored_files_id_seq");
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

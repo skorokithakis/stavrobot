@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type pg from "pg";
 import { Type } from "@earendil-works/pi-ai";
+import { generate as generateShortUuid } from "short-uuid";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { TEMP_ATTACHMENTS_DIR, createOutputDirPath } from "./temp-dir.js";
@@ -61,7 +62,7 @@ Actions:
 
 Constraints:
 - save only accepts files inside ${TEMP_ATTACHMENTS_DIR}.
-- Stored files are served at /files/<id> to authenticated requests only, so a page can embed them with e.g. <img src="/files/12">, but they do not load for visitors of a public page.
+- Stored files are served at /files/<id> to authenticated requests only, so a page can embed them with e.g. <img src="/files/v3sbQ2dYGDQ37oUhK2cJ4u">, but they do not load for visitors of a public page.
 - The copy returned by get is deleted automatically after 3 days, like every other temporary file. The stored original is not affected.
 - The description is how a stored file is found again, so write it to be recognisable later.`;
 }
@@ -103,7 +104,7 @@ export function createManageStoredFilesTool(pool: pg.Pool): AgentTool {
       description: Type.Optional(Type.String({ description: "What the file is and why it is worth keeping. Required for save." })),
       mimetype: Type.Optional(Type.String({ description: "The MIME type. Optional for save; inferred from the extension when omitted." })),
       search: Type.Optional(Type.String({ description: "Case-insensitive substring matched against the filename and the description. Optional for list." })),
-      id: Type.Optional(Type.Number({ description: "The stored file's id. Required for get and delete." })),
+      id: Type.Optional(Type.String({ description: "The stored file's id. Required for get and delete." })),
     }),
     execute: async (
       toolCallId: string,
@@ -116,7 +117,7 @@ export function createManageStoredFilesTool(pool: pg.Pool): AgentTool {
         description?: string;
         mimetype?: string;
         search?: string;
-        id?: number;
+        id?: string;
       };
 
       const action = raw.action;
@@ -158,10 +159,12 @@ export function createManageStoredFilesTool(pool: pg.Pool): AgentTool {
           return toolError(`Error: ${sourcePath} is not a regular file.`);
         }
 
-        // The row is inserted first so that the id, which is also the disk name,
-        // exists before the file is written. If the copy fails, the row is
-        // removed again, so no row points at a missing or partial file.
-        const id = await insertStoredFile(pool, filename, mimetype, stats.size, description);
+        // The id is random rather than a counter, so that a /files/<id> URL cannot
+        // be guessed. The row is inserted first so that the id, which is also the
+        // disk name, exists before the file is written. If the copy fails, the
+        // row is removed again, so no row points at a missing or partial file.
+        const id = generateShortUuid();
+        await insertStoredFile(pool, id, filename, mimetype, stats.size, description);
         try {
           await fs.mkdir(STORED_FILES_DIR, { recursive: true });
           await fs.copyFile(sourcePath, storedFilePath(id));
@@ -196,9 +199,8 @@ export function createManageStoredFilesTool(pool: pg.Pool): AgentTool {
         if (raw.id === undefined) {
           return toolError("Error: id is required for get.");
         }
-        // Only an id that fits the SERIAL column can be sent to Postgres.
         if (!isStoredFileId(raw.id)) {
-          return toolError(`Error: id must be an integer between 1 and 2147483647 for get.`);
+          return toolError(`Error: id must be 1 to 22 letters and digits for get.`);
         }
 
         const stored = await getStoredFile(pool, raw.id);
@@ -232,9 +234,8 @@ export function createManageStoredFilesTool(pool: pg.Pool): AgentTool {
         if (raw.id === undefined) {
           return toolError("Error: id is required for delete.");
         }
-        // Only an id that fits the SERIAL column can be sent to Postgres.
         if (!isStoredFileId(raw.id)) {
-          return toolError(`Error: id must be an integer between 1 and 2147483647 for delete.`);
+          return toolError(`Error: id must be 1 to 22 letters and digits for delete.`);
         }
 
         if (await getStoredFile(pool, raw.id) === null) {

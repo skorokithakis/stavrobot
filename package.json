@@ -26,7 +26,8 @@
     "marked": "^17.0.3",
     "nodemailer": "^8.0.2",
     "pg": "^8.11.3",
-    "qrcode-terminal": "^0.12.0"
+    "qrcode-terminal": "^0.12.0",
+    "short-uuid": "^6.0.3"
   },
   "devDependencies": {
     "@types/busboy": "^1.5.4",

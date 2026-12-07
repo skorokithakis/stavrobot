@@ -792,7 +792,7 @@ describe("stored file route", () => {
     await fs.writeFile(path.join(storedDirectory, "12"), "image bytes");
     vi.mocked(getStoredFile).mockResolvedValue({
       filePath: path.join(storedDirectory, "12"),
-      file: { id: 12, filename: "photo.png", mimetype: "image/png", size: 11, description: "", createdAt: new Date() },
+      file: { id: "12", filename: "photo.png", mimetype: "image/png", size: 11, description: "", createdAt: new Date() },
     });
     const server = createAppServer({ password } as unknown as Config, {} as unknown as Pool);
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -816,12 +816,19 @@ describe("stored file route", () => {
       expect(servedResponse).toContain("Content-Length: 11\r\n");
       expect(servedResponse.endsWith("image bytes")).toBe(true);
 
-      for (const idText of ["1.5", "2147483648"]) {
+      // Each refused text would otherwise steer a disk path or reach Postgres.
+      // The mock answers the one lookup with "12", an id from before the
+      // ShortUUID migration, which is still accepted.
+      for (const idText of ["", "a/b", "..%2F12", "v3sbQ2dYGDQ37oUhK2cJ4uXX", "a%20b"]) {
         const invalidIdResponse = await sendRawRequest(server, `GET /files/${idText} HTTP/1.1\r\nHost: localhost\r\n${authorization}Connection: close\r\n\r\n`);
         expect(invalidIdResponse.startsWith("HTTP/1.1 404 ")).toBe(true);
       }
-      expect(vi.mocked(getStoredFile)).not.toHaveBeenCalledWith(expect.anything(), 1.5);
-      expect(vi.mocked(getStoredFile)).not.toHaveBeenCalledWith(expect.anything(), 2147483648);
+      expect(vi.mocked(getStoredFile)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(getStoredFile)).toHaveBeenCalledWith(expect.anything(), "12");
+
+      const shortUuidResponse = await sendRawRequest(server, `GET /files/v3sbQ2dYGDQ37oUhK2cJ4u HTTP/1.1\r\nHost: localhost\r\n${authorization}Connection: close\r\n\r\n`);
+      expect(shortUuidResponse.startsWith("HTTP/1.1 200 ")).toBe(true);
+      expect(vi.mocked(getStoredFile)).toHaveBeenLastCalledWith(expect.anything(), "v3sbQ2dYGDQ37oUhK2cJ4u");
     } finally {
       server.close();
       await fs.rm(storedDirectory, { recursive: true, force: true });

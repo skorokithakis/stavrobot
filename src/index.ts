@@ -639,9 +639,7 @@ async function handleStoredFileRequest(
   pathname: string,
 ): Promise<void> {
   try {
-    const idText = pathname.slice("/files/".length);
-    // Only digits are accepted, so a text such as "1e2" is not read as the id 100.
-    const id = /^\d+$/.test(idText) ? Number(idText) : 0;
+    const id = pathname.slice("/files/".length);
     if (!isStoredFileId(id)) {
       response.writeHead(404, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Not found" }));
