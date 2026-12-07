@@ -180,7 +180,7 @@ describe("GET /api/approvals", () => {
     const pageResponse = makeMockResponse();
     page.serveApprovalsPage(pageResponse as unknown as http.ServerResponse, { model: "test-model" } as unknown as Config);
 
-    expect(secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(secret).toMatch(/^[1-9A-HJ-NP-Za-km-z]{10}$/);
     expect(listResponse.body).not.toContain(secret);
     expect(requestResponse.body).not.toContain(secret);
     expect(pageResponse.body).not.toContain(secret);

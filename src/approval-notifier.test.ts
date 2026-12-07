@@ -67,8 +67,9 @@ function makeConfig(identities: readonly ChannelName[], transportsConfigured: re
 }
 
 // The secret of the request every notification in this file is about. It is
-// 64 hex characters, like the secrets the approvals module makes.
-const SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+// Ten characters of the base58 alphabet, like the secrets the approvals module
+// makes.
+const SECRET = "zKa9fLm2Qp";
 const LINK = `https://robot.example/approvals#${SECRET}`;
 
 function notify(modules: FreshModules, config: Config, parameters: unknown = { host: "admin@203.0.113.10" }): Promise<ChannelName> {

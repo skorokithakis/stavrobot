@@ -16,14 +16,19 @@ export function approvalsLink(publicHostname: string, secret: string): string {
 export const REDACTED_APPROVAL_SECRET = "[removed]";
 
 // The link as it can appear in a text, with the host name left out on purpose.
-// The secret is 64 hex characters, but the match is not limited to that length:
-// a channel that quotes the notification cuts it (Telegram keeps the first 300
-// characters of the quoted message), a mail program may break a long line, and a
-// part of the secret is still worth redacting when the rest can be guessed. So
-// any run of hex characters after the fragment is redacted, however long, and
-// the characters a quoting program puts between two parts of it (white space,
-// or the ">" of a quoted mail line) do not hide it.
-const LINK_IN_TEXT = /(\/approvals#)(?:[0-9a-f][ \t\r\n>]*(?=[0-9a-f]))*[0-9a-f]/g;
+// The match is not limited to the length of the secret: a channel that quotes
+// the notification may cut it (Telegram keeps the first 300 characters of the
+// quoted message), and a part of the secret is still worth redacting when the
+// rest can be guessed. So any run of secret characters after the fragment is
+// redacted, however long. The run must be unbroken, and redaction stops at the
+// first character outside the alphabet. The alphabet is letters and digits, so
+// it overlaps ordinary words: a pattern that bridged white space, line breaks
+// or the ">" of a quoted mail line, as the one for the old hexadecimal secret
+// did, would also take the words that follow the link on the next line or after
+// a space. The cost is that a secret with a space or a line break inside it is
+// redacted only up to that break. The secret is ten characters, and the link
+// is the last line of the message, so this is accepted.
+const LINK_IN_TEXT = /(\/approvals#)[1-9A-HJ-NP-Za-km-z]+/g;
 
 // Takes the secret out of every approval link in a text, wherever the text goes
 // next. The owner who answers a notification on the same channel quotes it:

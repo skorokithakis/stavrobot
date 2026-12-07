@@ -12,8 +12,19 @@ const DAY_MS = 24 * HOUR_MS;
 // How long a notification to the owner may take before it counts as failed.
 const NOTIFICATION_DEADLINE_MS = 30 * 1000;
 
-// The length of the random bytes behind the secret of a pending request.
-const SECRET_BYTES = 32;
+// The secret of a pending request is a fixed number of characters drawn
+// uniformly at random from the base58 alphabet, with crypto.randomInt picking
+// each one. Ten characters are about 58 bits. That is far less than a random
+// 32-byte value, and still enough: the secret cannot be worked out offline, so
+// the only way to guess it is to send guesses online. Each guess is checked
+// against every pending request at once, whether it reaches
+// /api/approvals/request or /api/approvals/approve, so one guess is one try
+// against all pending secrets and not one try per request. A wrong guess
+// approves nothing. A short secret
+// keeps the approval link, which the owner may have to type or copy, short.
+// The alphabet leaves out 0, O, I and l, which are easy to confuse when read.
+const SECRET_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const SECRET_LENGTH = 10;
 
 export type ApprovalDuration = "once" | "hour" | "day" | "always";
 
@@ -162,7 +173,7 @@ function randomId(): string {
 }
 
 function randomSecret(): string {
-  return crypto.randomBytes(SECRET_BYTES).toString("hex");
+  return Array.from({ length: SECRET_LENGTH }, () => SECRET_ALPHABET[crypto.randomInt(SECRET_ALPHABET.length)] as string).join("");
 }
 
 // The secret is compared in constant time. A wrong length is answered as "no

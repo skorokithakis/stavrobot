@@ -736,8 +736,16 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   belong to them.
 - **Pending requests.** A call with no matching grant becomes a pending request. The
   request is kept in memory only, so a restart forgets it and the agent has to ask
-  again. Each request gets its own random secret, 32 random bytes written as 64 hex
-  characters, separate from its id and also in memory only. The secret is what lets
+  again. Each request gets its own random secret, separate from its id and also in
+  memory only. The secret is 10 characters drawn uniformly at random with
+  `crypto.randomInt` from the base58 alphabet
+  (`123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`), about 58 bits.
+  That is enough because the secret cannot be worked out offline: the only
+  attack is guessing it online. Each guess is checked against every pending
+  request at once, whether it reaches `/api/approvals/request` or
+  `/api/approvals/approve`, so one guess is one try against all pending secrets
+  and not one try per request, and a wrong guess approves nothing. Request ids
+  are unrelated to the secret and stay 16-byte hex. The secret is what lets
   the owner approve the call on the web (see "Approvals page and endpoints"), and it
   leaves the process only inside the link of the notification, except that the app
   also passes it to the Signal bridge, in the private `approvalSecret` field of the
@@ -973,8 +981,18 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
     the link with the secret, and without the redaction it would reach the agent
     with the owner's answer. The redaction replaces the secret in any
     `/approvals#<secret>` with `[removed]`. It does not depend on the host name.
-    It matches any run of hex characters after the fragment, not only 64, so that
-    a secret a channel cut, or a mail program broke over lines, is still taken out.
+    It matches any unbroken run of base58 characters after the fragment, not only
+    10, so that a secret a channel cut is still taken out in full. The run must be
+    unbroken on purpose, and redaction stops at the first character outside the
+    alphabet, such as a space or a line break. The alphabet is letters and
+    digits, so it overlaps ordinary words, and a pattern that bridged white
+    space, line breaks or the ">" of a quoted mail line would also take the
+    words that follow the link on the next line or after a space. The earlier
+    64-character hexadecimal secret needed that bridging, because a mail
+    program could wrap it. The cost of the unbroken rule is that a secret with
+    a space or a line break inside it is redacted only up to that break. The
+    secret is ten characters and the link is the last line of the message, so
+    this is accepted.
   - Revoking needs no secret. A revoke only removes access, so a page acting as the
     owner can do no more than take approvals away.
   - `GET /api/approvals` returns `{ pending, grants }`. A pending request holds `id`,

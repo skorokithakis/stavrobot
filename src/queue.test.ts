@@ -807,7 +807,7 @@ describe("steering", () => {
   // the queue path hands it to handlePrompt later, so both must get the redacted text.
   it("takes the secret of an approval link out of a quoted notification, on the steering path and on the queue path", async () => {
     mockIsOwnerIdentity.mockReturnValue(true);
-    const secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const secret = "zKa9fLm2Qp";
     const quoted = `[In reply to Stavrobot: "Approval needed\ncommand: rm -rf data\n\nApprove: https://robot.example/approvals#${secret}"]\nGo ahead.`;
     const redacted = `[In reply to Stavrobot: "Approval needed\ncommand: rm -rf data\n\nApprove: https://robot.example/approvals#[removed]"]\nGo ahead.`;
     mockHandlePrompt.mockImplementationOnce(() => new Promise<string>((resolve) => {

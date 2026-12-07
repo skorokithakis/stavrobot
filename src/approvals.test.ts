@@ -68,6 +68,9 @@ const SCOPED_TOOL = {
   permissions: ["*"],
   tools: [{ name: "shell", parameters: { command: { type: "string" }, note: { type: "string" } }, approval: { parameter: "command" } }],
 };
+// The secret of a pending request: ten characters of the base58 alphabet.
+const SECRET_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{10}$/;
+
 const runResponses = [
   { status: 200, body: JSON.stringify({ success: true, output: "done" }) },
 ];
@@ -517,7 +520,7 @@ describe("pending requests", () => {
     const decision = await scopedCheck(approvals, { command: "ls" });
     spies.forEach((spy) => spy.mockRestore());
 
-    expect(secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(secret).toMatch(SECRET_PATTERN);
     expect(decision).toMatchObject({ outcome: "error", text: expect.stringContaining("the owner could not be asked: Telegram API error 400") });
     expect(JSON.stringify(decision)).not.toContain(secret);
     expect(logged.join("\n")).not.toContain(secret);
@@ -598,10 +601,14 @@ describe("approve", () => {
     await scopedCheck(approvals, { command: "ls" });
     const [request] = approvals.listPendingApprovalRequests();
 
-    expect(secret).toMatch(/^[0-9a-f]{64}$/);
-    expect(await approvals.approveWithSecret("0".repeat(64), "always")).toEqual({ approved: false, reason: "not_pending" });
+    expect(secret).toMatch(SECRET_PATTERN);
+    expect(await approvals.approveWithSecret("0".repeat(10), "always")).toEqual({ approved: false, reason: "not_pending" });
     expect(await approvals.approveWithSecret(request.id, "always")).toEqual({ approved: false, reason: "not_pending" });
-    expect(await approvals.approveWithSecret(secret.toUpperCase(), "always")).toEqual({ approved: false, reason: "not_pending" });
+    // A value of the right shape that differs from the secret in its last
+    // character only, so it is certainly not the secret.
+    const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    const followingCharacter = alphabet[(alphabet.indexOf(secret[secret.length - 1]) + 1) % alphabet.length];
+    expect(await approvals.approveWithSecret(`${secret.slice(0, -1)}${followingCharacter}`, "always")).toEqual({ approved: false, reason: "not_pending" });
     await expect(approvals.approveWithSecret(secret, "week" as never)).rejects.toThrow('Unknown approval duration "week".');
     expect(fs.existsSync(approvalsPath)).toBe(false);
     expect(approvals.listPendingApprovalRequests().map((pending) => pending.id)).toEqual([request.id]);
@@ -630,7 +637,7 @@ describe("approve", () => {
     const agentMessage = send.mock.calls.map((call) => String(call[0])).join("\n");
     spies.forEach((spy) => spy.mockRestore());
 
-    expect(secret).toMatch(/^[0-9a-f]{64}$/);
+    expect(secret).toMatch(SECRET_PATTERN);
     for (const text of [waitText, listed, agentMessage, logged.join("\n"), JSON.stringify(approvals.listApprovalGrants())]) {
       expect(text).not.toContain(secret);
     }
