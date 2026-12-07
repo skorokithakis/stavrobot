@@ -436,6 +436,35 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   chowned to the plugin user right after, which is what lets git accept it: the
   image sets no `safe.directory` wildcard, so any git command that runs as root on
   a plugin-owned checkout would fail.
+- A URL may carry a credential (`https://user:token@host/repo`) to reach a private
+  repository. That raw URL is used for the clone only; every other step works
+  with the sanitized URL that `sanitizeGitUrl` produces:
+  - `install` refuses (400) a URL that sanitizes to an empty string before git
+    sees it, since there would then be no safe value to log or store.
+  - The `Cloning` log line prints the sanitized URL. The clone runs with stdio
+    piped, so git's stderr does not go straight to the container log. When the
+    clone fails, every occurrence of the raw URL in the error is replaced by
+    the sanitized one before it is logged and returned.
+  - The temporary clone directory is created by `install` (mode 0700) before
+    git writes into it, instead of being left to git, so the other plugin users
+    cannot read the `.git/config` that holds the credential during the clone or
+    before the final `chmod`.
+  - Right after the clone succeeds, and before the manifest is read or the
+    directory is renamed and chowned, `git -C <tempdir> remote set-url origin
+    <sanitized>` replaces the credential in `.git/config`. It is skipped when the
+    sanitized URL equals the raw one. This command runs as root, which is safe
+    here and only here for the same reason the clone is: the directory was
+    created a moment ago by the runner, only git has written to it, and it is
+    not plugin-owned yet. A repository cannot ship its own `.git` directory for
+    git clone to copy, so there is no plugin-controlled config for git to read.
+    A failure at this point is cleaned up together with a failed clone. Git
+    already leaves the credential out of the reflog, so `.git/config` was the
+    only file in the checkout that held it.
+- Consequently an update of a repository installed with an embedded credential
+  fails. `update` runs as the plugin user without credentials, and the checkout's
+  origin no longer has the token that authenticated the fetch; the runner has no
+  credential helper or other place to keep one. Such a plugin has to be removed and
+  installed again, with the token in the URL, to be updated.
 - Files written during a reset are created by the plugin user, so no chown is
   needed after it.
 - `update` records `git rev-parse HEAD`, fetches, runs

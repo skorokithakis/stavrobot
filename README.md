@@ -405,7 +405,11 @@ These proxy to the plugin runner. Bodies are JSON.
   `boolean`, `number`, or `select`; selects also include `options`). `set` maps each key
   to whether a value is stored. `values` contains saved values only for non-secret
   types; secret values are never sent to the browser.
-- `POST /api/settings/plugins/install`: body `{ "url": "<git url>" }`.
+- `POST /api/settings/plugins/install`: body `{ "url": "<git url>" }`. A private
+  repository can be installed with a token in the URL (`https://user:token@host/repo`);
+  the token is used for the clone and then dropped from the checkout, so it is not kept
+  anywhere. **Updating** a plugin installed that way fails, because the update has no token
+  to authenticate with; remove it and install it again to update.
 - `POST /api/settings/plugins/add-mcp`: body `{ "name", "description", "server" }`; adds an
   MCP server as a plugin. `server` is the spec object described below.
 - `POST /api/settings/plugins/update`: body `{ "name": "<plugin>" }`. Skips the init

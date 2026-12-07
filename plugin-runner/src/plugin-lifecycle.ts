@@ -89,7 +89,9 @@ function gitInstalledMarkerPath(pluginName: string, pluginsDir: string): string 
 // credentials could not reliably be found, and values that are neither a URL
 // nor an SCP-style remote, such as a remote helper (ext::sh -c ...) or a
 // credential-bearing URL wrapped in one (foo::https://user:token@host/x).
-export function sanitizeGitUrl(pluginName: string, url: string): string {
+// The name is that of the plugin the URL belongs to, or null for a URL passed
+// to install, whose plugin is not known until the clone has been inspected.
+export function sanitizeGitUrl(pluginName: string | null, url: string): string {
   const trimmed = url.trim();
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     return sanitizeUrlFormGitUrl(pluginName, trimmed);
@@ -99,7 +101,7 @@ export function sanitizeGitUrl(pluginName: string, url: string): string {
 
 const SCP_STYLE_REMOTE = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!:)\S+$/;
 
-function sanitizeUrlFormGitUrl(pluginName: string, url: string): string {
+function sanitizeUrlFormGitUrl(pluginName: string | null, url: string): string {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -107,7 +109,9 @@ function sanitizeUrlFormGitUrl(pluginName: string, url: string): string {
     // The URL is deliberately left out of the message: a value that failed to
     // parse is exactly the one whose credentials could not be stripped.
     console.warn(
-      `[stavrobot-plugin-runner] Could not parse the git URL of plugin "${pluginName}"; recording no repository for it`
+      pluginName === null
+        ? "[stavrobot-plugin-runner] Could not parse the git URL passed to install; treating it as unknown"
+        : `[stavrobot-plugin-runner] Could not parse the git URL of plugin "${pluginName}"; recording no repository for it`
     );
     return "";
   }
@@ -716,11 +720,30 @@ export async function handleInstall(
     return;
   }
 
-  const url = (parsed as Record<string, unknown>)["url"] as string;
+  const rawUrl = (parsed as Record<string, unknown>)["url"] as string;
 
-  if (!isGitUrlSchemeAllowed(url)) {
+  if (!isGitUrlSchemeAllowed(rawUrl)) {
     response.writeHead(400, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Invalid URL scheme. Only https, http, git, and ssh URLs are supported." }));
+    return;
+  }
+
+  // From here on the sanitized URL is the safe stand-in for the raw one: it
+  // is what gets logged, what the checkout's origin is reset to, and what
+  // replaces the raw URL wherever a clone failure repeats it. A URL that
+  // cannot be sanitized has no such stand-in, so it is refused before git
+  // ever sees it. The clone itself still needs the raw URL, because a
+  // credential in it is what gets a private repository.
+  const url = sanitizeGitUrl(null, rawUrl);
+  if (url === "") {
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(
+      JSON.stringify({
+        error:
+          "Invalid URL: it could not be parsed, so any credentials in it could not be removed. " +
+          "Use an http, https, git or ssh URL, or git@host:path.",
+      })
+    );
     return;
   }
 
@@ -729,11 +752,33 @@ export async function handleInstall(
   // without crossing filesystem boundaries (which would cause EXDEV).
   const tempDir = path.join(PLUGINS_DIR, `.tmp-install-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 
+  // The directory is created here, with mode 0700, before git writes into it.
+  // The clone's .git/config holds the raw URL with its credential, and git
+  // would otherwise create the directory itself with permissions that let the
+  // other plugin users read that file until the directory is chmodded below.
+  fs.mkdirSync(tempDir, { mode: 0o700 });
+
   try {
     console.log(`[stavrobot-plugin-runner] Cloning ${url} to ${tempDir}`);
-    execFileSync("git", ["clone", "--", url, tempDir]);
+    // With stdio piped, git's stderr is captured rather than copied straight
+    // to the container's log, where it could repeat the URL with its
+    // credential. It is logged only in the catch below, after the raw URL
+    // in it has been replaced by the sanitized one.
+    execFileSync("git", ["clone", "--", rawUrl, tempDir], { stdio: "pipe" });
+
+    // This is the one git command that runs as root on a checkout after the
+    // clone, which is otherwise never done. It is safe only because this is
+    // not a plugin-owned checkout yet: the directory was created a moment ago
+    // and only git has written to it, and a repository cannot ship a .git
+    // directory for git clone to copy, so there is no plugin-controlled
+    // config here for git to read. The credential is removed from .git/config
+    // now, before the plugin user owns anything and before the init script
+    // runs, and a failure is cleaned up with the failed clone.
+    if (url !== rawUrl) {
+      execFileSync("git", ["-C", tempDir, "remote", "set-url", "origin", url], { stdio: "pipe" });
+    }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = (error instanceof Error ? error.message : String(error)).split(rawUrl).join(url);
     console.error(`[stavrobot-plugin-runner] Clone failed: ${message}`);
     fs.rmSync(tempDir, { recursive: true, force: true });
     response.writeHead(400, { "Content-Type": "application/json" });
@@ -791,7 +836,7 @@ export async function handleInstall(
 
   // The clone is in place, so it is now a git-installed plugin. The marker
   // records where it came from, without credentials so it can be shown.
-  writeGitInstalledMarker(pluginName, sanitizeGitUrl(pluginName, url));
+  writeGitInstalledMarker(pluginName, url);
 
   // A new plugin starts with every tool allowed. Writing the file now, rather
   // than leaving it to the migration, keeps the migration from ever adopting
