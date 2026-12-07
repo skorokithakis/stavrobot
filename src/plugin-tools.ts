@@ -7,9 +7,22 @@ import { TEMP_ATTACHMENTS_DIR, createOutputDirPath } from "./temp-dir.js";
 import { log } from "./log.js";
 import { internalFetch } from "./internal-fetch.js";
 import { toolError, toolSuccess } from "./tool-result.js";
+import { checkApproval, deletePluginApprovals, type ApprovalCheck } from "./approvals.js";
 
 const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
 const CLAUDE_CODE_BASE_URL = "http://coder:3002";
+
+// The plugin name in the plugin-runner's JSON answer to an install. That answer
+// always names the plugin. An answer that does not is reported as an error
+// instead of being skipped: the "always" grants of the plugin that had the name
+// before would otherwise cover the one just installed.
+function pluginNameIn(pluginRunnerResponseText: string): string {
+  const name = (JSON.parse(pluginRunnerResponseText) as Record<string, unknown>)["name"];
+  if (typeof name !== "string") {
+    throw new Error("The plugin-runner's answer does not name the plugin, so the approvals of that plugin name could not be deleted.");
+  }
+  return name;
+}
 
 // Names are interpolated into plugin-runner URLs. Slashes would let a name
 // reach a different endpoint (e.g. "foo/config" reading stored config values).
@@ -204,6 +217,11 @@ export function createManagePluginsTool(options: { coderEnabled: boolean }): Age
           body: JSON.stringify({ url }),
         });
         const responseText = await response.text();
+        // Only a successful install replaces the plugin of that name, so its
+        // earlier grants are deleted only then.
+        if (response.status === 200) {
+          deletePluginApprovals(pluginNameIn(responseText));
+        }
         return toolSuccess(formatPluginRunnerResponse(responseText));
       }
 
@@ -238,6 +256,11 @@ export function createManagePluginsTool(options: { coderEnabled: boolean }): Age
           body: JSON.stringify({ name }),
         });
         const responseText = await response.text();
+        // Only a successful remove takes the plugin away; a failed one leaves
+        // the plugin installed, and its grants belong to it.
+        if (response.status === 200) {
+          deletePluginApprovals(name);
+        }
         return toolSuccess(formatPluginRunnerResponse(responseText));
       }
 
@@ -474,6 +497,11 @@ function findToolManifest(manifest: unknown, tool: string): ToolManifest | undef
   return manifest.tools.find((t) => t.name === tool);
 }
 
+function declaresFileParameter(toolManifest: ToolManifest | undefined): boolean {
+  const parameters = toolManifest?.parameters;
+  return parameters !== undefined && Object.values(parameters).some((schema) => schema.type === "file");
+}
+
 interface PluginToolRun {
   result: string;
   filesWritten: string[];
@@ -617,7 +645,29 @@ export function createRunPluginToolTool(): AgentTool {
         return toolError(`Error: tool "${tool}" (plugin "${plugin}") is asynchronous and cannot be run in a batch. Run it once per call with a single parameters object.`);
       }
 
+      // MCP tool manifests are built by plugin-runner from the server's tool list and carry no "approval" field. The bundle type is checked as well, so that a later change letting a server's fields through cannot gate MCP tools by accident.
+      const approvalField = isBundleManifest(manifest) && manifest.type === "mcp" ? undefined : toolManifest?.approval;
+      let approvalCheck: Omit<ApprovalCheck, "parameters"> | undefined;
+      if (approvalField !== undefined) {
+        approvalCheck = {
+          plugin,
+          tool,
+          approval: approvalField,
+          declaredParameters: toolManifest?.parameters === undefined ? [] : Object.keys(toolManifest.parameters),
+          declaresFileParameter: declaresFileParameter(toolManifest),
+        };
+      }
+
       if (!isBatch) {
+        if (approvalCheck !== undefined) {
+          const decision = await checkApproval({ ...approvalCheck, parameters: parsedParameters });
+          if (decision.outcome === "error") {
+            return toolError(decision.text);
+          }
+          if (decision.outcome !== "run") {
+            return toolSuccess(decision.text);
+          }
+        }
         const { result, filesWritten } = await runPluginToolOnce(plugin, tool, manifest, parsedParameters);
         let output = result;
         if (filesWritten.length > 0) {
@@ -636,15 +686,32 @@ export function createRunPluginToolTool(): AgentTool {
         if (typeof itemParameters !== "object" || itemParameters === null || Array.isArray(itemParameters)) {
           callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\nBatch item ${index + 1} is not a JSON object.\n\`\`\``;
         } else {
-          try {
-            const { result, filesWritten } = await runPluginToolOnce(plugin, tool, manifest, itemParameters);
-            callResult = result;
-            if (filesWritten.length > 0) {
-              callResult += await formatOutputFiles(filesWritten);
+          // Each item is checked on its own, so one approved or waiting item neither runs nor blocks the others.
+          let approvalText: string | undefined;
+          let approvalError: string | undefined;
+          if (approvalCheck !== undefined) {
+            const decision = await checkApproval({ ...approvalCheck, parameters: itemParameters });
+            if (decision.outcome === "error") {
+              approvalError = decision.text;
+            } else if (decision.outcome !== "run") {
+              approvalText = decision.text;
             }
-          } catch (error) {
-            const message = error instanceof Error ? error.message : String(error);
-            callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\n${message}\n\`\`\``;
+          }
+          if (approvalText !== undefined) {
+            callResult = approvalText;
+          } else if (approvalError !== undefined) {
+            callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\n${approvalError}\n\`\`\``;
+          } else {
+            try {
+              const { result, filesWritten } = await runPluginToolOnce(plugin, tool, manifest, itemParameters);
+              callResult = result;
+              if (filesWritten.length > 0) {
+                callResult += await formatOutputFiles(filesWritten);
+              }
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+              callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\n${message}\n\`\`\``;
+            }
           }
         }
         sections.push(`Call ${index + 1}:\n${callResult}`);

@@ -1,19 +1,24 @@
 import { log } from "./log.js";
 import { internalFetch } from "./internal-fetch.js";
 
-export async function sendSignalMessage(recipient: string, message: string): Promise<"ok" | "rate_limited"> {
-  log.debug("[stavrobot] sendSignalMessage called:", { recipient, messageLength: message.length });
+interface SignalSendOptions {
+  // Asks the bridge to skip its Markdown conversion, so the text reaches Signal
+  // as it was sent. Meant for text built from values an agent was given rather
+  // than text the agent wrote.
+  plainText?: boolean;
+}
 
+async function requestSignalSend(recipient: string, message: string, options: SignalSendOptions): Promise<"ok" | "rate_limited"> {
   const response = await internalFetch("http://signal-bridge:8081/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ recipient, message }),
+    body: JSON.stringify({ recipient, message, ...(options.plainText === true ? { plainText: true } : {}) }),
   });
 
   const responseText = await response.text();
 
   if (response.status === 429) {
-    log.warn("[stavrobot] sendSignalMessage rate limited by bridge");
+    log.warn("[stavrobot] Signal send rate limited by bridge");
     return "rate_limited";
   }
 
@@ -42,8 +47,18 @@ export async function sendSignalMessage(recipient: string, message: string): Pro
     throw parseError;
   }
 
-  log.debug("[stavrobot] sendSignalMessage bridge response status:", response.status);
+  log.debug("[stavrobot] Signal bridge response status:", response.status);
   return "ok";
+}
+
+export async function sendSignalMessage(recipient: string, message: string): Promise<"ok" | "rate_limited"> {
+  log.debug("[stavrobot] sendSignalMessage called:", { recipient, messageLength: message.length });
+  return requestSignalSend(recipient, message, {});
+}
+
+export async function sendSignalPlainTextMessage(recipient: string, message: string): Promise<"ok" | "rate_limited"> {
+  log.debug("[stavrobot] sendSignalPlainTextMessage called:", { recipient, messageLength: message.length });
+  return requestSignalSend(recipient, message, { plainText: true });
 }
 
 export async function sendSignalTyping(recipient: string, stop: boolean): Promise<void> {

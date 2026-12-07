@@ -586,7 +586,7 @@ describe("Telegram long polling", () => {
     expect(calls).toHaveLength(2);
     expect(calls[1].body.offset).toBe(102);
     expect(calls[1].body.timeout).toBe(30);
-    expect(calls[1].body.allowed_updates).toEqual(["message"]);
+    expect(calls[1].body.allowed_updates).toEqual(["message", "callback_query"]);
     expect(sleepFunction).toHaveBeenCalledWith(5000);
   });
 

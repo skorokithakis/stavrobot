@@ -237,10 +237,64 @@ Each tool subdirectory contains its own `manifest.json`:
 - `parameters` (object, required): Parameter definitions. Each key is a parameter name; each value requires string `type` and `description` fields. Any string is accepted for `type`, including `string`, `integer`, `number`, `boolean`, `file`, `array`, and `object`. Use an empty object `{}` if the tool takes no parameters. See "Receiving files" for how `file` parameters work.
 - Nested keys within a parameter definition, such as `items`, `properties`, and `required`, are preserved but not enforced. `manage_plugins` with `action: "show"` exposes definitions to the model as TOON text, not provider tool JSON Schema.
 - `run_plugin_tool` accepts arguments as a JSON-encoded `parameters` string.
+- `approval` (object, optional): Makes the tool wait for the owner's approval before it runs. See "Approval" below.
 
 ### Async tools
 
 Only set `async: true` for tools that are expected to run for more than 30 seconds. Async tools add complexity because the result arrives as a separate message rather than inline, which can be disorienting for the agent. Prefer synchronous tools whenever possible.
+
+### Approval
+
+Some tools should not run until the owner has seen the call, such as a tool that runs a command on a server. A tool asks for this with the `approval` field in its tool manifest. Stavrobot handles the approval between the assistant's call and the run of the tool. The tool script needs no change, and it cannot see or change an approval.
+
+The field has two forms:
+
+- `{}`: every call of the tool waits for the owner's approval.
+- `{ "parameter": "<name>" }`: the tool has one approval parameter, and calls are
+  grouped by its value. The owner approves a call, and can then allow later calls with
+  the same value for an hour, a day, or with no end. The approval parameter must be one
+  that the tool declares in `parameters`, and its value must be a string.
+
+Example: a tool that runs a command on a server the user names.
+
+```json
+{
+  "name": "run_command",
+  "description": "Run a shell command on a server.",
+  "entrypoint": "run.py",
+  "approval": { "parameter": "host" },
+  "parameters": {
+    "host": {
+      "type": "string",
+      "description": "The server to run the command on."
+    },
+    "command": {
+      "type": "string",
+      "description": "The command to run."
+    }
+  }
+}
+```
+
+With this manifest, a call for the server `203.0.113.10` waits until the owner approves it. The owner can approve that one call, or allow any command on `203.0.113.10` for an hour, a day, or with no end. A call for another server waits for its own approval.
+
+Choose the form like this:
+
+- Use `{ "parameter": "<name>" }` when the tool acts on one thing that the user names, such as a server, an account, or a repository, and the owner may want to allow the tool on that thing alone.
+- Use `{}` when no single parameter separates the calls the owner should see from the others, or when the owner should see every call. The owner can then approve one call or allow the tool as a whole.
+
+Rules:
+
+- The value of the approval parameter is compared as an exact string. `203.0.113.10`
+  and `203.0.113.10 ` are different values, and so are two values that differ only in
+  case.
+- The field must be an object. A field with any key other than `parameter`, or a
+  `parameter` that the tool does not declare, makes Stavrobot refuse every call of the
+  tool with an error.
+- A call whose approval parameter is missing or is not a string is refused with an error.
+- A tool with an `approval` field cannot have a parameter of type `file`. Stavrobot refuses every call of such a tool with an error that says approvals do not support file parameters yet. The approval covers the call as the owner saw it, which holds only the path of the file, and the file could change between the approval and the run.
+- The approvals the owner gave to a plugin are deleted when the plugin is removed or installed again. After that, every call waits for a new approval.
+- A call that waits for approval does not reach the tool. Stavrobot tells the assistant that the call is waiting, and tells it again when the owner approves. The assistant then makes the same call again, so the tool runs once.
 
 ## Producing files
 

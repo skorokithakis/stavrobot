@@ -1,12 +1,13 @@
 """Tests for the Signal bridge's message parsing and recipient classification."""
 
 import base64
+import io
 import json
 import os
 import sys
 import types
 import unittest
-from unittest.mock import mock_open, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 # Allow importing from the signal-bridge directory without installing.
 sys.path.insert(0, os.path.dirname(__file__))
@@ -490,6 +491,68 @@ class RecipientParamTests(unittest.TestCase):
         payload = json.loads(connection.requests[-1]["body"])
         self.assertEqual(payload["method"], method)
         return payload["params"]
+
+
+class OkConnection(FakeHTTPConnection):
+    """A connection whose signal-cli calls all succeed."""
+
+    def getresponse(self) -> FakeResponse:
+        return FakeResponse(body=b'{"result": {}}')
+
+
+class SendHandlerTests(unittest.TestCase):
+    """The /send handler decides whether the message is parsed as Markdown."""
+
+    def run_send(self, extra_body: object) -> tuple[int | None, dict, MagicMock, dict]:
+        """Run one /send request and return the status, the error body, the Markdown converter and the request."""
+        body = {"recipient": PHONE_NUMBER, "message": "a *b* <c>"}
+        if extra_body is not None:
+            body["plainText"] = extra_body
+        raw_body = json.dumps(body).encode()
+
+        handler = object.__new__(bridge.make_send_handler(bridge.RequestCounter(), "pw"))
+        handler.headers = {"Content-Length": str(len(raw_body))}
+        handler.rfile = io.BytesIO(raw_body)
+        handler.wfile = io.BytesIO()
+        statuses: list[int] = []
+
+        def send_response(status: int) -> None:
+            statuses.append(status)
+
+        handler.send_response = send_response
+        handler.send_header = lambda name, value: None
+        handler.end_headers = lambda: None
+
+        # The converter itself is covered by test_markdown_to_signal; here only
+        # the handler's choice between converting and not converting matters.
+        with patch("http.client.HTTPConnection", OkConnection), patch("bridge.convert_markdown", return_value=("converted", [{"style": "bold"}])) as convert:
+            handler._handle_send()
+        response_body = json.loads(handler.wfile.getvalue() or b"{}")
+        return (statuses[-1] if statuses else None), response_body, convert, FakeHTTPConnection.instances[-1].requests[-1]
+
+    def test_text_is_converted_from_markdown_by_default(self) -> None:
+        status, _, convert, request = self.run_send(None)
+        self.assertEqual(status, 200)
+        self.assertEqual(convert.call_count, 1)
+        self.assertEqual(convert.call_args.args, ("a *b* <c>",))
+        params = json.loads(request["body"])["params"]
+        self.assertEqual(params["message"], "converted")
+        self.assertEqual(params["textStyle"], [{"style": "bold"}])
+
+    def test_plain_text_reaches_signal_cli_unchanged(self) -> None:
+        status, _, convert, request = self.run_send(True)
+        self.assertEqual(status, 200)
+        self.assertEqual(convert.call_count, 0)
+        params = json.loads(request["body"])["params"]
+        self.assertEqual(params["message"], "a *b* <c>")
+        self.assertNotIn("textStyle", params)
+
+    def test_a_non_boolean_plain_text_is_refused(self) -> None:
+        for value in ["true", 1]:
+            with self.subTest(value):
+                status, body, _, _ = self.run_send(value)
+                self.assertEqual(status, 400)
+                self.assertEqual(body["error"], "plainText must be a boolean")
 
 
 if __name__ == "__main__":

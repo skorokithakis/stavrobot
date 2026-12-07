@@ -1,4 +1,5 @@
 import http from "http";
+import { deletePluginApprovals } from "./approvals.js";
 import type { Config } from "./config.js";
 import { log } from "./log.js";
 import { internalFetch } from "./internal-fetch.js";
@@ -17,6 +18,19 @@ async function readRequestBody(request: http.IncomingMessage): Promise<string> {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// The plugin name in a JSON body that the plugin-runner accepted, which is the
+// request body of a remove or the answer to an install. A body the plugin-runner
+// accepted always names the plugin; one that does not is reported as an error
+// instead of being skipped, because the grants of the name would otherwise
+// carry over to a plugin installed later.
+function pluginNameIn(jsonText: string): string {
+  const name = (JSON.parse(jsonText) as Record<string, unknown>)["name"];
+  if (typeof name !== "string") {
+    throw new Error("The plugin-runner's answer does not name the plugin, so the approvals of that plugin name could not be deleted.");
+  }
+  return name;
 }
 
 export type PluginConfigFieldType = "secret" | "text" | "boolean" | "number" | "select";
@@ -172,6 +186,27 @@ export async function handlePluginInstallRequest(
     body,
   });
   const responseBody = await pluginResponse.text();
+  // A plugin installed under a name that was used before starts with no grant
+  // and no pending request. Only a successful install replaces the plugin of
+  // that name, so the grants are deleted only then.
+  if (pluginResponse.status === 200) {
+    // The only catch in this handler. These handlers run unawaited with nothing
+    // behind them, so an error here would be an unhandled rejection and the
+    // browser would wait for an answer that never comes. The cleanup reads the
+    // approvals file, which the owner may edit by hand, so it can throw after
+    // the plugin-runner has already installed the plugin. The owner must then
+    // hear that the plugin is installed but that its earlier approvals may
+    // still be in place.
+    try {
+      deletePluginApprovals(pluginNameIn(responseBody));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      log.error(`[stavrobot] handlePluginInstallRequest: plugin installed, but its approvals were not deleted: ${reason}`);
+      response.writeHead(500, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: `The plugin was installed, but its approvals could not be deleted: ${reason}. Remove any approval of this plugin name on the Approvals page before you use it.` }));
+      return;
+    }
+  }
   log.debug("[stavrobot] handlePluginInstallRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(responseBody);
@@ -234,6 +269,21 @@ export async function handlePluginRemoveRequest(
     body,
   });
   const responseBody = await pluginResponse.text();
+  // The grants and pending requests of a removed plugin are deleted, so a
+  // plugin installed later under the same name starts with none. A failed
+  // remove leaves the plugin installed, and its grants belong to it.
+  if (pluginResponse.status === 200) {
+    // See handlePluginInstallRequest for why this one call is caught here.
+    try {
+      deletePluginApprovals(pluginNameIn(body));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      log.error(`[stavrobot] handlePluginRemoveRequest: plugin removed, but its approvals were not deleted: ${reason}`);
+      response.writeHead(500, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: `The plugin was removed, but its approvals could not be deleted: ${reason}. Remove any approval of this plugin name on the Approvals page before you install a plugin under the same name.` }));
+      return;
+    }
+  }
   log.debug("[stavrobot] handlePluginRemoveRequest: response status", pluginResponse.status);
   response.writeHead(pluginResponse.status, { "Content-Type": "application/json" });
   response.end(responseBody);

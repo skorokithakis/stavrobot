@@ -21,7 +21,7 @@ describe("manage_pages headers", () => {
     expect(await upsert({ "Content-Security-Policy": "default-src 'self'; img-src https://tiles.example.com" })).toBe("Page created at /pages/map");
 
     // Case-insensitive match, so different capitalisation cannot smuggle these in.
-    for (const name of ["Content-Type", "content-length", "TRANSFER-ENCODING", "Trailer", "Connection", "Set-Cookie"]) {
+    for (const name of ["Content-Type", "content-length", "TRANSFER-ENCODING", "Trailer", "Connection", "Set-Cookie", "Service-Worker-Allowed"]) {
       expect(await upsert({ [name]: "x" })).toContain(`'${name}' header cannot be set on a page`);
     }
     expect(await upsert({ "Bad Name": "x" })).toMatch(/^Error: invalid header 'Bad Name'/);

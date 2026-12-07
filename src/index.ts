@@ -59,6 +59,9 @@ import { initializeEmailTransport } from "./email-api.js";
 import { log } from "./log.js";
 import { CSP_HEADER_VALUE } from "./csp.js";
 import { validatePageHeaders, validatePageMimetype } from "./pages.js";
+import { registerApprovalMessageSender, registerApprovalNotifier } from "./approvals.js";
+import { notifyOwnerOfApprovalRequest } from "./approval-notifier.js";
+import { serveApprovalsPage, handleGetApprovalsRequest, handleApproveRequest, handleApprovalRequestLookup, handleRevokeRequest } from "./approvals-page.js";
 
 export function isPublicRoute(method: string, pathname: string): boolean {
   if (method === "POST" && pathname === "/email/webhook") {
@@ -510,6 +513,20 @@ async function handlePageRequest(
   pool: Pool,
 ): Promise<void> {
   try {
+    // A browser sends this header when it fetches a script to install as a
+    // service worker. A page sets its own response headers, among them
+    // Service-Worker-Allowed, and its own mimetype, so an agent-written page
+    // could otherwise be installed as a service worker for this whole origin.
+    // A service worker then sees every later request to the origin, the
+    // approvals page included, and could act as the owner from there. The check
+    // runs before the page is looked up, so the answer does not depend on
+    // whether a page exists.
+    if (request.headers["service-worker"] === "script") {
+      log.warn(`[stavrobot] Refusing a service worker script request for ${pathname}`);
+      response.writeHead(403, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "A page cannot be installed as a service worker" }));
+      return;
+    }
     // Strip the "/pages/" prefix and any trailing slash to get the stored path.
     const pagePath = pathname.slice("/pages/".length).replace(/\/+$/, "");
     if (pagePath === "") {
@@ -576,6 +593,10 @@ async function main(): Promise<void> {
   await seedCronEntries(pool);
   const agent = await createAgent(config, pool);
   initializeQueue(agent, pool, config);
+  registerApprovalMessageSender((message, targetAgentId) =>
+    enqueueMessage(message, "approval", undefined, undefined, targetAgentId),
+  );
+  registerApprovalNotifier((request) => notifyOwnerOfApprovalRequest(request, config, pool));
   await initializeScheduler(pool);
   initializeEmbeddingsWorker(pool, config);
 
@@ -710,6 +731,16 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handlePluginConfigureRequest(request, response);
     } else if (request.method === "GET" && pathname === "/settings/config") {
       serveConfigSettingsPage(response, config);
+    } else if (request.method === "GET" && pathname === "/approvals") {
+      serveApprovalsPage(response, config);
+    } else if (request.method === "GET" && pathname === "/api/approvals") {
+      void handleGetApprovalsRequest(response, pool);
+    } else if (request.method === "POST" && pathname === "/api/approvals/approve") {
+      void handleApproveRequest(request, response);
+    } else if (request.method === "POST" && pathname === "/api/approvals/request") {
+      void handleApprovalRequestLookup(request, response, pool);
+    } else if (request.method === "POST" && pathname === "/api/approvals/revoke") {
+      void handleRevokeRequest(request, response);
     } else if (request.method === "GET" && pathname === "/settings/allowlist") {
       serveAllowlistPage(response, config);
     } else if (request.method === "GET" && pathname === "/settings") {

@@ -590,6 +590,312 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
 - Plugins with an empty `permissions` array are hidden from the agent entirely (treated
   as not found in both `manage_plugins show` and `run_plugin_tool`).
 
+### Approvals
+
+A plugin tool can require the owner's approval before the app sends a call to
+plugin-runner. The approval is given by the owner, outside the agent's reach, so the
+agent can run a sensitive tool only after the owner has seen that call or has allowed
+calls like it for a while. The first plugin to use this is the sysadmin plugin, whose
+`run_command` tool is approved per host.
+
+- **Manifest field.** A tool opts in with an `approval` field in its tool manifest
+  (`/plugins/<plugin>/<tool>/manifest.json`). There are two forms:
+  - `{}` approves the tool as a whole. Every call of the tool shares one pending
+    request, and a grant covers every call of the tool.
+  - `{ "parameter": "<name>" }` approves the tool per value of one of its declared
+    parameters. Calls with the same value of that parameter share one pending request,
+    and a grant covers every call with that value.
+  Any other key in the field, a `parameter` that the tool does not declare, or a field
+  that is not an object makes the app refuse the call with an error. The app does not
+  guess what a malformed field means. A tool that declares `approval` and also a
+  parameter of type `file` is refused in the same way, with an error that says
+  approvals do not support file parameters yet. The approval covers the call as
+  the owner saw it, which holds only the path of a file parameter, while the file
+  is read again when the tool runs and the agent can rewrite it in between.
+- **Where the check runs.** `run_plugin_tool` (`src/plugin-tools.ts`) calls
+  `checkApproval` (`src/approvals.ts`) before it sends the run to plugin-runner. The
+  check lives in the app because the app holds the only path to plugin-runner and is
+  the only part that can message the owner. Plugin-runner and the plugin script know
+  nothing about approvals, so a plugin script needs no change. In a batch call, every
+  item is checked on its own.
+- **Not gated.** The tools of an MCP plugin are never gated, whatever their manifest
+  holds.
+- **Grants file.** A grant is the record that the owner approved a call. Grants are
+  stored in a JSON file, at `approvals.json` by default (path overridable via the
+  `APPROVALS_PATH` env var, which both compose files set to
+  `/app/data/approvals.json`).
+  The file is not a Postgres table because the agent has `execute_sql` and could write
+  its own grant. The agent cannot read or write the app container's filesystem, so it
+  cannot reach the file.
+- **Reading and writing the file.** The file is read on every check, so a revoke or a
+  hand edit takes effect at once. A missing file means no grants. A file that is not
+  valid JSON, or that holds a grant with a missing field or a field of the wrong
+  type, makes every approval check throw, so the call fails instead of running.
+  `expiresAt` must be `null` for an `always` grant and a finite number for every
+  other duration, so a damaged file cannot turn a timed grant into a permanent
+  one. Writes go to a temporary file that is then renamed over the old one, and
+  expired grants are dropped on every write. When a plugin is removed or installed
+  through the app (the `manage_plugins` `remove` and `install` actions, and the
+  settings routes `/api/settings/plugins/remove` and
+  `/api/settings/plugins/install`), the app calls `deletePluginApprovals`
+  (`src/approvals.ts`), which deletes every grant and every pending request for
+  that plugin name. A plugin that is installed later under the same name is
+  different code and starts with no grant. The deletion runs only when the
+  plugin-runner reports success: a failed remove leaves the plugin installed and a
+  failed install leaves the plugin of that name in place, so their grants still
+  belong to them.
+- **Pending requests.** A call with no matching grant becomes a pending request. The
+  request is kept in memory only, so a restart forgets it and the agent has to ask
+  again. Each request gets its own random secret, 32 random bytes written as 64 hex
+  characters, separate from its id and also in memory only. The secret is what lets
+  the owner approve the call on the web (see "Approvals page and endpoints"), and it
+  leaves the process only inside the link of the notification. It is not in the list
+  of pending requests, not in any log line, not in any error text and not in any
+  message to the agent. When a notification fails, the reason the transport gives is
+  sent to the agent with the secret cut out, because a transport's error message can
+  echo the message it could not send. There is at most one pending request per plugin, tool and scope. A second
+  call for the same scope and the same parameters gets the same wait text and does
+  not notify the owner again. A second call for the same scope with other parameters
+  is not shown to the owner; its result tells the agent that another call is already
+  waiting.
+- **Durations and matching.** The owner picks one of four durations when approving:
+
+  | Duration | A grant covers | Expires |
+  |---|---|---|
+  | `once` | Only the exact call that was approved | 10 minutes after the approval |
+  | `hour` | Any call that matches the approval's scope | 1 hour after the approval |
+  | `day` | Any call that matches the approval's scope | 1 day after the approval |
+  | `always` | Any call that matches the approval's scope | Never |
+
+  The scope is the whole tool, or the value of the named parameter. The scope value
+  is compared as an exact string, so `"203.0.113.10 "` does not match `"203.0.113.10"`.
+  The scope parameter must hold a string, and a call where it is missing or holds
+  another type is refused. A `once` grant also requires the call's parameters to equal
+  the approved ones, compared as JSON with the keys sorted at every depth. The
+  sorted form keeps every own key, including one named `__proto__`, which a plain
+  object would turn into a prototype change instead of a key. The grant is used
+  up by the first matching call before that call is made, whether or not the run then
+  succeeds, so a failed run cannot reuse it.
+  A grant stores the name of the scope parameter, and that name is part of what
+  the grant covers. A grant made for the parameter `host` stops matching once the
+  tool's manifest names another approval parameter. A grant for the whole tool
+  never matches a tool approved per parameter, and the other way round.
+- **Wait result.** When the owner has been asked, `run_plugin_tool` returns the wait text
+  as a normal tool result. The text tells the agent that this is a wait, not a refusal,
+  and asks it not to call the tool again for that scope until the approval message
+  arrives, not to do the task another way, and to end its turn and tell the person that
+  the owner's approval is pending. The call returns at once instead of blocking because
+  the queue runs one turn at a time, and a blocked call would stall every other
+  message. A malformed `approval` field, a missing scope value, or a notification the
+  owner could not receive is returned as a tool error instead. When the notification
+  fails, the pending request is dropped, so the next call asks the owner again,
+  unless the owner approved it meanwhile on the approvals page; then the agent gets
+  the wait text. A notification that has not finished within 30 seconds counts as
+  failed, so a stalled transport cannot hold the turn queue.
+- **Two ways to approve.** `src/approvals.ts` has two functions for an approval, so
+  that the handler of one path cannot reach the other by mistake. `approve(requestId,
+  duration)` is the Telegram path: the request id is accepted only from a Telegram
+  callback, because that callback is checked against the owner's own private chat.
+  `approveWithSecret(secret, duration)` is the web path: it finds the request by its
+  secret. The request id is not a secret. The approvals page lists it, and a page the
+  agent published can read that list as the owner (see "Why the web approval needs a
+  secret"), so the id must not be enough to approve on the web. The secret is
+  compared with `crypto.timingSafeEqual`, over every pending request, and a secret
+  that matches no request approves nothing.
+- **Approval message.** Both functions write the grant, remove the pending request and
+  queue a message for the agent that made the call, with the source `"approval"`. The
+  message names the tool and what the approval covers, and asks the agent to make the
+  call again with exactly the same parameters. It says nothing about how the owner
+  approved, so the secret never reaches the agent. The message goes through the queue
+  like any other message, so it starts a new turn for that agent once the queue is
+  free. Neither function waits for that turn, and a grant stays in place when its
+  message cannot be delivered; the failure is logged.
+- **Notification channel.** `notifyOwnerOfApprovalRequest` (`src/approval-notifier.ts`)
+  sends the request to the owner on one channel, chosen by `chooseOwnerChannel`
+  (`src/owner-channel.ts`). It uses the channel the owner last sent a direct message
+  on, which `enqueueMessage` records whenever an owner's direct message enters the
+  queue. That record is in memory. Until the owner has written once after a restart,
+  and whenever that channel has no owner identity in `[owner]` or no transport
+  configured, it takes the first of Telegram, Signal, WhatsApp and email that has both.
+  Email also needs `[email].smtpHost`. If no
+  channel can reach the owner, the request stays on the approvals page, in the list of
+  waiting requests. The owner can then see the call but cannot approve it on the web,
+  because the secret reaches the owner only inside the notification link.
+- **Notification text.** The message holds a title, the agent's name, the plugin and
+  tool, one line per parameter, what each duration covers, and the link
+  `<publicHostname>/approvals#<secret>`, where `<secret>` is the request's secret. A
+  browser never sends the fragment of a URL to the server, so the secret is not in
+  any request to the app and not in a request log. `approvalsLink()` and
+  `redactApprovalLinks()` in `src/approval-link.ts`, which imports nothing, define
+  the link and take the secret out of a text, so the two cannot drift apart. The
+  agent's name, the plugin and tool names and
+  every parameter value are shown in an escaped form: the JSON form of the value,
+  with control characters (U+0000-U+001F, U+007F-U+009F), zero-width and
+  bidirectional characters (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069), the
+  Unicode line and paragraph separators (U+2028, U+2029) and the
+  byte order mark (U+FEFF) written as `\uXXXX`. A value therefore cannot fake a
+  line break, a second parameter line or a reversed run of text. A parameter
+  name is written as it is only when it is a plain identifier (letters, digits,
+  underscore, hyphen); any other name is written in the same escaped form as a
+  value, because the names are keys of the call that the agent chooses. Each
+  value is cut at 500 characters. When a value is cut or a parameter line is dropped, the message
+  says that the call is too long to show in full here and that the owner must open
+  the link to see it and approve. The text holds parameter values the agent
+  supplied, so it is sent in a form that is not parsed as markup, as far as each
+  channel allows:
+  - Telegram: with no parse mode.
+  - Signal: with the plain-text flag, which keeps the bridge from parsing the
+    text as Markdown.
+  - Email: as the plain-text body of the mail, with no HTML part.
+  - WhatsApp: as the text alone. WhatsApp clients apply their own inline
+    formatting (such as `*bold*`) to any text, so markup in a value may change
+    how it looks there. This was accepted because that formatting cannot hide
+    text, break a line or reorder it; the escaping above already makes those
+    impossible.
+  On Telegram, when the text is still longer than 4096 characters after every
+  parameter line was dropped (for example after a very long agent name), the
+  bot sends a fixed notice with only the link and no buttons. That link ends with the
+  secret like every other link, so the request stays pending and can be approved on
+  the approvals page.
+- **Telegram buttons.** On Telegram the message carries four inline buttons, one per
+  duration, in two rows, only when it shows the whole call. A message that cut a
+  value or dropped a parameter line is sent without buttons, because a button would
+  approve a call that the owner could not see in full. The polling loop asks Telegram for `message` and
+  `callback_query` updates (`allowed_updates` in `src/telegram.ts`), and a callback
+  never reaches the queue. `handleTelegramApprovalCallback` (`src/telegram-approval.ts`)
+  runs only when all of these hold, and answers every callback with a text either way:
+  - The user who tapped is one of the owner's Telegram identities in `[owner]`.
+  - The message that holds the button is in a private chat whose chat ID is also one
+    of the owner's Telegram identities.
+  - The callback data is a request ID and one of the four durations, separated by a
+    colon. The data is parsed, never trusted. The buttons carry the request ID and
+    not the secret. The approval by ID is allowed on this path only because the two
+    checks above prove that the owner tapped a button in the owner's own private
+    chat, which a page the agent published cannot do.
+  A callback whose `from` or `message` is missing or not an object, or whose message
+  has no `chat`, is answered when it has an id and then ignored. The fields are
+  checked before they are read, so a malformed callback cannot throw out of the
+  handler and leave the poll loop fetching the same update.
+  After an approval the bot appends the outcome to the message, or only removes the
+  buttons when Telegram sent the message without its text. When the request is no
+  longer pending, the buttons are removed. When the grants file cannot be read or
+  written, the callback is answered with the error and the buttons stay, so the owner
+  can tap again after repairing the file.
+- **Why the web approval needs a secret.** The agent can publish pages with
+  `manage_pages`, and they are served at `/pages/...`, on the same origin as the web
+  interface and the API. Authentication is HTTP Basic, which the browser attaches to
+  every request to that origin. A script on such a page can therefore call every
+  authenticated route as the owner, with no permission of its own. A request ID is not
+  a secret for that script: the list of waiting requests is an authenticated route,
+  which the script can read. If an approval on the web needed only the ID, the agent
+  could approve its own call by publishing a page whose script sends the approval as
+  soon as the owner opens it. The secret of the request is the one thing such a
+  script cannot read, because it is given only to the owner, inside the notification
+  message, and is shown nowhere else.
+- **What the secret does not stop.** The secret separates the owner's approval from a
+  script on an agent page. It does not isolate agent pages from the owner's session.
+  Until they are isolated (a sandbox header or a separate origin), a script on such a
+  page can still, as the owner:
+  - rewrite `config.toml` through the configuration editor route, and so change the
+    owner's identities, the channels and anything else in the file;
+  - call every other authenticated route.
+  It also does not help against an agent that can read the channel the notification
+  goes to, because that agent reads the link with the secret. It does not protect
+  against phishing: the notification shows the call in a form where a value cannot
+  hide a line break or reverse text, but the owner still has to read the call. An
+  owner whom no channel can reach cannot approve on the web, because the secret
+  reaches the owner only in the notification.
+- **Service workers.** A page sets its own response headers, among them
+  `Service-Worker-Allowed`, and its own mimetype. Without a check, an agent-written
+  page with a JavaScript mimetype could be installed as a service worker for the
+  whole origin. It could then answer the request for the approvals page with a script
+  of its own, and that script would run on that page and read the secret out of its
+  address.
+- The scope of the worker is the hard limit. `manage_pages` refuses the
+  `Service-Worker-Allowed` header on a page, and `handlePageRequest` refuses to serve
+  a page that holds it, like the other refused headers. A worker whose script is
+  served from `/pages/<path>` can then control only paths under its own directory,
+  and never `/approvals`.
+- The request for the script is refused too, as a second layer. A browser sends the
+  request header `Service-Worker: script` when it fetches a script to install as a
+  service worker. `handlePageRequest` (`src/index.ts`) answers such a request with
+  `403`, before it looks the page up. This check alone is not enough, because the
+  HTTP cache can bypass it: a page can fetch a cacheable script page in the ordinary
+  way, and then register it as a worker with `updateViaCache` set to `"all"`, so that
+  the browser never asks the server for the script again.
+- **Approvals page and endpoints.** `GET /approvals` (`src/approvals-page.ts`) shows the
+  pending requests with the agent's name and the call's parameters, and the live
+  grants, each with a Revoke button. Every parameter value is shown in full, without
+  a length cut; a long value scrolls inside its own block so that one call cannot
+  push the next call's buttons off the page. A value keeps its line breaks, with only
+  the zero-width and bidirectional characters written out, and so does a parameter
+  name, which the agent chooses as a key of the call. Each request also shows the
+  same one-line escaped form of the call that the notification shows. The Settings
+  screen links to the page. The page reloads its data every 5 seconds. The page and
+  its four endpoints require the app password; none is in `isPublicRoute()`. The page
+  builds its HTML from `createElement` and `textContent` and never uses `innerHTML`,
+  because the agent and the plugin supply the strings it shows.
+  - The page opened from the Settings screen, without a secret in its address, shows
+    the list of waiting requests without approve buttons, with the text "Open the
+    link in the approval message to approve.", and the list of grants with their
+    Revoke buttons.
+  - The page opened from the notification link, `.../approvals#<secret>`, shows the
+    one request the secret belongs to above the lists, with four approve buttons
+    (This time, 1 hour, 1 day, Always). The page sends the secret to the server only
+    in the body of a POST, never in a query string or a path, which would end up in a
+    request log. After the approval, or when the secret belongs to no waiting
+    request, that place says "This request is no longer waiting.".
+  - The page script reads the secret from the fragment once, at start, and replaces
+    the address of the tab with `/approvals` (no fragment) at once through
+    `history.replaceState`. Otherwise the link would stay in the history of the tab,
+    and a page the agent published, opened later in the same tab, can read the
+    same-origin entries of that history through the Navigation API.
+  - The secret is also taken out of every text that enters the message queue.
+    `enqueueMessage` (`src/queue.ts`) runs `redactApprovalLinks()` on the text
+    before the text is steered into a running turn or put on the queue. When the
+    owner answers a notification on the same channel, the channel quotes it:
+    Telegram prefixes the answer with the first 300 characters of the quoted
+    message, and the Signal bridge and a mail program quote it. The quote holds
+    the link with the secret, and without the redaction it would reach the agent
+    with the owner's answer. The redaction replaces the secret in any
+    `/approvals#<secret>` with `[removed]`. It does not depend on the host name.
+    It matches any run of hex characters after the fragment, not only 64, so that
+    a secret a channel cut, or a mail program broke over lines, is still taken out.
+  - Revoking needs no secret. A revoke only removes access, so a page acting as the
+    owner can do no more than take approvals away.
+  - `GET /api/approvals` returns `{ pending, grants }`. A pending request holds `id`,
+    `plugin`, `tool`, `parameter`, `scope`, `parameters` (a list of
+    `{ name, value, escaped }`: the whole value, with only zero-width and
+    bidirectional characters written out, and the same value in the escaped
+    one-line form of the notification; `name` is null when the call's
+    parameters are not an object),
+    `agentId`, `agentName` (null when the agent no longer exists) and `createdAt`. A
+    grant holds `id`, `plugin`, `tool`, `parameter`, `scope`, `duration` and
+    `expiresAt` (epoch milliseconds, or null for `always`). Expired grants are not
+    listed. No request in this answer holds a secret.
+  - `POST /api/approvals/request` takes `{ secret }` and answers `200` with the one
+    pending request the secret belongs to, in the form the list uses, or `404` with
+    an error when no waiting request has that secret. The answer never holds the
+    secret. It answers `400` when the body is not a JSON object or `secret` is not a
+    string, and `415` when the content type is not `application/json`.
+  - `POST /api/approvals/approve` takes `{ secret, duration }` and answers `200` with
+    `{ "approved": true }`. A request ID is not accepted. It answers `404` when no
+    pending request has the secret, which is also the answer after the request was
+    approved, and no grant is written in that case. It answers `400` when the body is
+    not a JSON object, `secret` is not a string or the duration is unknown, `415`
+    when the content type is not `application/json`, and `500` with the error when
+    the grants file could not be read or the grant could not be written.
+  - `POST /api/approvals/revoke` takes `{ id }`, the grant's ID, and answers `200` with
+    `{ "revoked": true }`. It answers `404` when no grant has that ID. A revoked grant
+    stops matching calls at once.
+  All POST bodies are limited to 64 KB. The JSON content type is required because
+  approving lets a tool call run, and a cross-site HTML form cannot send it.
+- **Trust limit.** The `approval` field is read from the plugin's own manifest, and an
+  editable plugin is written by the coder agent, which runs as the plugin's user and
+  can remove the field. Approvals therefore protect the tools of git-installed plugins
+  only. The coder refuses to edit a git-installed plugin, so the agent has no way to
+  remove the field from one.
+
 ---
 
 ## Database schema (key tables)
@@ -639,11 +945,18 @@ Migrations are additive `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements.
   (`401`, `404`, `500`) and the query and mutation endpoints carry global headers only.
 - `manage_pages` validates `headers` before storing them: names and values must pass
   Node's `http.validateHeaderName`/`http.validateHeaderValue`, and `Content-Type`,
-  `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, and `Set-Cookie` are refused
-  (case-insensitively) because the server or the connection owns them. Rows written by
+  `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Set-Cookie`, and
+  `Service-Worker-Allowed` are refused (case-insensitively): the first nine because the server
+  or the connection owns them, and `Service-Worker-Allowed` because it widens the scope of a
+  service worker. A worker whose script is a page can then control only paths under that
+  page's own directory, never `/approvals`. Rows written by
   `execute_sql` bypass that check, so `handlePageRequest` runs the same check on the stored
   mimetype and headers before sending anything; a page that fails it answers `500` with
   global headers only.
+- `handlePageRequest` answers `403` to a request with the header `Service-Worker:
+  script`, before it looks the page up. A browser sends that header when it fetches a
+  service worker script, and an agent-written page must not be installed as one (see
+  "Approvals", "Service workers").
 - `POST /pebble-index/webhook` requires Basic Auth. It accepts a multipart Pebble Index
   ring recording and queues it directly for the main agent.
 - `plugin-runner` and `coder` also enforce Basic Auth on all endpoints.
@@ -668,11 +981,12 @@ public.
 ### Pages
 
 - `GET /` is the Overview (chat) page. `GET /settings` is the Settings screen, which
-  links to Config, provider login, and the Signal captcha; the desktop sidebar reaches
-  the same destinations directly.
+  links to Config, Approvals, provider login, and the Signal captcha; the desktop
+  sidebar reaches the same destinations directly, except Approvals, which is linked
+  from the Settings screen only.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
-  `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the remaining pages.
-  `GET /plugins` redirects to `/settings/plugins`.
+  `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
+  remaining pages. `GET /plugins` redirects to `/settings/plugins`.
 - Every page renders its content into the shared shell, except `/login` and
   `/signal/captcha`, which use the centered no-nav variant.
 - The database explorer reads the schema from `GET /api/explorer/tables/<table>`, where
@@ -827,7 +1141,9 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
 - Log level: `STAVROBOT_LOG_LEVEL` env var (`error`/`warn`/`info`/`debug`; default `info`).
 - Feature gates in `config.toml` (presence of section enables the feature):
   - `[coder]` — enables `request_coding_task` tool and `manage_plugins create` action (also requires the `coder` Docker Compose profile).
-  - `[telegram]` — enables Telegram long polling + `send_telegram_message` tool.
+  - `[telegram]` — enables Telegram long polling + `send_telegram_message` tool. The
+    poll asks for `message` and `callback_query` updates; the latter are taps on the
+    approval buttons (see "Approvals").
   - `[whatsapp]` — enables WhatsApp (Baileys) + `send_whatsapp_message` tool.
   - `[email]` with `smtpHost` — enables `send_email` tool and SMTP transport.
   - `[embeddings]` — enables OpenAI vector embeddings worker and semantic search in `db_search`.
@@ -883,11 +1199,14 @@ requests. The request holds the HTTP connection open for the whole agent turn.
 | `"coder"` | Coder agent callback |
 | `"plugin:<name>/<tool>"` | Async plugin tool callback |
 | `"agent"` | Main agent to subagent message, or a forwarded subagent final response |
+| `"approval"` | Approval message: tells the agent that made a pending call that the owner approved it (see "Approvals") |
 | `"upload"` | File upload trigger |
 
 Internal sources (`cli`, `cron`, `coder`, `plugin:*`, `upload`) route to the main agent
 by default. Cron entries carry an explicit target agent (the entry's owner), so a fired
-entry goes to that agent instead. External sources that are chat channels (the channels
+entry goes to that agent instead. An `approval` message carries the agent ID recorded on
+the pending request, so it reaches the agent that made the call, whether that is the
+main agent or a subagent. External sources that are chat channels (the channels
 with `gated` set in the channel table) go through allowlist + interlocutor lookup to
 determine the target agent. Any other source (such as `pebble-index`) routes directly to the
 main agent without those gates. Every message needs both a source and a sender, and a
@@ -1090,7 +1409,13 @@ points with an ellipsis; `<author>` is `you` when the bot wrote the quoted messa
 of its own, nor to a message whose own text starts with `/`, so commands still match.
 Message text and the agent response are logged by length only.
 
-Outbound: `POST /send` accepts `{ recipient, message?, attachment?, attachmentFilename? }`.
+Outbound: `POST /send` accepts `{ recipient, message?, attachment?, attachmentFilename?,
+plainText? }`. By default the bridge converts the message's Markdown to plain text with
+styles. With `plainText: true` it sends the text unchanged, which the app uses for
+approval requests (see "Approvals") because their text holds parameter values an agent
+supplied. A `plainText` that is not a boolean is answered with 400. The bridge must be
+built from the same version as the app, because an older bridge does not know the flag
+and converts the message.
 A recipient that is an E.164 phone number (`+` followed by digits) or a UUID is addressed
 with signal-cli's `recipient` list; anything else is treated as a base64 group ID and
 addressed with the `groupId` parameter. `POST /typing` accepts `{ recipient, stop? }` and
@@ -1118,6 +1443,11 @@ uses a 3 s connection timeout to keep a slow typing request from delaying `/send
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
 | `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |
+| `src/approvals.ts` | Approval check before `run_plugin_tool` reaches plugin-runner; pending requests with their secrets (in memory) and grants (JSON file); `approve()` (Telegram, by request ID), `approveWithSecret()` (web, by secret) and `revoke()` |
+| `src/approvals-page.ts` | `GET /approvals` page and the `/api/approvals` endpoints |
+| `src/approval-notifier.ts` | Text of an approval request and its delivery to the owner on one channel |
+| `src/owner-channel.ts` | Choice of the channel used to reach the owner |
+| `src/telegram-approval.ts` | Telegram inline buttons on an approval request and the callback checks |
 | `src/scheduler.ts` | Cron scheduler |
 | `src/embeddings.ts` | OpenAI embeddings worker (background polling loop) |
 | `src/log.ts` | Levelled logger (`log.info`, `log.debug`, etc.) controlled by `STAVROBOT_LOG_LEVEL` |

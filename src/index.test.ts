@@ -753,6 +753,52 @@ describe("page response headers", () => {
       server.close();
     }
   });
+
+  // A page sets its own headers, so an agent-written page could be fetched as a
+  // service worker script and then control the whole origin. The browser marks
+  // such a fetch with this header, and the request must be refused before the
+  // page is looked up.
+  it("answers a service worker script request for a page with 403, without looking the page up", async () => {
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const server = createAppServer({} as unknown as Config, pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const response = await sendRawRequest(server, "GET /pages/map HTTP/1.1\r\nHost: localhost\r\nService-Worker: script\r\nConnection: close\r\n\r\n");
+      expect(response.startsWith("HTTP/1.1 403 ")).toBe(true);
+      expect(vi.mocked(pool.query)).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("approvals routes", () => {
+  // Each case is sent over a socket so the real server answers it: authentication
+  // and the content type check live in the server and in the handler, not in a
+  // function a test could call directly.
+  it.each([
+    { label: "approve without a password", method: "POST", pathname: "/api/approvals/approve", password: false, contentType: "application/json", status: 401 },
+    { label: "revoke without a password", method: "POST", pathname: "/api/approvals/revoke", password: false, contentType: "application/json", status: 401 },
+    { label: "approve with a form content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+    { label: "revoke with a form content type", method: "POST", pathname: "/api/approvals/revoke", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+    { label: "approve with no content type", method: "POST", pathname: "/api/approvals/approve", password: true, contentType: "", status: 415 },
+    { label: "ask for a request without a password", method: "POST", pathname: "/api/approvals/request", password: false, contentType: "application/json", status: 401 },
+    { label: "ask for a request with a form content type", method: "POST", pathname: "/api/approvals/request", password: true, contentType: "application/x-www-form-urlencoded", status: 415 },
+  ])("rejects $label with $status", async ({ method, pathname, password, contentType, status }) => {
+    const server = createAppServer({ password: "secret" } as unknown as Config, {} as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const authorization = password ? `Authorization: Basic ${Buffer.from("user:secret").toString("base64")}\r\n` : "";
+      const type = contentType === "" ? "" : `Content-Type: ${contentType}\r\n`;
+      const raw = `${method} ${pathname} HTTP/1.1\r\nHost: localhost\r\n${authorization}${type}Content-Length: 0\r\nConnection: close\r\n\r\n`;
+      const response = await sendRawRequest(server, raw);
+      expect(response.startsWith(`HTTP/1.1 ${status} `)).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
 });
 
 describe("createAppServer request URL parsing", () => {

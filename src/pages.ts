@@ -10,7 +10,14 @@ import { CSP_HEADER_VALUE } from "./csp.js";
 // copy would be ignored at best and could desynchronise the response at worst.
 // Trailer is included because Node accepts the name and only fails when the
 // response turns out not to use chunked encoding.
-const RESERVED_PAGE_HEADERS = new Set(["content-type", "content-length", "transfer-encoding", "trailer", "connection", "set-cookie"]);
+// Service-Worker-Allowed is refused because it widens the scope of a service
+// worker. A worker whose script is served from /pages/<path> can, without this
+// header, control only paths under its own directory, so never /approvals, where
+// the secret of a notification link is in the address. The server refuses to
+// serve a page as a worker script at all (the Service-Worker request header),
+// but that check can be bypassed through the HTTP cache, which is why the scope
+// is the limit that holds.
+const RESERVED_PAGE_HEADERS = new Set(["content-type", "content-length", "transfer-encoding", "trailer", "connection", "set-cookie", "service-worker-allowed"]);
 
 // Returns a message when Node would reject this name or value, or null when it accepts both.
 function invalidHeaderEntry(name: string, value: string): string | null {
@@ -27,7 +34,7 @@ function invalidHeaderEntry(name: string, value: string): string | null {
 export function validatePageHeaders(headers: Record<string, string>): string | null {
   for (const [name, value] of Object.entries(headers)) {
     if (RESERVED_PAGE_HEADERS.has(name.toLowerCase())) {
-      return `Error: the '${name}' header cannot be set on a page. Set the mimetype for Content-Type; the server manages Content-Length, Transfer-Encoding, Trailer, Connection, and Set-Cookie itself.`;
+      return `Error: the '${name}' header cannot be set on a page. Set the mimetype for Content-Type; the server manages Content-Length, Transfer-Encoding, Trailer, Connection, and Set-Cookie itself, and a page cannot set the scope of a service worker.`;
     }
     const message = invalidHeaderEntry(name, value);
     if (message !== null) {
@@ -63,7 +70,7 @@ The queries parameter maps query names to SQL strings (SELECT/WITH only). Use $p
 
 The mutations parameter maps mutation names to SQL strings (any statement, but a single statement per name). Use $param:name placeholders for parameters the client supplies in a JSON body. Page JS runs them via POST /api/pages/<path>/mutations/<name> with a JSON object body whose top-level keys supply the $param:name values. The response is {"rowCount": n, "rows": [...]}. Missing keys return 400. Mutation endpoints ALWAYS require authentication, even for public pages, so they are safe for writes. Unlike queries, mutations are not run in a read-only transaction and may modify data.
 
-Custom headers: the headers parameter maps header names to string values and is served with the page on GET /pages/<path>, and nowhere else. Omit it on an update to keep the page's current headers; pass {} to clear them. Content-Type (set the mimetype instead), Content-Length, Transfer-Encoding, Trailer, Connection, and Set-Cookie are refused.
+Custom headers: the headers parameter maps header names to string values and is served with the page on GET /pages/<path>, and nowhere else. Omit it on an update to keep the page's current headers; pass {} to clear them. Content-Type (set the mimetype instead), Content-Length, Transfer-Encoding, Trailer, Connection, Set-Cookie, and Service-Worker-Allowed are refused.
 
 Content-Security-Policy: every response carries this default policy:
 

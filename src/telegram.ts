@@ -2,6 +2,7 @@ import { Marked, type RendererObject, type Tokens } from "marked";
 import type { TelegramConfig } from "./config.js";
 import { isInAllowlist, recordRejectedSender } from "./allowlist.js";
 import { enqueueMessage, type Participant } from "./queue.js";
+import { handleTelegramApprovalCallback } from "./telegram-approval.js";
 import { saveAttachment, type FileAttachment } from "./uploads.js";
 import { log } from "./log.js";
 
@@ -56,6 +57,8 @@ export interface TelegramBotInfo {
 interface TelegramUpdate {
   update_id?: number;
   message?: TelegramMessage;
+  // A tap on a button of a message the bot sent, such as an approval message.
+  callback_query?: unknown;
 }
 
 interface GetUpdatesResponse {
@@ -378,7 +381,7 @@ export async function runTelegramPollingLoop(
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             timeout: TELEGRAM_POLL_TIMEOUT_SECONDS,
-            allowed_updates: ["message"],
+            allowed_updates: ["message", "callback_query"],
             ...(offset !== undefined ? { offset } : {}),
           }),
           signal: AbortSignal.timeout(TELEGRAM_POLL_ABORT_MILLISECONDS),
@@ -520,6 +523,13 @@ export async function handleTelegramUpdate(
   }
 
   const update = body as TelegramUpdate;
+
+  // A callback is never a message: it is answered on Telegram, and it reaches
+  // the agent only through approve() when the owner tapped an approval button.
+  if (update.callback_query !== undefined) {
+    await handleTelegramApprovalCallback(update.callback_query, config.botToken);
+    return;
+  }
 
   if (update.message === undefined) {
     log.debug("[stavrobot] Telegram update has no message, ignoring.");

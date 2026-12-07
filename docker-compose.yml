@@ -38,6 +38,7 @@ services:
       STAVROBOT_LOG_LEVEL: ${STAVROBOT_LOG_LEVEL:-info}
       CONFIG_PATH: /app/config/config.toml
       ALLOWLIST_PATH: /app/data/allowlist.json
+      APPROVALS_PATH: /app/data/approvals.json
     restart: unless-stopped
     volumes:
       - ./data/main:/app/config

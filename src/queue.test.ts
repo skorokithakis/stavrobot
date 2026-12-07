@@ -6,6 +6,7 @@ import { AuthError, invalidateCredentials } from "./auth.js";
 import { AbortError, TurnProgressPersistedError } from "./errors.js";
 import type { RoutingResult } from "./queue.js";
 import { parseProviderErrorMessage } from "./queue.js";
+import { chooseOwnerChannel } from "./owner-channel.js";
 
 // Mock the modules that processQueue depends on so tests don't need real infrastructure.
 vi.mock("./auth.js", () => ({
@@ -549,6 +550,34 @@ describe("message routing", () => {
     expect(result).toBe("");
     expect(mockHandlePrompt).not.toHaveBeenCalled();
   });
+
+  // The recorded channel is module state, so the test first sets it to a known
+  // value and then checks that nothing else moves it. Owner identities here are
+  // "owner:<channel>".
+  it("records the channel of the owner's direct messages as they enter the queue, and nothing else", async () => {
+    mockIsOwnerIdentity.mockImplementation((service: string, identifier: string) => identifier === `owner:${service}`);
+    const config = {
+      publicHostname: "http://localhost",
+      owner: { name: "Owner", telegram: "owner:telegram", signal: "owner:signal" },
+      telegram: { botToken: "token" },
+      signal: { account: "+15550000001" },
+    } as unknown as Config;
+
+    await enqueueMessage("hello", "signal", "owner:signal");
+    expect(chooseOwnerChannel(config)).toEqual({ channel: "signal", recipient: "owner:signal" });
+
+    for (const [source, sender] of [
+      ["telegram", "-100123456"],
+      ["telegram", "someone else"],
+      [undefined, undefined],
+    ] as const) {
+      await enqueueMessage("hello", source, sender);
+      expect(chooseOwnerChannel(config)).toEqual({ channel: "signal", recipient: "owner:signal" });
+    }
+
+    await enqueueMessage("hello", "telegram", "owner:telegram");
+    expect(chooseOwnerChannel(config)).toEqual({ channel: "telegram", recipient: "owner:telegram" });
+  });
 });
 
 describe("typing indicator", () => {
@@ -771,6 +800,33 @@ describe("steering", () => {
     // The original prompt should still complete normally.
     await promptPromise;
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
+  });
+
+  // The owner who answers a notification quotes it, and the quote holds the link
+  // with the secret of the request. The steering path formats the text itself and
+  // the queue path hands it to handlePrompt later, so both must get the redacted text.
+  it("takes the secret of an approval link out of a quoted notification, on the steering path and on the queue path", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    const secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const quoted = `[In reply to Stavrobot: "Approval needed\ncommand: rm -rf data\n\nApprove: https://robot.example/approvals#${secret}"]\nGo ahead.`;
+    const redacted = `[In reply to Stavrobot: "Approval needed\ncommand: rm -rf data\n\nApprove: https://robot.example/approvals#[removed]"]\nGo ahead.`;
+    mockHandlePrompt.mockImplementationOnce(() => new Promise<string>((resolve) => {
+      setTimeout(() => resolve("done"), 10);
+    }));
+    const promptPromise = enqueueMessage("first message", "signal", "+1234567890");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const steerResult = await enqueueMessage(quoted, "signal", "+1234567890");
+    expect(steerResult).toBe("Message received, steering the current request.");
+    expect(mockSteer.mock.calls[0][0].content[0].text).toBe(`[signal] ${redacted}`);
+    await promptPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    mockHandlePrompt.mockClear();
+
+    // With no turn running, the same answer takes the queue path, which hands the text to handlePrompt.
+    await enqueueMessage(quoted, "signal", "+1234567890");
+    expect(mockSteer).toHaveBeenCalledOnce();
+    expect(mockHandlePrompt.mock.calls[0][2]).toBe(redacted);
   });
 
   it("steers the running agent when the owner sends a CLI message (no source) while processing", async () => {

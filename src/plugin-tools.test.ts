@@ -545,16 +545,20 @@ describe("createManagePluginsTool", () => {
       },
       {
         description: "appends warnings when present",
-        body: JSON.stringify({ message: "Plugin 'myplugin' installed successfully.", warnings: ["Could not connect"] }),
+        body: JSON.stringify({ name: "myplugin", message: "Plugin 'myplugin' installed successfully.", warnings: ["Could not connect"] }),
         expected: "Plugin 'myplugin' installed successfully.\n\nWarnings:\nCould not connect",
       },
       {
         description: "does not append empty warnings",
-        body: JSON.stringify({ message: "Plugin 'myplugin' installed successfully.", warnings: [] }),
+        body: JSON.stringify({ name: "myplugin", message: "Plugin 'myplugin' installed successfully.", warnings: [] }),
         expected: "Plugin 'myplugin' installed successfully.",
       },
+      // A 200 answer to an install is read as JSON to find the name of the
+      // installed plugin, so an answer that is not JSON is only answered by a
+      // failed request.
       {
         description: "falls back to raw text when the response is not valid JSON",
+        status: 502,
         body: "not json",
         expected: "not json",
       },
@@ -563,8 +567,8 @@ describe("createManagePluginsTool", () => {
         body: JSON.stringify({ name: "myplugin" }),
         expected: "name: myplugin",
       },
-    ])("$description", async ({ body, expected }) => {
-      mockFetch(200, body);
+    ])("$description", async ({ status, body, expected }) => {
+      mockFetch(status ?? 200, body);
       const result = await tool.execute("call-1", { action: "install", url: "https://example.com/plugin.git" });
       expect(asText(result.content[0])).toBe(expected);
     });

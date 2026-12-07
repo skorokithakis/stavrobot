@@ -381,6 +381,10 @@ def make_send_handler(
                 self.send_error_response(400, "attachmentFilename must be a string")
                 return
 
+            if not isinstance(body.get("plainText", False), bool):
+                self.send_error_response(400, "plainText must be a boolean")
+                return
+
             try:
                 if attachment_b64 is not None:
                     try:
@@ -403,8 +407,17 @@ def make_send_handler(
                         except OSError as error:
                             log(f"Warning: failed to delete temp directory {temp_dir}: {error}")
                 else:
-                    plain_text, text_styles = convert_markdown(message_text)
-                    send_result = send_signal_message(recipient, plain_text, request_counter.next(), text_styles)
+                    # Agent replies are written in Markdown and Signal shows plain
+                    # text, so they are converted by default. A message that must
+                    # arrive exactly as sent (one that shows values an agent was
+                    # given, for example) asks with "plainText": true to skip the
+                    # conversion, which would drop its markup characters and
+                    # could restyle its content.
+                    if body.get("plainText"):
+                        send_result = send_signal_message(recipient, message_text, request_counter.next())
+                    else:
+                        plain_text, text_styles = convert_markdown(message_text)
+                        send_result = send_signal_message(recipient, plain_text, request_counter.next(), text_styles)
             except (OSError, RuntimeError, json.JSONDecodeError) as error:
                 log(f"Error in /send handler: {error}")
                 self.send_error_response(500, str(error))

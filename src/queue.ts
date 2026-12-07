@@ -14,6 +14,8 @@ import { log } from "./log.js";
 import { getChannel, toChannelName } from "./channels.js";
 import { shouldForwardSubagentFinalText } from "./subagent-report.js";
 import { startTypingIndicator } from "./typing.js";
+import { recordOwnerChannel } from "./owner-channel.js";
+import { redactApprovalLinks } from "./approval-link.js";
 
 export { NOTHING_TO_REPORT } from "./subagent-report.js";
 
@@ -438,6 +440,17 @@ export function enqueueMessage(
   senderLabel?: string,
   addressedToBot?: boolean,
 ): Promise<string> {
+  // Recorded before the /stop and steering paths, which return without queueing
+  // anything, so every message from the owner counts, whatever it says.
+  recordOwnerChannel(source, sender);
+
+  // The secret of an approval link must never travel towards the agent, so it is
+  // taken out here, before the text is steered into a running turn or queued.
+  // Both paths take this one text.
+  if (message !== undefined) {
+    message = redactApprovalLinks(message);
+  }
+
   const isStopText = message !== undefined && message.trim().toLowerCase() === "/stop";
   // Agent-to-agent messages are data, not owner commands, so a subagent that
   // happens to reply "/stop" must be delivered literally instead of aborting.

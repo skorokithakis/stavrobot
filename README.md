@@ -412,6 +412,32 @@ These proxy to the plugin runner. Bodies are JSON.
   identities from `[owner]` are always added back if omitted. Returns the saved
   allowlist.
 
+### Approvals
+
+These require auth.
+
+- `GET /api/approvals`: returns `{ "pending", "grants" }`. `pending` lists the calls
+  that wait for your approval, each with `id`, `plugin`, `tool`, `parameters`,
+  `agentName`, and `createdAt`. Each entry of `parameters` has `name`, `value` (the
+  whole value, with zero-width and bidirectional characters written out) and
+  `escaped` (the same value on one line, as the notification shows it). `grants` lists
+  the approvals you have given, each with `id`, `plugin`, `tool`, `duration`, and
+  `expiresAt` (null for `always`).
+- `POST /api/approvals/request`: body `{ "secret": "<secret from the approval message>" }`.
+  Returns the one waiting call that the secret belongs to, in the form of `pending`
+  above, with its `id`. `404` if no waiting call has that secret, which is also the
+  answer after the call was approved. The secret is the part of the approval link
+  after `#`. It is sent only in this body, and never in a query string or a path.
+- `POST /api/approvals/approve`: body
+  `{ "secret": "<secret from the approval message>", "duration": "once" | "hour" | "day" | "always" }`.
+  Approves the waiting call that the secret belongs to, for that duration. A request
+  `id` is not accepted: the `pending` list is readable by any page on this origin,
+  so only the secret proves that the request comes from the owner. `404` if no
+  waiting call has that secret. No approval is given in that case.
+- `POST /api/approvals/revoke`: body `{ "id": "<grant id>" }`. Takes back an
+  approval. `404` if no approval has that ID. Revoking needs no secret, because it
+  only takes an approval away.
+
 ### Login and Signal captcha
 
 - `GET /login/events`: server-sent events stream that drives the OAuth login flow started
@@ -425,7 +451,8 @@ These proxy to the plugin runner. Bodies are JSON.
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
-`/settings/plugins`, `/settings/allowlist`, and `/signal/captcha` serve the HTML pages that
+`/settings/plugins`, `/settings/allowlist`, `/approvals` (reached from the Settings
+screen), and `/signal/captcha` serve the HTML pages that
 use the endpoints above. `/plugins` redirects to `/settings/plugins`. The web chat on the
 overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
 10 MB limit per file and an 18 MB limit per message.
@@ -581,6 +608,71 @@ YAML front matter with `title`, `description`, `version`, and an optional `autho
 followed by the plain-language instructions in the body. See
 [SKILL-AUTHORING.md](misc/SKILL-AUTHORING.md) for the full authoring guide. Submit a PR
 against the `pages` branch.
+
+## Approvals
+
+A plugin can mark a tool as one that needs your approval. The bot can then call that
+tool only after you approve the call. The sysadmin plugin does this for `run_command`,
+so no command runs on a server until you allow it.
+
+A tool can ask for approval on every call, or on each value of one parameter. For
+`run_command` that parameter is the server, so you approve each server separately.
+
+When the bot wants to call such a tool, it sends you a message with the agent's name,
+the plugin and tool, the parameters of the call, and a link to the call on
+`/approvals`. The link ends with a secret that belongs to that one waiting call. Each
+parameter value is shown in its escaped form: it is written as JSON on one line, with
+line breaks, control characters and invisible or bidirectional characters written out
+(such as `\n` or `\u202e`), so a value cannot hide a second line or reverse part of
+the text. A value is cut at 500 characters in the message. The message
+goes to the channel you last wrote to the bot on, among Telegram, Signal, WhatsApp, and
+email. After a restart, until you have written once, it goes to the first of those that
+is set up. The waiting call is also on the `/approvals` page, which you reach from
+`/settings`. That page lists the waiting calls with every parameter value in full,
+also in the escaped form of the message, but it has no approve buttons. The bot ends
+its turn and tells the person who asked that it waits for your approval. Nothing runs
+while you decide.
+
+You can approve in two ways:
+
+- **On Telegram:** the message has four buttons, one per duration. Tap one, and the
+  message shows what you approved. The buttons are only there when the message shows
+  the whole call. When a call is too long to show in full, the message says so and has
+  no buttons; open the link in the message to see the whole call and approve it there.
+- **On any channel:** open the link in the message. It takes you to `/approvals` and
+  shows that one call with four buttons, one per duration. Pick one.
+
+The link in the message is the only way to approve on the web, and each link works
+for one waiting call only. The bot can publish pages on the same address as the web
+interface, and a page could act under your login. The secret in the link is the one
+thing such a page cannot read, so an approval needs it. If the bot cannot reach you
+on any channel, you can see the waiting calls on `/approvals`, but you cannot approve
+them there.
+
+Once you approve, the page says that the request is no longer waiting.
+
+You choose how long an approval lasts:
+
+- **This time:** allows only the call shown. It expires after 10 minutes.
+- **1 hour**, **1 day**, or **Always:** allows every later call of the tool, or every
+  later call with the same value as the call shown (the same server, for `run_command`),
+  until the approval expires.
+
+Once you approve, the bot gets a message that asks it to make the same call again.
+
+To see the calls that wait and the approvals you have given, open `/approvals` from
+`/settings`. To take back an approval, press **Revoke** next to it there. The next
+call then waits for a new approval. Approvals are stored in `data/approvals.json`. A
+waiting call is forgotten when the bot restarts; the bot asks again the next time it
+tries the call. When you remove a plugin, or install one under a name that was used
+before, the approvals of that plugin name are deleted, and so are its waiting calls.
+The plugin then asks for your approval again.
+
+A tool that needs approval cannot have a `file` parameter yet. A call of such a tool is
+refused with an error that says so.
+
+Approvals protect the tools of plugins you installed from a git URL. A plugin that the
+bot wrote or changed itself can drop the approval, because the bot edits those plugins.
 
 ## How to make your own plugin
 
