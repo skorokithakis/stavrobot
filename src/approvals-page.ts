@@ -242,8 +242,21 @@ const APPROVALS_PAGE_SCRIPT = `<script>
     return row;
   }
 
+  // The call the link opened is shown above with its buttons, so it is left out
+  // of the list, where it would only show a second time without them.
+  function listedPending() {
+    if (state.linked !== "found") { return state.pending; }
+    return state.pending.filter(function (request) { return request.id !== state.linkedRequest.id; });
+  }
+  function signature() {
+    var listed = listedPending();
+    // The linked state is part of it because it decides which empty message shows.
+    return String(state.linked === "found") + JSON.stringify(listed) + JSON.stringify(state.grants) + JSON.stringify(listed.map(formatAgo));
+  }
+
   function render() {
-    pendingCount.textContent = String(state.pending.length);
+    var listed = listedPending();
+    pendingCount.textContent = String(listed.length);
     grantCount.textContent = String(state.grants.length);
 
     if (!state.loaded) {
@@ -254,15 +267,17 @@ const APPROVALS_PAGE_SCRIPT = `<script>
       grantList.replaceChildren();
       return;
     }
-    drawn = JSON.stringify(state.pending) + JSON.stringify(state.grants) + JSON.stringify(state.pending.map(formatAgo));
+    drawn = signature();
     drawnAt = Date.now();
 
     var pendingNodes = [];
-    if (state.pending.length === 0) {
+    if (listed.length === 0 && state.linked === "found") {
+      pendingNodes.push(stateBlock("Nothing else is waiting", "Other calls that need your approval show up here."));
+    } else if (listed.length === 0) {
       pendingNodes.push(stateBlock("Nothing is waiting", "When an agent calls a tool that needs your approval, the call shows up here."));
     }
-    for (var i = 0; i < state.pending.length; i++) {
-      pendingNodes.push(pendingBlock(state.pending[i], false));
+    for (var i = 0; i < listed.length; i++) {
+      pendingNodes.push(pendingBlock(listed[i], false));
     }
     pendingList.replaceChildren.apply(pendingList, pendingNodes);
 
@@ -296,7 +311,7 @@ const APPROVALS_PAGE_SCRIPT = `<script>
   // Returns true when the lists would look different from the ones on screen.
   function needsRender() {
     if (!state.loaded) { return true; }
-    if (JSON.stringify(state.pending) + JSON.stringify(state.grants) + JSON.stringify(state.pending.map(formatAgo)) !== drawn) { return true; }
+    if (signature() !== drawn) { return true; }
     return Date.now() - drawnAt > MAX_AGE_MS;
   }
 
@@ -371,7 +386,12 @@ const APPROVALS_PAGE_SCRIPT = `<script>
       }
     }, function () {
       state.linked = "error";
-    }).then(renderLinked);
+    }).then(function () {
+      // The list leaves out the linked call, so it is redrawn only when the
+      // answer changes what it shows. The age check stays with the list poll, so
+      // the grant buttons are not rebuilt twice in one round.
+      if (state.loaded && signature() !== drawn) { render(); } else { renderLinked(); }
+    });
   }
 
   function load() {
