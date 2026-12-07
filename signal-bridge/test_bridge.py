@@ -32,7 +32,7 @@ OTHER_UUID = "00000000-0000-0000-0000-000000000002"
 class FakeResponse:
     """Minimal stand-in for an http.client response."""
 
-    def __init__(self, status: int = 200, body: bytes = b'{"result": {}}') -> None:
+    def __init__(self, status: int = 200, body: bytes = b'{"result": {"timestamp": 1700000000000}}') -> None:
         """Store the canned status and body."""
         self.status = status
         self._body = body
@@ -375,6 +375,221 @@ class ProcessSignalEventTests(unittest.TestCase):
         self.assertFalse(any("unique agent response" in line for line in logged_lines))
 
 
+class ApprovalReactionTests(unittest.TestCase):
+    """A reaction approves a request only when every check on it holds."""
+
+    # The timestamp signal-cli reported for the approval message.
+    SENT_TIMESTAMP = 1700000000000
+    SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    class AppConnection(FakeHTTPConnection):
+        """Answers the app with a chosen status and signal-cli with success."""
+
+        app_status = 200
+
+        def getresponse(self) -> FakeResponse:
+            if self.host == "app":
+                return FakeResponse(status=self.app_status, body=b'{"approved": true}')
+            return FakeResponse(body=b'{"result": {}}')
+
+    def setUp(self) -> None:
+        """Forget every approval message of an earlier test, then note one."""
+        bridge._approval_messages.clear()
+        bridge.remember_approval_message(self.SENT_TIMESTAMP, PHONE_NUMBER, self.SECRET)
+
+    def react(self, app_status: int = 200, **overrides: object) -> tuple[bool, list[FakeHTTPConnection]]:
+        """Deliver the owner's reaction with the given overrides, and return whether it was a reaction and the connections made."""
+        data_message: dict = {
+            "reaction": {
+                "emoji": "👍",
+                "targetAuthorNumber": BOT_ACCOUNT,
+                "targetAuthorUuid": BOT_UUID,
+                "targetSentTimestamp": self.SENT_TIMESTAMP,
+                "isRemove": False,
+            },
+        }
+        data_message.update(overrides.pop("data_message", {}))
+        reaction = {**data_message["reaction"], **overrides.pop("reaction", {})}
+        data_message["reaction"] = reaction
+        event = {
+            "account": BOT_ACCOUNT,
+            "envelope": {
+                "sourceNumber": PHONE_NUMBER,
+                "sourceUuid": UUID,
+                "dataMessage": data_message,
+            },
+        }
+        for key in ("sourceNumber", "sourceUuid"):
+            if key in overrides:
+                event["envelope"][key] = overrides.pop(key)
+        self.assertEqual(overrides, {}, "unknown override")
+        connection_class = type("Connection", (self.AppConnection,), {"app_status": app_status})
+        FakeHTTPConnection.instances = []
+        with patch.object(bridge, "send_agent_request") as send, patch("http.client.HTTPConnection", connection_class):
+            handled = bridge.handle_approval_reaction(event, data_message, event["envelope"]["sourceNumber"], event["envelope"]["sourceUuid"], bridge.RequestCounter())
+        # A reaction never reaches the agent, whatever it did.
+        send.assert_not_called()
+        return handled, FakeHTTPConnection.instances
+
+    def app_requests(self, instances: list[FakeHTTPConnection]) -> list[dict]:
+        """Return the requests made to the app."""
+        return [request for connection in instances if connection.host == "app" for request in connection.requests]
+
+    def reaction_params(self, instances: list[FakeHTTPConnection]) -> dict | None:
+        """Return the params of the one sendReaction call, or None when there was none."""
+        payloads = [json.loads(request["body"]) for connection in instances if connection.host == "localhost" for request in connection.requests]
+        return payloads[0]["params"] if payloads else None
+
+    def assert_not_approved(self, instances: list[FakeHTTPConnection]) -> None:
+        """Check that nothing was posted to the app and the entry is kept for another try."""
+        self.assertEqual(self.app_requests(instances), [])
+        self.assertIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+        self.assertIsNone(self.reaction_params(instances))
+
+    def test_reaction_in_a_group_is_ignored(self) -> None:
+        handled, instances = self.react(data_message={"groupInfo": {"groupId": GROUP_ID}})
+        self.assertTrue(handled)
+        self.assert_not_approved(instances)
+
+    def test_reaction_from_another_sender_is_ignored(self) -> None:
+        # The reaction targets the approval message, so only the sender is wrong.
+        for overrides in [{"sourceNumber": OTHER_PHONE_NUMBER, "sourceUuid": OTHER_UUID}, {"sourceNumber": None, "sourceUuid": OTHER_UUID}, {"sourceNumber": "", "sourceUuid": None}]:
+            with self.subTest(overrides):
+                handled, instances = self.react(**overrides)
+                self.assertTrue(handled)
+                self.assert_not_approved(instances)
+
+    def test_reaction_to_another_message_is_ignored(self) -> None:
+        handled, instances = self.react(reaction={"targetSentTimestamp": self.SENT_TIMESTAMP + 1})
+        self.assertTrue(handled)
+        self.assert_not_approved(instances)
+
+    def test_reaction_to_someone_elses_message_is_ignored(self) -> None:
+        handled, instances = self.react(reaction={"targetAuthorNumber": OTHER_PHONE_NUMBER, "targetAuthorUuid": OTHER_UUID})
+        self.assertTrue(handled)
+        self.assert_not_approved(instances)
+
+    def test_removed_reaction_is_ignored(self) -> None:
+        handled, instances = self.react(reaction={"isRemove": True})
+        self.assertTrue(handled)
+        self.assert_not_approved(instances)
+
+    def test_reaction_with_an_unknown_emoji_is_ignored(self) -> None:
+        for emoji in ["👎", "", "\N{THUMBS UP SIGN}\N{COMBINING ENCLOSING KEYCAP}", "\N{THUMBS UP SIGN}x"]:
+            with self.subTest(emoji):
+                handled, instances = self.react(reaction={"emoji": emoji})
+                self.assertTrue(handled)
+                self.assert_not_approved(instances)
+
+    def test_message_without_a_reaction_is_not_one(self) -> None:
+        event = {"account": BOT_ACCOUNT, "envelope": {"sourceNumber": PHONE_NUMBER, "sourceUuid": UUID, "dataMessage": {"message": "hi"}}}
+        self.assertFalse(bridge.handle_approval_reaction(event, event["envelope"]["dataMessage"], PHONE_NUMBER, UUID, bridge.RequestCounter()))
+
+    def test_reaction_from_the_owner_approves_with_the_secret_and_shows_it(self) -> None:
+        # Each emoji maps to one duration, and a variation selector does not change that.
+        cases = [
+            ("👍", "once"),
+            ("👍\ufe0f", "once"),
+            ("🕐", "hour"),
+            ("📅\ufe0f", "day"),
+            ("\N{CLOCK FACE ONE OCLOCK}\N{VARIATION SELECTOR-16}", "hour"),
+        ]
+        for emoji, duration in cases:
+            for recipient, sender in [(PHONE_NUMBER, {"sourceNumber": PHONE_NUMBER, "sourceUuid": UUID}), (UUID, {"sourceUuid": UUID, "sourceNumber": None})]:
+                with self.subTest(emoji=emoji, recipient=recipient):
+                    self.setUp()
+                    bridge._approval_messages.clear()
+                    bridge.remember_approval_message(self.SENT_TIMESTAMP, recipient, self.SECRET)
+                    bridge._password = "pw"
+                    handled, instances = self.react(reaction={"emoji": emoji}, **sender)
+                    self.assertTrue(handled)
+                    request = self.app_requests(instances)[0]
+                self.assertEqual((request["method"], request["path"]), ("POST", "/api/approvals/approve"))
+                self.assertEqual(json.loads(request["body"]), {"secret": self.SECRET, "duration": duration})
+                self.assertEqual(request["headers"]["Content-Type"], "application/json")
+                self.assertEqual(request["headers"]["Authorization"], f"Basic {base64.b64encode(b':pw').decode()}")
+
+                # The bot marks the request message, addressed the way the owner was.
+                self.assertEqual(self.reaction_params(instances), {"emoji": "✅", "targetAuthor": BOT_ACCOUNT, "targetTimestamp": self.SENT_TIMESTAMP, "recipient": [recipient]})
+                self.assertNotIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+
+    def test_reaction_to_a_request_that_no_longer_waits_is_answered_with_a_cross(self) -> None:
+        handled, instances = self.react(app_status=404)
+        self.assertTrue(handled)
+        self.assertEqual(len(self.app_requests(instances)), 1)
+        self.assertEqual(self.reaction_params(instances)["emoji"], "❌")
+        self.assertNotIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+
+    def test_reaction_is_kept_when_the_app_cannot_say_whether_it_approved(self) -> None:
+        for status in [500, 401]:
+            with self.subTest(status):
+                self.setUp()
+                handled, instances = self.react(app_status=status)
+                self.assertTrue(handled)
+                self.assertEqual(len(self.app_requests(instances)), 1)
+                self.assertIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+                self.assertIsNone(self.reaction_params(instances))
+
+    def test_reaction_that_also_carries_text_never_reaches_the_agent(self) -> None:
+        event = {
+            "account": BOT_ACCOUNT,
+            "envelope": {
+                "sourceNumber": PHONE_NUMBER,
+                "sourceUuid": UUID,
+                "sourceName": "Alice",
+                "dataMessage": {
+                    "message": "hi",
+                    "reaction": {
+                        "emoji": "👍",
+                        "targetAuthorNumber": BOT_ACCOUNT,
+                        "targetSentTimestamp": self.SENT_TIMESTAMP,
+                        "isRemove": False,
+                    },
+                },
+            },
+        }
+        bridge._password = "pw"
+        with patch.object(bridge, "send_agent_request") as send, patch("http.client.HTTPConnection", self.AppConnection):
+            FakeHTTPConnection.instances = []
+            bridge.process_signal_event(event, bridge.RequestCounter())
+        send.assert_not_called()
+        self.assertEqual(self.reaction_params(FakeHTTPConnection.instances)["emoji"], "✅")
+
+    def test_entry_evicted_while_the_app_answers_is_handled(self) -> None:
+        class EvictingConnection(self.AppConnection):
+            """A connection that fills the map with newer messages while the approve request is in flight."""
+
+            def getresponse(self) -> FakeResponse:
+                if self.host == "app":
+                    for index in range(bridge._APPROVAL_MESSAGES_MAX + 10):
+                        bridge.remember_approval_message(ApprovalReactionTests.SENT_TIMESTAMP + index + 1, OTHER_PHONE_NUMBER, "other")
+                return super().getresponse()
+
+        with patch("http.client.HTTPConnection", EvictingConnection):
+            FakeHTTPConnection.instances = []
+            event = {
+                "account": BOT_ACCOUNT,
+                "envelope": {
+                    "sourceNumber": PHONE_NUMBER,
+                    "sourceUuid": UUID,
+                    "dataMessage": {"reaction": {"emoji": "👍", "targetAuthorNumber": BOT_ACCOUNT, "targetSentTimestamp": self.SENT_TIMESTAMP, "isRemove": False}},
+                },
+            }
+            handled = bridge.handle_approval_reaction(event, event["envelope"]["dataMessage"], PHONE_NUMBER, UUID, bridge.RequestCounter())
+        self.assertTrue(handled)
+        self.assertEqual(len(self.app_requests(FakeHTTPConnection.instances)), 1)
+        # The outcome is still shown, and removing the already-evicted entry raised nothing.
+        self.assertEqual(self.reaction_params(FakeHTTPConnection.instances)["emoji"], "✅")
+        self.assertNotIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+
+    def test_approval_messages_are_bounded(self) -> None:
+        for index in range(bridge._APPROVAL_MESSAGES_MAX + 10):
+            bridge.remember_approval_message(self.SENT_TIMESTAMP + index, PHONE_NUMBER, self.SECRET)
+        self.assertEqual(len(bridge._approval_messages), bridge._APPROVAL_MESSAGES_MAX)
+        self.assertNotIn(self.SENT_TIMESTAMP, bridge._approval_messages)
+        self.assertIn(self.SENT_TIMESTAMP + bridge._APPROVAL_MESSAGES_MAX + 9, bridge._approval_messages)
+
+
 class QuoteFormattingTests(unittest.TestCase):
     """format_quote_line flattens whitespace, names an unknown author, and truncates."""
 
@@ -429,7 +644,8 @@ class RecipientParamTests(unittest.TestCase):
         with patch("http.client.HTTPConnection", FakeHTTPConnection):
             result = bridge.send_signal_message(PHONE_NUMBER, "hello", 1)
 
-        self.assertEqual(result, "ok")
+        # The timestamp of the sent message is what a reaction to it refers to.
+        self.assertEqual(result, 1700000000000)
         params = self._last_send_params()
         self.assertEqual(params["recipient"], [PHONE_NUMBER])
         self.assertNotIn("groupId", params)
@@ -438,7 +654,7 @@ class RecipientParamTests(unittest.TestCase):
         with patch("http.client.HTTPConnection", FakeHTTPConnection):
             result = bridge.send_signal_message(GROUP_ID, "hello", 1)
 
-        self.assertEqual(result, "ok")
+        self.assertEqual(result, 1700000000000)
         params = self._last_send_params()
         self.assertEqual(params["groupId"], GROUP_ID)
         self.assertNotIn("recipient", params)
@@ -497,7 +713,7 @@ class OkConnection(FakeHTTPConnection):
     """A connection whose signal-cli calls all succeed."""
 
     def getresponse(self) -> FakeResponse:
-        return FakeResponse(body=b'{"result": {}}')
+        return FakeResponse()
 
 
 class SendHandlerTests(unittest.TestCase):
@@ -546,6 +762,59 @@ class SendHandlerTests(unittest.TestCase):
         params = json.loads(request["body"])["params"]
         self.assertEqual(params["message"], "a *b* <c>")
         self.assertNotIn("textStyle", params)
+
+    def run_approval_secret_send(self, approval_secret: object) -> tuple[int | None, list[FakeHTTPConnection]]:
+        """Run one plain-text /send request with the given approvalSecret and return the status and the connections made."""
+        FakeHTTPConnection.instances = []
+        raw_body = json.dumps({"recipient": PHONE_NUMBER, "message": "Approval needed", "plainText": True, "approvalSecret": approval_secret}).encode()
+
+        handler = object.__new__(bridge.make_send_handler(bridge.RequestCounter(), "pw"))
+        handler.headers = {"Content-Length": str(len(raw_body))}
+        handler.rfile = io.BytesIO(raw_body)
+        handler.wfile = io.BytesIO()
+        statuses: list[int] = []
+        handler.send_response = lambda status: statuses.append(status)
+        handler.send_header = lambda name, value: None
+        handler.end_headers = lambda: None
+        with patch("http.client.HTTPConnection", OkConnection):
+            handler._handle_send()
+        return (statuses[-1] if statuses else None), FakeHTTPConnection.instances
+
+    def test_an_explicit_null_approval_secret_is_refused(self) -> None:
+        status, instances = self.run_approval_secret_send(None)
+        self.assertEqual(status, 400)
+        # Refused before anything reached signal-cli, so no message was sent.
+        self.assertEqual(instances, [])
+
+    def test_a_non_string_approval_secret_is_refused(self) -> None:
+        for value in [17, [], True]:
+            with self.subTest(value):
+                status, _ = self.run_approval_secret_send(value)
+                self.assertEqual(status, 400)
+
+    def test_a_string_approval_secret_is_kept_with_the_sent_message(self) -> None:
+        bridge._approval_messages.clear()
+        status, instances = self.run_approval_secret_send("0123456789abcdef")
+        self.assertEqual(status, 200)
+        # The timestamp the fake signal-cli reports for the send is 1700000000000.
+        self.assertEqual(bridge._approval_messages, {1700000000000: (PHONE_NUMBER, "0123456789abcdef")})
+
+    def test_a_send_without_an_approval_secret_keeps_nothing(self) -> None:
+        bridge._approval_messages.clear()
+        raw_body = json.dumps({"recipient": PHONE_NUMBER, "message": "hi", "plainText": True}).encode()
+
+        handler = object.__new__(bridge.make_send_handler(bridge.RequestCounter(), "pw"))
+        handler.headers = {"Content-Length": str(len(raw_body))}
+        handler.rfile = io.BytesIO(raw_body)
+        handler.wfile = io.BytesIO()
+        statuses: list[int] = []
+        handler.send_response = lambda status: statuses.append(status)
+        handler.send_header = lambda name, value: None
+        handler.end_headers = lambda: None
+        with patch("http.client.HTTPConnection", OkConnection):
+            handler._handle_send()
+        self.assertEqual(statuses, [200])
+        self.assertEqual(bridge._approval_messages, {})
 
     def test_a_non_boolean_plain_text_is_refused(self) -> None:
         for value in ["true", 1]:

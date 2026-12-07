@@ -655,12 +655,19 @@ also in the escaped form of the message, but it has no approve buttons. The bot 
 its turn and tells the person who asked that it waits for your approval. Nothing runs
 while you decide.
 
-You can approve in two ways:
+You can approve like this:
 
 - **On Telegram:** the message has four buttons, one per duration. Tap one, and the
   message shows what you approved. The buttons are only there when the message shows
   the whole call. When a call is too long to show in full, the message says so and has
   no buttons; open the link in the message to see the whole call and approve it there.
+- **On Signal:** the message names one reaction per duration. React to the message with
+  👍 for **This time**, 🕐 for **1 hour** or 📅 for **1 day**, and the bot marks the
+  message with ✅ once your approval is registered. **Always** cannot be given by a
+  reaction: open the link for it. Like the Telegram buttons, the reactions only work
+  when the message shows the whole call, and not when the message is too long for
+  Signal to send as one text. The reactions stop working after the Signal
+  bridge restarts; open the link instead.
 - **On any channel:** open the link in the message. It takes you to `/approvals` and
   shows that one call with four buttons, one per duration. Pick one.
 

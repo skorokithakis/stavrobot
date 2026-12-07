@@ -32,6 +32,36 @@ _rate_limit_retry_after_seconds: int | None = None
 # Set in main() after reading config. Used by send_agent_request for outbound auth.
 _password: str = ""
 
+# Timestamps of the approval messages the bridge sent for the app, each mapped to
+# the recipient it went to and the secret of the approval request. The secret is
+# what approves the request, so it is handed to the bridge only to be posted back
+# to the app once the owner reacts to exactly that message. The map lives in
+# memory only: after a restart the owner approves through the link instead.
+# The HTTP thread adds entries while the event stream thread reads and removes
+# them. A lock, and not the interpreter lock, guards the map: the eviction of the
+# oldest entry and the insertion that follows are two steps that must not
+# interleave with a removal. No network call is made while the lock is held, so
+# a slow call to signal-cli or the app never holds up the other thread.
+_approval_messages_lock = threading.Lock()
+_approval_messages: dict[int, tuple[str, str]] = {}
+
+# The oldest entries are dropped first, so a message that was sent long ago and
+# never answered cannot keep its secret in memory forever.
+_APPROVAL_MESSAGES_MAX = 100
+
+# The reactions that approve a request, mapped to the duration they grant. Signal
+# clients may send an emoji with or without the variation selector U+FE0F, so
+# the selector is stripped before the lookup and an exact match is required.
+_APPROVAL_REACTION_DURATIONS: dict[str, str] = {
+    "\N{THUMBS UP SIGN}": "once",
+    "\N{CLOCK FACE ONE OCLOCK}": "hour",
+    "\N{CALENDAR}": "day",
+}
+_VARIATION_SELECTOR = "\ufe0f"
+
+_APPROVED_REACTION = "\N{WHITE HEAVY CHECK MARK}"
+_NOT_WAITING_REACTION = "\N{CROSS MARK}"
+
 
 def check_auth(auth_header: str | None, password: str) -> bool:
     """Return True if the Authorization header contains the correct Basic Auth password."""
@@ -142,12 +172,7 @@ def send_agent_request(
     if files is not None:
         payload["files"] = files
     body = json.dumps(payload)
-    auth_token = base64.b64encode(f":{_password}".encode()).decode()
-    headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "Authorization": f"Basic {auth_token}",
-    }
-    connection.request("POST", "/chat", body, headers)
+    connection.request("POST", "/chat", body, app_request_headers())
     response = connection.getresponse()
     response_data = response.read()
     connection.close()
@@ -200,15 +225,194 @@ def recipient_params(recipient: str) -> dict:
     return {"groupId": recipient}
 
 
+def app_request_headers() -> dict[str, str]:
+    """Return the headers of a JSON request to the app, authenticated as the bridge."""
+    auth_token = base64.b64encode(f":{_password}".encode()).decode()
+    return {
+        "Content-Type": "application/json",
+        "Authorization": f"Basic {auth_token}",
+    }
+
+
+def remember_approval_message(timestamp: int, recipient: str, secret: str) -> None:
+    """Keep the recipient and secret of an approval message the bridge just sent."""
+    with _approval_messages_lock:
+        while len(_approval_messages) >= _APPROVAL_MESSAGES_MAX:
+            del _approval_messages[next(iter(_approval_messages))]
+        _approval_messages[timestamp] = (recipient, secret)
+
+
+def take_approval_message(timestamp: int) -> tuple[str, str] | None:
+    """Return and remove the recipient and secret of an approval message, or None when none was sent with that timestamp."""
+    with _approval_messages_lock:
+        return _approval_messages.pop(timestamp, None)
+
+
+def approval_duration(reaction_emoji: object) -> str | None:
+    """Return the duration a reaction emoji grants, or None for any other emoji."""
+    if not isinstance(reaction_emoji, str):
+        return None
+    return _APPROVAL_REACTION_DURATIONS.get(reaction_emoji.replace(_VARIATION_SELECTOR, ""))
+
+
+def send_signal_reaction(
+    recipient: str,
+    emoji: str,
+    target_author: str,
+    target_timestamp: int,
+    request_id: int,
+) -> str:
+    """React to a message via signal-cli JSON-RPC.
+
+    Returns "ok" or "error". The result is best-effort, so a rate-limit failure
+    is reported as a plain error rather than entering the captcha challenge flow.
+    """
+    params: dict = {
+        "emoji": emoji,
+        "targetAuthor": target_author,
+        "targetTimestamp": target_timestamp,
+        **recipient_params(recipient),
+    }
+    connection = http.client.HTTPConnection("localhost", 8080, timeout=10)
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "method": "sendReaction",
+        "params": params,
+        "id": request_id,
+    })
+    headers = {"Content-Type": "application/json"}
+    connection.request("POST", "/api/v1/rpc", body, headers)
+    response = connection.getresponse()
+    response_data = response.read()
+    connection.close()
+
+    if response.status != 200:
+        log(f"Warning: signal-cli sendReaction returned status {response.status}")
+        return "error"
+
+    result = json.loads(response_data)
+    if "error" in result:
+        log(f"Warning: signal-cli sendReaction failed with code {result['error'].get('code')}")
+        return "error"
+
+    return "ok"
+
+
+def approve_from_reaction(
+    recipient: str,
+    secret: str,
+    duration: str,
+    account: str,
+    target_timestamp: int,
+    request_counter: RequestCounter,
+) -> None:
+    """Approve a request on the app's behalf and show the outcome as a reaction.
+
+    The entry is dropped once the app has answered whether the request was still
+    waiting, because the same reaction must not be answered twice. On any
+    other failure the entry stays, so the owner can react again.
+    """
+    log(f"Approval reaction accepted for a message sent to {recipient}, approving as {duration}")
+    connection = http.client.HTTPConnection("app", 3000, timeout=60)
+    body = json.dumps({"secret": secret, "duration": duration})
+    try:
+        connection.request("POST", "/api/approvals/approve", body, app_request_headers())
+        response = connection.getresponse()
+        response_data = response.read()
+        status = response.status
+    finally:
+        connection.close()
+    log(f"Approval reaction: app answered status={status}, body length={len(response_data)}")
+
+    if status not in (200, 404):
+        log(f"Warning: approval reaction not answered as approved or gone (status={status}), the owner can react again")
+        return
+
+    # The entry may already be gone: the bound on the map can evict it while
+    # this request to the app is in flight.
+    take_approval_message(target_timestamp)
+    emoji = _APPROVED_REACTION if status == 200 else _NOT_WAITING_REACTION
+    reaction_result = send_signal_reaction(
+        recipient,
+        emoji,
+        account,
+        target_timestamp,
+        request_counter.next(),
+    )
+    if reaction_result != "ok":
+        log("Warning: could not show the outcome of an approval reaction on Signal")
+
+
+def handle_approval_reaction(
+    event_data: dict,
+    data_message: dict,
+    source_number: object,
+    source_uuid: object,
+    request_counter: RequestCounter,
+) -> bool:
+    """Approve a pending request from the owner's reaction to its notification.
+
+    Returns True when the event was a reaction. A reaction never reaches the
+    agent, whatever it did here.
+    """
+    reaction = data_message.get("reaction")
+    if not isinstance(reaction, dict):
+        return False
+
+    # A reaction in a group is ignored even when the owner sent it, because
+    # the notification is only ever sent to the owner directly.
+    if isinstance(data_message.get("groupInfo"), dict):
+        log("Approval reaction ignored: sent in a group")
+        return True
+
+    account = event_data.get("account")
+    target_sent_timestamp = reaction.get("targetSentTimestamp")
+    emoji = reaction.get("emoji")
+
+    # The author of the reacted message must be the bot itself, so a reaction
+    # to anyone else's message is not an approval.
+    if not isinstance(account, str) or account not in (
+        reaction.get("targetAuthorNumber"),
+        reaction.get("targetAuthorUuid"),
+        reaction.get("targetAuthor"),
+    ):
+        log("Approval reaction ignored: it is not on a message from this account")
+        return True
+    entry = None
+    if isinstance(target_sent_timestamp, int):
+        with _approval_messages_lock:
+            entry = _approval_messages.get(target_sent_timestamp)
+    if entry is None:
+        log("Approval reaction ignored: no approval message was sent with that timestamp")
+        return True
+    recipient, secret = entry
+    if recipient not in (source_number, source_uuid):
+        log("Approval reaction ignored: sent by someone other than the recipient of the approval message")
+        return True
+    if reaction.get("isRemove") is True:
+        log("Approval reaction ignored: it removes a reaction")
+        return True
+    duration = approval_duration(emoji)
+    if duration is None:
+        log("Approval reaction ignored: the emoji approves no duration")
+        return True
+
+    try:
+        approve_from_reaction(recipient, secret, duration, account, target_sent_timestamp, request_counter)
+    except (OSError, RuntimeError, json.JSONDecodeError) as error:
+        log(f"Error handling approval reaction: {error}")
+    return True
+
+
 def send_signal_message(
     recipient: str,
     message_text: str,
     request_id: int,
     text_styles: list[str] | None = None,
-) -> str:
+) -> int | str:
     """Send a message via signal-cli JSON-RPC.
 
-    Returns "ok", "rate_limited", or "error".
+    Returns the timestamp of the sent message, "rate_limited", or "error".
     """
     global _rate_limit_token, _rate_limit_retry_after_seconds
     params: dict = {
@@ -244,7 +448,13 @@ def send_signal_message(
             return "rate_limited"
         return "error"
 
-    return "ok"
+    timestamp = result.get("result", {}).get("timestamp")
+    if not isinstance(timestamp, int):
+        # The message was sent, so the send is still a success; only a reaction
+        # to it cannot be matched to an approval.
+        log("Warning: signal-cli send returned no timestamp")
+        return "ok"
+    return timestamp
 
 
 def send_signal_message_with_attachment(
@@ -385,6 +595,13 @@ def make_send_handler(
                 self.send_error_response(400, "plainText must be a boolean")
                 return
 
+            # The key is checked for presence and not for a value, because an
+            # explicit null is a value of the wrong type like any other.
+            approval_secret = body.get("approvalSecret")
+            if "approvalSecret" in body and not isinstance(approval_secret, str):
+                self.send_error_response(400, "approvalSecret must be a string")
+                return
+
             try:
                 if attachment_b64 is not None:
                     try:
@@ -418,6 +635,13 @@ def make_send_handler(
                     else:
                         plain_text, text_styles = convert_markdown(message_text)
                         send_result = send_signal_message(recipient, plain_text, request_counter.next(), text_styles)
+                    if isinstance(send_result, int):
+                        # The owner approves by reacting to the approval message,
+                        # and signal-cli names a message by the timestamp of its
+                        # send, so that is what the reaction refers to.
+                        if approval_secret is not None:
+                            remember_approval_message(send_result, recipient, approval_secret)
+                        send_result = "ok"
             except (OSError, RuntimeError, json.JSONDecodeError) as error:
                 log(f"Error in /send handler: {error}")
                 self.send_error_response(500, str(error))
@@ -691,6 +915,11 @@ def process_signal_event(
 
     if not data_message:
         log(f"No dataMessage in envelope, skipping (sourceNumber={source_number}, sourceUuid={source_uuid})")
+        return
+
+    # A reaction carries no text, and before this it was dropped below with the
+    # other text-less messages. It is handled on its own and never forwarded.
+    if handle_approval_reaction(event_data, data_message, source_number, source_uuid, request_counter):
         return
 
     message_text: str | None = data_message.get("message")

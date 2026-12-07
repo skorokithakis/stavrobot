@@ -6,13 +6,23 @@ interface SignalSendOptions {
   // as it was sent. Meant for text built from values an agent was given rather
   // than text the agent wrote.
   plainText?: boolean;
+  // The secret of an approval request, sent only with the notification of that
+  // request. The bridge keeps it with the timestamp of the message it sent, so
+  // that it can approve the request when the owner reacts to that message. The
+  // secret must stay out of every log line.
+  approvalSecret?: string;
 }
 
 async function requestSignalSend(recipient: string, message: string, options: SignalSendOptions): Promise<"ok" | "rate_limited"> {
   const response = await internalFetch("http://signal-bridge:8081/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ recipient, message, ...(options.plainText === true ? { plainText: true } : {}) }),
+    body: JSON.stringify({
+      recipient,
+      message,
+      ...(options.plainText === true ? { plainText: true } : {}),
+      ...(options.approvalSecret === undefined ? {} : { approvalSecret: options.approvalSecret }),
+    }),
   });
 
   const responseText = await response.text();
@@ -56,9 +66,13 @@ export async function sendSignalMessage(recipient: string, message: string): Pro
   return requestSignalSend(recipient, message, {});
 }
 
-export async function sendSignalPlainTextMessage(recipient: string, message: string): Promise<"ok" | "rate_limited"> {
+export async function sendSignalPlainTextMessage(
+  recipient: string,
+  message: string,
+  options: Omit<SignalSendOptions, "plainText"> = {},
+): Promise<"ok" | "rate_limited"> {
   log.debug("[stavrobot] sendSignalPlainTextMessage called:", { recipient, messageLength: message.length });
-  return requestSignalSend(recipient, message, { plainText: true });
+  return requestSignalSend(recipient, message, { ...options, plainText: true });
 }
 
 export async function sendSignalTyping(recipient: string, stop: boolean): Promise<void> {

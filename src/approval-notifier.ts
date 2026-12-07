@@ -109,6 +109,20 @@ function cutMarker(hidden: number, total: number): string {
 
 const TOO_LONG_LINE = "This call is too long to show in full here. Open the link below to see the whole call and to approve it.";
 
+// Signal has no buttons, so on Signal the owner approves by reacting to the
+// notification. The three emojis are the ones the Signal bridge accepts, each
+// mapped to the duration with the same name. Always is not among them: it is
+// approved through the link.
+const SIGNAL_REACTION_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day. Use the link for Always.";
+
+// signal-cli 0.14.5 moves the text of a message that is longer than this many
+// UTF-8 bytes out of the inline body of the message, so the message the owner
+// reacts to is no longer the one the bridge sent. A notification with its
+// reaction line over the limit therefore gets no reaction line and no secret,
+// and the owner approves through the link.
+const SIGNAL_MESSAGE_MAX_BYTES = 2000;
+const SIGNAL_UTF8 = new TextEncoder();
+
 export interface ApprovalRequestMessage {
   text: string;
   // True when the message shows every parameter of the call in full. A button
@@ -231,7 +245,14 @@ export async function notifyOwnerOfApprovalRequest(request: NotifiedApprovalRequ
       );
       break;
     case "signal": {
-      const result = await sendSignalPlainTextMessage(ownerChannel.recipient, text);
+      // A reaction approves the call the owner takes the message to show, so
+      // the legend and the secret that lets the bridge act on a reaction only
+      // go with a message that shows the whole call. The owner approves an
+      // incomplete one through the link, which the message keeps.
+      const complete = message.complete && SIGNAL_UTF8.encode(`${text}\n${SIGNAL_REACTION_LEGEND}`).length <= SIGNAL_MESSAGE_MAX_BYTES;
+      const result = await sendSignalPlainTextMessage(ownerChannel.recipient, complete ? `${text}\n${SIGNAL_REACTION_LEGEND}` : text, {
+        approvalSecret: complete ? request.secret : undefined,
+      });
       if (result !== "ok") {
         throw new Error("the Signal bridge rate limited the message, so it was not sent");
       }

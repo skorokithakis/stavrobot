@@ -277,7 +277,9 @@ describe("approval request message", () => {
     expect(text).not.toContain("not shown here");
   });
 
-  it("is sent on Signal with the flag that keeps the bridge from parsing it as Markdown", async () => {
+  const SIGNAL_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day. Use the link for Always.";
+
+  it("is sent on Signal with the flag that keeps the bridge from parsing it as Markdown, and with the reaction legend and the secret when the whole call is shown", async () => {
     const modules = await loadFresh(OK);
     transports.loadAgent.mockResolvedValue(null);
 
@@ -285,9 +287,51 @@ describe("approval request message", () => {
     expect(modules.fetchCalls).toEqual([
       {
         url: "http://signal-bridge:8081/send",
-        body: { recipient: "owner:signal", plainText: true, message: expectedText("agent 7 (deleted)") },
+        body: { recipient: "owner:signal", plainText: true, approvalSecret: SECRET, message: `${expectedText("agent 7 (deleted)")}\n${SIGNAL_LEGEND}` },
       },
     ]);
+  });
+
+  it("is sent on Signal without the reaction legend and the secret when the text with the legend is over the byte limit of an inline Signal message", async () => {
+    const modules = await loadFresh(OK);
+    transports.loadAgent.mockResolvedValue({ name: "main" });
+    // Each parameter fits on one line, so the message is complete. The text is
+    // short in string units and long in bytes, because "€" takes one unit and
+    // three bytes, so a limit checked on the string length would let it through.
+    const parameters = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`parameter${index}`, "€".repeat(150)]));
+    const completeText = expectedText("main", parameters);
+
+    await notify(modules, makeConfig(["signal"], ["signal"]), parameters);
+    expect(modules.fetchCalls).toHaveLength(1);
+    const { body } = modules.fetchCalls[0];
+    expect(body["approvalSecret"]).toBeUndefined();
+    expect(body["plainText"]).toBe(true);
+    const text = body["message"] as string;
+    expect(text).toBe(completeText);
+    expect(`${text}\n${SIGNAL_LEGEND}`.length).toBeLessThanOrEqual(2000);
+    expect(new TextEncoder().encode(`${text}\n${SIGNAL_LEGEND}`).length).toBeGreaterThan(2000);
+    expect(text).not.toContain(TOO_LONG_LINE);
+    expect(text).toContain(`Approve: ${LINK}`);
+    expect(text).not.toContain("React to this message");
+  });
+
+  it("is sent on Signal without the reaction legend and the secret when the call is not shown in full", async () => {
+    const modules = await loadFresh(OK);
+    transports.loadAgent.mockResolvedValue(null);
+
+    await notify(modules, makeConfig(["signal"], ["signal"]), { host: "admin@203.0.113.10", command: "v".repeat(600) });
+    expect(modules.fetchCalls).toHaveLength(1);
+    const { body } = modules.fetchCalls[0];
+    // A reaction would approve a call the owner could not see in full, so
+    // the bridge is given nothing to act on. The link is still there.
+    expect(body["approvalSecret"]).toBeUndefined();
+    expect(body["plainText"]).toBe(true);
+    const text = body["message"] as string;
+    expect(text).toContain(TOO_LONG_LINE);
+    expect(text).toContain(`Approve: ${LINK}`);
+    expect(text.split(SECRET)).toHaveLength(2);
+    expect(text).not.toContain("React to this message");
+    expect(text).not.toContain("👍");
   });
 
   it("is sent unchanged to the owner's WhatsApp number", async () => {
