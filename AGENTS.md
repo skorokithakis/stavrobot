@@ -262,6 +262,13 @@ changes.  This file is the plugin authoring guide used by the coder agent.
   accessible without authentication.
 - When in doubt, require auth. It is better to accidentally require auth on something
   that could be public than to accidentally expose something that should be private.
+- Every write request (any method other than GET, HEAD or OPTIONS) to a non-public route
+  is covered by the central cross-site check in `createAppServer` (`crossSiteWriteReason`
+  in `index.ts`): a request with an `Origin` header that is not this app's own host is
+  refused with 403. New routes are covered automatically. Do not bypass it, do not
+  re-implement it per route, and do not make a write route public in `isPublicRoute`
+  just to avoid it. Requests without an `Origin` header come from non-browser callers
+  and are allowed through.
 
 ## Pages
 

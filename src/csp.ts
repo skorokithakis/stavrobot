@@ -7,4 +7,8 @@ export const CSP_HEADER_VALUE =
   "style-src 'self' 'unsafe-inline'; " +
   "font-src 'self'; " +
   "img-src 'self' data:; " +
-  "connect-src 'self'";
+  "connect-src 'self'; " +
+  // 'self' rather than 'none' because pages frame other pages. Pages share this
+  // origin with the authenticated app, so another site framing it to trick the owner
+  // is what this rules out.
+  "frame-ancestors 'self'";

@@ -933,16 +933,40 @@ Migrations are additive `ALTER TABLE … ADD COLUMN IF NOT EXISTS` statements.
   Auth, regardless of the page's `is_public` flag, and also requires a JSON content type
   as CSRF protection.
 
+### Cross-site write refusal
+
+- The browser attaches the owner's Basic auth to any request a page makes to this app,
+  so a cross-site HTML form POST could reach any authenticated route that has no JSON
+  content-type check (`POST /chat`, `/api/settings/plugins/*`, `/api/upload`,
+  `/login/respond`, `/signal/captcha`, ...). `crossSiteWriteReason()` (`src/index.ts`)
+  closes this once for every route: after authentication and before any route handler,
+  a request whose method is not `GET`, `HEAD` or `OPTIONS` and whose route is not public
+  in `isPublicRoute()` is refused with `403` unless its `Origin` is this app's own host.
+  - No `Origin` header: allowed. Browsers always send `Origin` on a POST, so these are
+    non-browser callers (`coder`, `signal-bridge`, `internalFetch`, scripts).
+  - `Origin: null`, or an `Origin` that does not parse as a URL: refused.
+  - Otherwise the origin's host must equal the `Host` header or the first value of
+    `X-Forwarded-Host`, compared case-insensitively. `X-Forwarded-Host` is accepted
+    because a reverse proxy may rewrite `Host`; another site cannot set that header
+    without a CORS preflight, which the app never answers.
+  - Refusals are logged with `log.warn`. Public routes are not checked, because they
+    carry no ambient authority.
+- The per-route JSON content-type checks stay in place.
+
 ### Response headers and Content-Security-Policy
 
 - Every response gets `Content-Security-Policy` through `setHeader` when the request
-  arrives, with the value `CSP_HEADER_VALUE` (`src/csp.ts`). That is the only header the
-  server sets globally.
+  arrives, with the value `CSP_HEADER_VALUE` (`src/csp.ts`), and
+  `X-Content-Type-Options: nosniff`. Those are the only headers the server sets
+  globally. The policy ends with `frame-ancestors 'self'`, so another site cannot frame
+  the authenticated app; pages may still frame other pages.
 - A page row may carry `headers` (JSONB, a name-to-string map). `handlePageRequest`
   passes them to `writeHead` on the `200` response of `GET /pages/<path>`, where they
   replace any global header of the same name. A page `Content-Security-Policy` therefore
   replaces the global policy outright; the two are never merged. Error responses
   (`401`, `404`, `500`) and the query and mutation endpoints carry global headers only.
+  Because a page's headers replace global ones, a page can drop `frame-ancestors` or
+  `nosniff` from its own response only; the global values still apply to everything else.
 - `manage_pages` validates `headers` before storing them: names and values must pass
   Node's `http.validateHeaderName`/`http.validateHeaderValue`, and `Content-Type`,
   `Content-Length`, `Transfer-Encoding`, `Trailer`, `Connection`, `Set-Cookie`, and

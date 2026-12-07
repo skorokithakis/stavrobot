@@ -773,6 +773,97 @@ describe("page response headers", () => {
   });
 });
 
+// Each case is sent over a socket because the check reads the exact Host and Origin
+// headers the server parsed. "Handled normally" means the request reached its route:
+// POST /chat answers 200 with the mocked queue, an unknown GET answers 404, and the
+// public bot verify route answers 404 for an empty body.
+describe("createAppServer cross-site write refusal", () => {
+  const password = "secret";
+  const authorization = `Authorization: Basic ${Buffer.from(`user:${password}`).toString("base64")}\r\n`;
+  const chatBody = JSON.stringify({ message: "hello" });
+  const cases: Array<{
+    label: string;
+    method: string;
+    pathname: string;
+    headers: Array<string>;
+    expectedStatus: number;
+  }> = [
+    {
+      label: "a foreign Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: https://evil.example"], expectedStatus: 403,
+    },
+    {
+      label: "a null Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: null"], expectedStatus: 403,
+    },
+    {
+      label: "an Origin that does not parse as a URL on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: https://"], expectedStatus: 403,
+    },
+    {
+      label: "a same-origin Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: http://localhost"], expectedStatus: 200,
+    },
+    {
+      label: "no Origin on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost"], expectedStatus: 200,
+    },
+    {
+      label: "an Origin matching X-Forwarded-Host but not Host",
+      method: "POST", pathname: "/chat",
+      headers: ["Host: localhost", "X-Forwarded-Host: public.example.com, proxy.internal", "Origin: https://public.example.com"],
+      expectedStatus: 200,
+    },
+    {
+      label: "an Origin that is only a later value of X-Forwarded-Host",
+      method: "POST", pathname: "/chat",
+      headers: ["Host: internal.example", "X-Forwarded-Host: other.example, public.example.com", "Origin: https://public.example.com"],
+      expectedStatus: 403,
+    },
+    {
+      label: "a foreign Origin on an authenticated GET",
+      method: "GET", pathname: "/no-such-route", headers: ["Host: localhost", "Origin: https://evil.example"], expectedStatus: 404,
+    },
+    {
+      label: "a foreign Origin on a public POST route",
+      method: "POST", pathname: "/bot/verify", headers: ["Host: localhost", "Origin: https://evil.example"], expectedStatus: 404,
+    },
+  ];
+
+  it.each(cases)("answers $expectedStatus when sent $label", async ({ method, pathname, headers, expectedStatus }) => {
+    vi.mocked(enqueueMessage).mockClear();
+    const server = createAppServer({ password } as unknown as Config, {} as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const isChat = pathname === "/chat";
+      const contentType = isChat ? "Content-Type: application/json\r\n" : "";
+      const body = isChat ? chatBody : "";
+      const raw = `${method} ${pathname} HTTP/1.1\r\n${headers.join("\r\n")}\r\n${authorization}${contentType}Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
+      const response = await sendRawRequest(server, raw);
+      expect(response.startsWith(`HTTP/1.1 ${expectedStatus} `)).toBe(true);
+      if (expectedStatus === 403) {
+        expect(response).toContain(JSON.stringify({ error: "Cross-site request refused" }));
+      }
+    } finally {
+      server.close();
+    }
+  });
+
+  it("sets the nosniff header and frame-ancestors on every response", async () => {
+    const server = createAppServer({ password } as unknown as Config, {} as Pool);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+
+    try {
+      const response = await sendRawRequest(server, "GET /no-such-route HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(response).toContain("X-Content-Type-Options: nosniff\r\n");
+      expect(CSP_HEADER_VALUE).toContain("frame-ancestors 'self'");
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe("approvals routes", () => {
   // Each case is sent over a socket so the real server answers it: authentication
   // and the content type check live in the server and in the handler, not in a

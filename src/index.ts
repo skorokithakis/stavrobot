@@ -96,6 +96,53 @@ export function isPublicRoute(method: string, pathname: string): boolean {
   return false;
 }
 
+// Browsers attach the owner's Basic auth to any request a page makes to this app,
+// including a cross-site HTML form POST, so a route that is not protected by a JSON
+// content-type check (POST /chat, the plugin settings routes, /api/upload, ...) can be
+// written to by any website the owner visits. Browsers always send an Origin header on
+// such a POST, so a write whose Origin is not this app's own host is refused here.
+// Requests without an Origin header come from non-browser callers (the coder, the
+// signal bridge, internalFetch, scripts) and are left alone.
+export function crossSiteWriteReason(
+  method: string,
+  pathname: string,
+  headers: http.IncomingHttpHeaders,
+): string | null {
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS" || isPublicRoute(method, pathname)) {
+    return null;
+  }
+  const origin = headers.origin;
+  if (origin === undefined) {
+    return null;
+  }
+  // "null" is what a browser sends for an opaque origin (a sandboxed frame, a data: or
+  // file: page), so it identifies the request as cross-site without naming a host.
+  if (origin === "null") {
+    return "an opaque origin";
+  }
+  let originHost: string;
+  try {
+    originHost = new URL(origin).host.toLowerCase();
+  } catch {
+    return "a malformed origin";
+  }
+  // Host names are case-insensitive and the URL parser lowercases the origin, so the
+  // headers are compared the same way. X-Forwarded-Host is accepted because a reverse
+  // proxy may rewrite Host to the internal address. Only its first value counts, since
+  // a cross-site page cannot set that header without a CORS preflight, which this app
+  // never answers.
+  const forwardedHost = headers["x-forwarded-host"];
+  const normalize = (value: string | undefined): string => (value ?? "").trim().toLowerCase();
+  const allowedHosts = [
+    normalize(headers.host),
+    normalize((Array.isArray(forwardedHost) ? forwardedHost[0] : forwardedHost)?.split(",")[0]),
+  ];
+  if (allowedHosts.includes(originHost)) {
+    return null;
+  }
+  return `origin ${origin}`;
+}
+
 export function checkBasicAuth(request: http.IncomingMessage, password: string): boolean {
   const authHeader = request.headers["authorization"];
   if (authHeader === undefined || !authHeader.startsWith("Basic ")) {
@@ -632,6 +679,9 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
     // search parameters are read from the result, so the fixed base has no effect on
     // routing. An absolute-form target can still be malformed enough to throw, which is
     // answered as a bad request rather than an uncaught exception.
+    response.setHeader("Content-Security-Policy", CSP_HEADER_VALUE);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+
     let url: URL;
     try {
       url = new URL(request.url || "/", "http://localhost");
@@ -643,11 +693,10 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
     }
     const pathname = url.pathname;
 
-    response.setHeader("Content-Security-Policy", CSP_HEADER_VALUE);
-
-    if (config.password !== undefined && !isPublicRoute(request.method ?? "", pathname)) {
+    const method = request.method ?? "";
+    if (config.password !== undefined && !isPublicRoute(method, pathname)) {
       if (!checkBasicAuth(request, config.password)) {
-        log.info("[stavrobot] Unauthorized request:", request.method, pathname);
+        log.info("[stavrobot] Unauthorized request:", method, pathname);
         response.writeHead(401, {
           "Content-Type": "application/json",
           "WWW-Authenticate": `Basic realm="stavrobot"`,
@@ -655,6 +704,14 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
         response.end(JSON.stringify({ error: "Unauthorized" }));
         return;
       }
+    }
+
+    const refusalReason = crossSiteWriteReason(method, pathname, request.headers);
+    if (refusalReason !== null) {
+      log.warn(`[stavrobot] Refusing ${method} ${pathname} from ${refusalReason}`);
+      response.writeHead(403, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Cross-site request refused" }));
+      return;
     }
 
     if (request.method === "GET" && pathname === "/") {
