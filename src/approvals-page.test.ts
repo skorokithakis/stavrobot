@@ -76,8 +76,9 @@ function makeMockResponse(): MockResponse {
 // its secret. Only the notification gets the secret, so the notifier captures it.
 async function pendingSecret(approvals: typeof import("./approvals.js"), parameters: unknown = { command: "ls" }): Promise<string> {
   const notified: NotifiedApprovalRequest[] = [];
-  approvals.registerApprovalNotifier(async (request): Promise<void> => {
+  approvals.registerApprovalNotifier(async (request): Promise<"telegram"> => {
     notified.push(request);
+    return "telegram";
   });
   (await import("./agent-context.js")).setCurrentAgentId(7);
   await approvals.checkApproval({ plugin: "myplugin", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["command"], declaresFileParameter: false, parameters });
@@ -105,6 +106,7 @@ describe("GET /api/approvals", () => {
     const pool = makePool();
     const { approvals, page } = await loadFresh(pool);
 
+    approvals.registerApprovalNotifier(async (): Promise<"telegram"> => "telegram");
     const agentContext = await import("./agent-context.js");
     agentContext.setCurrentAgentId(7);
     await approvals.checkApproval({
@@ -186,15 +188,8 @@ describe("GET /api/approvals", () => {
 
   it("serves the approvals page without putting any request data into the HTML", async () => {
     const { approvals, page } = await loadFresh(makePool());
-    (await import("./agent-context.js")).setCurrentAgentId(7);
-    await approvals.checkApproval({
-      plugin: "myplugin",
-      tool: "shell",
-      approval: { parameter: "command" },
-      declaredParameters: ["command"],
-      declaresFileParameter: false,
-      parameters: { command: INJECTED_VALUE },
-    });
+    await pendingSecret(approvals, { command: INJECTED_VALUE });
+    expect(approvals.listPendingApprovalRequests()).toHaveLength(1);
 
     const response = makeMockResponse();
     page.serveApprovalsPage(response as unknown as http.ServerResponse, { model: "test-model" } as unknown as Config);

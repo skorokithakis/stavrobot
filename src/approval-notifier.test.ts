@@ -71,7 +71,7 @@ function makeConfig(identities: readonly ChannelName[], transportsConfigured: re
 const SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const LINK = `https://robot.example/approvals#${SECRET}`;
 
-function notify(modules: FreshModules, config: Config, parameters: unknown = { host: "admin@203.0.113.10" }): Promise<void> {
+function notify(modules: FreshModules, config: Config, parameters: unknown = { host: "admin@203.0.113.10" }): Promise<ChannelName> {
   return modules.notifier.notifyOwnerOfApprovalRequest(
     { id: "a".repeat(32), secret: SECRET, plugin: "myplugin", tool: "shell", parameter: "command", scope: "ls", parameters, agentId: 7, createdAt: 0 },
     config,
@@ -124,9 +124,9 @@ describe("owner channel choice", () => {
   it.each([
     { description: "no owner identity on any configured channel", identities: [], transports: ALL_CHANNELS },
     { description: "no transport for any channel the owner has an identity on", identities: ALL_CHANNELS, transports: [] },
-  ])("sends nothing and does not fail when there is $description", async ({ identities, transports: transportsConfigured }) => {
+  ])("sends nothing and fails when there is $description", async ({ identities, transports: transportsConfigured }) => {
     const modules = await loadFresh(OK);
-    await expect(notify(modules, makeConfig(identities, transportsConfigured))).resolves.toBeUndefined();
+    await expect(notify(modules, makeConfig(identities, transportsConfigured))).rejects.toThrow("no channel is configured to reach the owner");
     expect(modules.fetchCalls).toEqual([]);
     expect(transports.sendWhatsappTextMessage).not.toHaveBeenCalled();
     expect(transports.sendEmail).not.toHaveBeenCalled();
@@ -254,7 +254,7 @@ describe("approval request message", () => {
     transports.loadAgent.mockResolvedValue({ name: "n".repeat(5000) });
 
     // The notice is sent, so the notification succeeds and the request stays pending for the approvals page.
-    await expect(notify(modules, makeConfig(["telegram"], ["telegram"]), PARAMETERS)).resolves.toBeUndefined();
+    await expect(notify(modules, makeConfig(["telegram"], ["telegram"]), PARAMETERS)).resolves.toBe("telegram");
     expect(modules.fetchCalls).toStrictEqual([
       {
         url: "https://api.telegram.org/botTOKEN/sendMessage",

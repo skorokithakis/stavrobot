@@ -26,6 +26,9 @@ async function loadFresh(): Promise<FreshModules> {
   const plugins = await import("./plugins.js");
   const send = vi.fn().mockResolvedValue("ok");
   approvals.registerApprovalMessageSender(send);
+  // Like index.ts, every setup registers a notifier. A test that needs another
+  // one registers it after this.
+  approvals.registerApprovalNotifier(async (): Promise<"telegram"> => "telegram");
   (await import("./internal-fetch.js")).initInternalFetch("test-password");
   return { approvals, pluginTools, plugins, send };
 }
@@ -97,6 +100,7 @@ describe("run_plugin_tool approval check", () => {
   it("does not send a gated call to plugin-runner without a grant", async () => {
     const { approvals, pluginTools } = await loadFresh();
     (await import("./agent-context.js")).setCurrentAgentId(7);
+    approvals.registerApprovalNotifier(async (): Promise<"telegram"> => "telegram");
     const calls = mockFetch({ status: 200, body: JSON.stringify(SCOPED_TOOL) }, ...runResponses);
 
     const result = await pluginTools.createRunPluginToolTool().execute("call-1", {
@@ -108,7 +112,7 @@ describe("run_plugin_tool approval check", () => {
     expect(calls.map((call) => call.url)).toEqual(["http://plugin-runner:3003/bundles/myplugin"]);
     expect(textOf(result)).toBe(
       [
-        "Not run yet. This call needs the owner's approval, and the owner has been asked.",
+    "Not run yet. This call needs the owner's approval, and the owner has been asked on Telegram.",
         "This is a wait, not a refusal.",
         `- Do not call this tool again for command "ls" until you get the approval message.`,
         "- Do not try to do this task in another way.",
@@ -288,11 +292,12 @@ describe("grants", () => {
     { description: "a grant scoped to a parameter is used on a tool approved as a whole", grant: { parameter: "host", scope: "ls" }, approval: {}, parameters: { command: "ls" } },
   ])("an always grant does not cover a call after $description", async ({ grant, approval, parameters }) => {
     const { approvals } = await loadFresh();
+    approvals.registerApprovalNotifier(async (): Promise<"signal"> => "signal");
     fs.writeFileSync(approvalsPath, JSON.stringify({ grants: [{ id: "a".repeat(32), plugin: "myplugin", tool: "shell", duration: "always", expiresAt: null, parameters: null, ...grant }] }));
 
     expect(await approvals.checkApproval({ plugin: "myplugin", tool: "shell", approval, declaredParameters: Object.keys(parameters), declaresFileParameter: false, parameters })).toMatchObject({
       outcome: "wait",
-      text: expect.stringContaining("the owner has been asked"),
+      text: expect.stringContaining("the owner has been asked on Signal"),
     });
     expect(approvals.listPendingApprovalRequests()).toMatchObject([{ plugin: "myplugin", tool: "shell" }]);
   });
@@ -403,9 +408,36 @@ describe("grants", () => {
 describe("pending requests", () => {
   it("keeps one request per plugin, tool and scope", async () => {
     const { approvals } = await loadFresh();
-    expect(await scopedCheck(approvals, { command: "ls", note: "x" })).toMatchObject({ outcome: "wait" });
-    // The same call in another key order is still the same call.
-    expect(await scopedCheck(approvals, { note: "x", command: "ls" })).toMatchObject({ outcome: "wait" });
+    let release!: (channel: "whatsapp") => void;
+    // Only the notification of the first request is held back; the other
+    // requests this test makes are notified at once.
+    const notifier = vi.fn().mockImplementationOnce(() => new Promise<"whatsapp">((resolve) => { release = resolve; })).mockResolvedValue("whatsapp");
+    approvals.registerApprovalNotifier(notifier);
+    let firstSettled = false;
+    let repeatSettled = false;
+    const first = scopedCheck(approvals, { command: "ls", note: "x" }).then((decision) => {
+      firstSettled = true;
+      return decision;
+    });
+
+    // The same call in another key order is still the same call. While the
+    // notification is in flight it is not yet told to wait: if the notification
+    // then failed, that wait would never end. It waits for the first call's
+    // outcome instead, and gets the same one.
+    const repeat = scopedCheck(approvals, { note: "x", command: "ls" }).then((decision) => {
+      repeatSettled = true;
+      return decision;
+    });
+    expect(notifier).toHaveBeenCalledTimes(1);
+    expect(firstSettled).toBe(false);
+    expect(repeatSettled).toBe(false);
+
+    release("whatsapp");
+    expect(await first).toMatchObject({ outcome: "wait", text: expect.stringContaining("the owner has been asked on WhatsApp") });
+    expect(firstSettled).toBe(true);
+    expect(repeatSettled).toBe(true);
+    expect(await repeat).toEqual(await first);
+    expect(notifier).toHaveBeenCalledTimes(1);
     expect(await scopedCheck(approvals, { command: "ls", note: "y" })).toEqual({
       outcome: "other_call",
       text: [
@@ -423,16 +455,17 @@ describe("pending requests", () => {
 
   it("does not let a request block a scope that the tool reached under another approval parameter", async () => {
     const { approvals } = await loadFresh();
+    approvals.registerApprovalNotifier(async (): Promise<"email"> => "email");
     // The first call is made while the tool is approved per "host".
     expect(await approvals.checkApproval({ plugin: "myplugin", tool: "shell", approval: { parameter: "host" }, declaredParameters: ["host", "command"], declaresFileParameter: false, parameters: { host: "ls", command: "anything" } })).toMatchObject({ outcome: "wait" });
     // The manifest now names "command". The same scope value is a different scope.
-    expect(await approvals.checkApproval({ plugin: "myplugin", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["host", "command"], declaresFileParameter: false, parameters: { host: "ls", command: "ls" } })).toMatchObject({ outcome: "wait", text: expect.stringContaining("the owner has been asked") });
+    expect(await approvals.checkApproval({ plugin: "myplugin", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["host", "command"], declaresFileParameter: false, parameters: { host: "ls", command: "ls" } })).toMatchObject({ outcome: "wait", text: expect.stringContaining("the owner has been asked on email") });
     expect(approvals.listPendingApprovalRequests().map((request) => request.parameter)).toEqual(["host", "command"]);
   });
 
   it("drops the request and reports the failure when the owner cannot be notified, so the next call asks again", async () => {
     const { approvals } = await loadFresh();
-    approvals.registerApprovalNotifier(vi.fn().mockRejectedValueOnce(new Error("Telegram is down")).mockResolvedValue(undefined));
+    approvals.registerApprovalNotifier(vi.fn().mockRejectedValueOnce(new Error("Telegram is down")).mockResolvedValue("telegram"));
     const failed = await scopedCheck(approvals, { command: "ls" });
     expect(failed).toMatchObject({ outcome: "error", text: expect.stringContaining("the owner could not be asked: Telegram is down") });
     expect(approvals.listPendingApprovalRequests()).toEqual([]);
@@ -451,15 +484,17 @@ describe("pending requests", () => {
   ])("keeps the other pending requests when the notification fails and $description", async ({ approvedWhileSending, outcome }) => {
     const { approvals } = await loadFresh();
     await scopedCheck(approvals, { command: "pwd" });
-    approvals.registerApprovalNotifier(async (): Promise<void> => {
+    approvals.registerApprovalNotifier(async (): Promise<"telegram"> => {
       if (approvedWhileSending) {
         await approvals.approve(approvals.listPendingApprovalRequests()[1].id, "hour");
       }
       throw new Error("Telegram is down");
     });
 
+    // The notification never returned, so the agent is not told a channel.
     const decision = await scopedCheck(approvals, { command: "ls" });
-    expect(decision).toMatchObject({ outcome, text: expect.stringContaining(outcome === "error" ? "the owner could not be asked: Telegram is down" : "the owner has been asked") });
+    expect(decision).toMatchObject({ outcome, text: expect.stringContaining(outcome === "error" ? "the owner could not be asked: Telegram is down" : "Not run yet. This call needs the owner's approval.\n") });
+    expect(JSON.stringify(decision)).not.toContain("has been asked");
     expect(approvals.listPendingApprovalRequests().map((request) => request.scope)).toEqual(["pwd"]);
     expect(approvals.listApprovalGrants().map((grant) => grant.scope)).toEqual(approvedWhileSending ? ["ls"] : []);
   });
@@ -470,7 +505,7 @@ describe("pending requests", () => {
   it("keeps the secret out of the agent's error text and out of the log when the notification fails", async () => {
     const { approvals } = await loadFresh();
     let secret = "";
-    approvals.registerApprovalNotifier(async (request): Promise<void> => {
+    approvals.registerApprovalNotifier(async (request): Promise<"telegram"> => {
       secret = request.secret;
       throw new Error(`Telegram API error 400: could not send "Approve: https://robot.example/approvals#${request.secret}"`);
     });
@@ -492,18 +527,50 @@ describe("pending requests", () => {
   it("fails the call when the notification does not finish within 30 seconds, so a stalled channel cannot hold the queue", async () => {
     const { approvals } = await loadFresh();
     vi.useFakeTimers();
-    approvals.registerApprovalNotifier(() => new Promise<void>(() => undefined));
+    approvals.registerApprovalNotifier(() => new Promise<"telegram">(() => undefined));
     let settled = false;
     const decision = scopedCheck(approvals, { command: "ls" }).then((result) => {
       settled = true;
       return result;
     });
+    // A repeated identical call is not told to wait while the notification is
+    // in flight. It gets the failure of the first call, never a wait.
+    let repeatSettled = false;
+    const repeat = scopedCheck(approvals, { command: "ls" }).then((result) => {
+      repeatSettled = true;
+      return result;
+    });
 
     await vi.advanceTimersByTimeAsync(29_999);
     expect(settled).toBe(false);
+    expect(repeatSettled).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     expect(await decision).toMatchObject({ outcome: "error", text: expect.stringContaining("the owner could not be asked: the notification did not finish within 30 seconds") });
+    expect(await repeat).toEqual(await decision);
     expect(approvals.listPendingApprovalRequests()).toEqual([]);
+  });
+
+  it("drops the request and answers with the error when no channel can reach the owner, so the scope is not blocked", async () => {
+    const { approvals } = await loadFresh();
+    const notifier = vi.fn().mockRejectedValue(new Error("no channel is configured to reach the owner"));
+    approvals.registerApprovalNotifier(notifier);
+
+    const error = { outcome: "error", text: expect.stringContaining("the owner could not be asked: no channel is configured to reach the owner") };
+    expect(await scopedCheck(approvals, { command: "ls" })).toMatchObject(error);
+    // The request is not kept, so the same call asks again instead of waiting.
+    expect(approvals.listPendingApprovalRequests()).toEqual([]);
+    expect(await scopedCheck(approvals, { command: "ls" })).toMatchObject(error);
+    expect(notifier).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers with the error and drops the request when no notifier is registered", async () => {
+    const { approvals } = await loadFresh();
+    vi.stubEnv("APPROVALS_PATH", approvalsPath);
+    vi.resetModules();
+    const unregistered = await import("./approvals.js");
+
+    expect(await scopedCheck(unregistered, { command: "ls" })).toMatchObject({ outcome: "error", text: expect.stringContaining("the owner could not be asked: no approval notifier is registered") });
+    expect(unregistered.listPendingApprovalRequests()).toEqual([]);
   });
 });
 
@@ -524,8 +591,9 @@ describe("approve", () => {
   it("approves nothing through approveWithSecret without the secret, and the request stays waiting", async () => {
     const { approvals, send } = await loadFresh();
     let secret = "";
-    approvals.registerApprovalNotifier(async (request): Promise<void> => {
+    approvals.registerApprovalNotifier(async (request): Promise<"telegram"> => {
       secret = request.secret;
+      return "telegram";
     });
     await scopedCheck(approvals, { command: "ls" });
     const [request] = approvals.listPendingApprovalRequests();
@@ -544,8 +612,9 @@ describe("approve", () => {
     const { approvals, send } = await loadFresh();
     (await import("./agent-context.js")).setCurrentAgentId(7);
     let secret = "";
-    approvals.registerApprovalNotifier(async (request): Promise<void> => {
+    approvals.registerApprovalNotifier(async (request): Promise<"telegram"> => {
       secret = request.secret;
+      return "telegram";
     });
     const logged: string[] = [];
     const spies = (["log", "info", "warn", "error", "debug"] as const).map((name) => vi.spyOn(console, name).mockImplementation((...args: unknown[]) => {

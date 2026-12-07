@@ -1,6 +1,7 @@
 import crypto, { timingSafeEqual } from "crypto";
 import fs from "fs";
 import { currentAgentId } from "./agent-context.js";
+import type { ChannelName } from "./channels.js";
 import { log } from "./log.js";
 
 const APPROVALS_PATH = process.env.APPROVALS_PATH ?? "approvals.json";
@@ -69,6 +70,23 @@ export interface NotifiedApprovalRequest extends PendingApprovalRequest {
   secret: string;
 }
 
+// A pending request as the approval check keeps it. The notification state is
+// kept here, apart from NotifiedApprovalRequest, so that nothing but the check
+// needs to know about it.
+interface PendingRequest extends NotifiedApprovalRequest {
+  // Resolves to the decision the call that made the request got, once the
+  // owner has been notified or that has failed. A repeated identical call
+  // awaits it, so it is told to wait only after the notification has in fact
+  // been sent, and gets the same decision as the first call. Null between
+  // adding the request and starting its notification, which no other call
+  // can observe because both happen in one synchronous step.
+  settlement: Promise<ApprovalDecision> | null;
+}
+
+// How a channel is named in the text the agent reads. The peer bot is never
+// the owner, so it has no entry: chooseOwnerChannel never names it.
+const CHANNEL_LABELS: Partial<Record<ChannelName, string>> = { telegram: "Telegram", signal: "Signal", whatsapp: "WhatsApp", email: "email" };
+
 export type ApprovalDecision =
   | { outcome: "run" }
   | { outcome: "wait"; text: string }
@@ -86,14 +104,16 @@ export type RevokeResult = { revoked: true } | { revoked: false; reason: "not_fo
 // plugin-tools -> approvals -> queue is a cycle. index.ts registers these two
 // functions at startup instead.
 export type ApprovalMessageSender = (message: string, targetAgentId: number) => Promise<unknown>;
-export type ApprovalNotifier = (request: NotifiedApprovalRequest) => Promise<void>;
+// Returns the channel the request was sent on, or throws when the owner could
+// not be asked.
+export type ApprovalNotifier = (request: NotifiedApprovalRequest) => Promise<ChannelName>;
 
 let messageSender: ApprovalMessageSender | undefined;
 let notifier: ApprovalNotifier | undefined;
 
 // Pending requests are kept in memory only, so a restart forgets them and the
 // agent has to ask again.
-const pendingRequests: NotifiedApprovalRequest[] = [];
+const pendingRequests: PendingRequest[] = [];
 
 export function registerApprovalMessageSender(sender: ApprovalMessageSender): void {
   messageSender = sender;
@@ -105,7 +125,7 @@ export function registerApprovalNotifier(newNotifier: ApprovalNotifier): void {
 
 // The secret is left out by naming every other field: a copy of the whole
 // object would hand the secret to the approvals page and to every test.
-function publicRequest(request: NotifiedApprovalRequest): PendingApprovalRequest {
+function publicRequest(request: PendingRequest): PendingApprovalRequest {
   return {
     id: request.id,
     plugin: request.plugin,
@@ -149,7 +169,7 @@ function randomSecret(): string {
 // match" before the comparison, because timingSafeEqual throws on buffers of
 // different lengths; the length of a secret is fixed, so that answer tells
 // nothing that is not already known.
-function secretMatches(request: NotifiedApprovalRequest, candidate: string): boolean {
+function secretMatches(request: PendingRequest, candidate: string): boolean {
   const given = Buffer.from(candidate, "utf-8");
   const expected = Buffer.from(request.secret, "utf-8");
   return given.length === expected.length && timingSafeEqual(given, expected);
@@ -335,10 +355,10 @@ function waitText(request: ApprovalScope, firstLine: string, lastLine: string): 
   ].join("\n");
 }
 
-function newRequestText(request: ApprovalScope): string {
+function newRequestText(request: ApprovalScope, channel: ChannelName): string {
   return waitText(
     request,
-    "Not run yet. This call needs the owner's approval, and the owner has been asked.",
+    `Not run yet. This call needs the owner's approval, and the owner has been asked on ${CHANNEL_LABELS[channel]}.`,
     "When the owner approves, you will get a message. Then make the same call again with the same parameters.",
   );
 }
@@ -420,13 +440,19 @@ export async function checkApproval(check: ApprovalCheck): Promise<ApprovalDecis
   if (existing !== undefined) {
     if (canonicalJson(existing.parameters) === canonicalJson(check.parameters)) {
       log.info(`[stavrobot] approvals: '${check.plugin}/${check.tool}' is still waiting on request ${existing.id}`);
-      return { outcome: "wait", text: newRequestText(existing) };
+      if (existing.settlement === null) {
+        throw new Error(`Pending request ${existing.id} has no notification to settle.`);
+      }
+      // The first call may still be notifying the owner. Answering now would
+      // tell the agent to wait for an approval that cannot come if that
+      // notification then fails, so the same decision is awaited instead.
+      return existing.settlement;
     }
     log.info(`[stavrobot] approvals: '${check.plugin}/${check.tool}' called with other parameters while request ${existing.id} is pending`);
     return { outcome: "other_call", text: otherCallText(existing) };
   }
 
-  const request: NotifiedApprovalRequest = {
+  const request: PendingRequest = {
     id: randomId(),
     secret: randomSecret(),
     plugin: check.plugin,
@@ -436,49 +462,74 @@ export async function checkApproval(check: ApprovalCheck): Promise<ApprovalDecis
     parameters: check.parameters,
     agentId: currentAgentId,
     createdAt: Date.now(),
+    settlement: null,
   };
+  // The request is on the list before its notification starts, so that the
+  // owner can approve it on the page while it is being sent.
   pendingRequests.push(request);
   log.info(`[stavrobot] approvals: new request ${request.id} for '${check.plugin}/${check.tool}' (agent ${request.agentId})`);
+  request.settlement = settleNotification(check, request);
+  return request.settlement;
+}
 
-  // Until a notifier is registered the request is only kept, and nothing is sent.
-  if (notifier !== undefined) {
-    // The check runs inside the agent's turn, and the queue runs one turn at a
-    // time, so a transport that never answers would hold every other message.
-    // A notification slower than this counts as failed.
-    let deadline: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const expired = new Promise<never>((_resolve, reject) => {
-        deadline = setTimeout(() => reject(new Error(`the notification did not finish within ${NOTIFICATION_DEADLINE_MS / 1000} seconds`)), NOTIFICATION_DEADLINE_MS);
-      });
-      await Promise.race([notifier(request), expired]);
-    } catch (error) {
-      // The request is dropped so that the next call asks the owner again. It
-      // is looked up by identity and only removed when still pending: while
-      // the notification was being sent the owner may already have approved
-      // the request on the page, which took it off the list, and removing by
-      // position would then drop another agent's request.
-      const index = pendingRequests.indexOf(request);
-      if (index === -1) {
-        // approve() is what takes a request off the list while its notification
-        // is still being sent, and it has already told the agent to call again.
-        log.info(`[stavrobot] approvals: request ${request.id} stopped pending while its notification was being sent`);
-        return { outcome: "wait", text: newRequestText(request) };
-      }
-      pendingRequests.splice(index, 1);
-      const reason = withoutSecret(error instanceof Error ? error.message : String(error), request.secret);
-      log.error(`[stavrobot] approvals: owner not notified about request ${request.id}, request dropped: ${reason}`);
-      return {
-        outcome: "error",
-        text:
-          `Error: tool "${check.tool}" (plugin "${check.plugin}") needs the owner's approval, but the owner could not be asked: ${reason}. ` +
-          "The call was not run and the approval request was dropped, so calling the tool again asks the owner again.",
-      };
-    } finally {
-      clearTimeout(deadline);
-    }
+// Notifies the owner of a request and resolves to the decision for the call
+// that made it.
+async function settleNotification(check: ApprovalCheck, request: PendingRequest): Promise<ApprovalDecision> {
+  // Without a notifier the secret never leaves the process, so the owner
+  // could not approve the request and it would block the scope. That only
+  // happens when startup did not register one, so it is handled like a failed
+  // notification.
+  if (notifier === undefined) {
+    return notificationFailed(check, request, new Error("no approval notifier is registered"));
   }
 
-  return { outcome: "wait", text: newRequestText(request) };
+  // The check runs inside the agent's turn, and the queue runs one turn at a
+  // time, so a transport that never answers would hold every other message.
+  // A notification slower than this counts as failed.
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const expired = new Promise<never>((_resolve, reject) => {
+      deadline = setTimeout(() => reject(new Error(`the notification did not finish within ${NOTIFICATION_DEADLINE_MS / 1000} seconds`)), NOTIFICATION_DEADLINE_MS);
+    });
+    const channel = await Promise.race([notifier(request), expired]);
+    return { outcome: "wait", text: newRequestText(request, channel) };
+  } catch (error) {
+    return notificationFailed(check, request, error);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+// The request is dropped so that the next call asks the owner again. It is
+// looked up by identity and only removed when still pending: while the
+// notification was being sent the owner may already have approved the
+// request on the page, which took it off the list, and removing by position
+// would then drop another agent's request.
+function notificationFailed(check: ApprovalCheck, request: PendingRequest, error: unknown): ApprovalDecision {
+  const index = pendingRequests.indexOf(request);
+  if (index === -1) {
+    // approve() is what takes a request off the list while its notification
+    // is still being sent, and it has already told the agent to call again.
+    // The notification did not return, so no channel can be named.
+    log.info(`[stavrobot] approvals: request ${request.id} stopped pending while its notification was being sent`);
+    return {
+      outcome: "wait",
+      text: waitText(
+        request,
+        "Not run yet. This call needs the owner's approval.",
+        "When the owner approves, you will get a message. Then make the same call again with the same parameters.",
+      ),
+    };
+  }
+  pendingRequests.splice(index, 1);
+  const reason = withoutSecret(error instanceof Error ? error.message : String(error), request.secret);
+  log.error(`[stavrobot] approvals: owner not notified about request ${request.id}, request dropped: ${reason}`);
+  return {
+    outcome: "error",
+    text:
+      `Error: tool "${check.tool}" (plugin "${check.plugin}") needs the owner's approval, but the owner could not be asked: ${reason}. ` +
+      "The call was not run and the approval request was dropped, so calling the tool again asks the owner again.",
+  };
 }
 
 // Returns the name of the parameter the approval is scoped to, null for a

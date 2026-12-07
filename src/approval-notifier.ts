@@ -1,6 +1,7 @@
 import type pg from "pg";
 import type { NotifiedApprovalRequest } from "./approvals.js";
 import { approvalsLink } from "./approval-link.js";
+import type { ChannelName } from "./channels.js";
 import { chooseOwnerChannel } from "./owner-channel.js";
 import type { Config } from "./config.js";
 import { loadAgent } from "./database.js";
@@ -182,11 +183,15 @@ function linkOnlyNotice(approvalsUrl: string): string {
   return `Approval needed. This call is too long to show here. Open the link to see the whole call and to approve it: ${approvalsUrl}`;
 }
 
-export async function notifyOwnerOfApprovalRequest(request: NotifiedApprovalRequest, config: Config, pool: pg.Pool): Promise<void> {
+// Returns the channel the request was sent on, so that the approval check can
+// tell the agent where to expect the owner's answer.
+export async function notifyOwnerOfApprovalRequest(request: NotifiedApprovalRequest, config: Config, pool: pg.Pool): Promise<ChannelName> {
   const ownerChannel = chooseOwnerChannel(config);
+  // Without a notification the secret never reaches the owner, so the request
+  // could not be approved on the web and would block every later call of its
+  // scope. The error makes the approval check drop the request instead.
   if (ownerChannel === null) {
-    log.info(`[stavrobot] approvals: request ${request.id} for '${request.plugin}/${request.tool}' stays on the approvals page only; no channel is configured for the owner`);
-    return;
+    throw new Error("no channel is configured to reach the owner");
   }
 
   const agent = await loadAgent(pool, request.agentId);
@@ -234,7 +239,8 @@ export async function notifyOwnerOfApprovalRequest(request: NotifiedApprovalRequ
     }
     case "whatsapp":
       // sendWhatsappTextMessage drops the message with a warning when no socket
-      // is connected, while the agent is told that the owner has been asked.
+      // is connected, while the agent is told that the owner was asked on
+      // WhatsApp.
       if (getWhatsappSocket() === undefined) {
         throw new Error("WhatsApp is not connected");
       }
@@ -251,4 +257,5 @@ export async function notifyOwnerOfApprovalRequest(request: NotifiedApprovalRequ
       // table without a case above.
       channel satisfies never;
   }
+  return channel;
 }

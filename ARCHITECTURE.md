@@ -707,15 +707,21 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   the grant covers. A grant made for the parameter `host` stops matching once the
   tool's manifest names another approval parameter. A grant for the whole tool
   never matches a tool approved per parameter, and the other way round.
-- **Wait result.** When the owner has been asked, `run_plugin_tool` returns the wait text
-  as a normal tool result. The text tells the agent that this is a wait, not a refusal,
+- **Wait result.** When the call needs the owner's approval, `run_plugin_tool` returns
+  the wait text as a normal tool result. Its first line says where the request went:
+  that the owner has been asked on Telegram, Signal, WhatsApp or email. A repeated
+  call of the same request gets the same text. That includes a call that arrives
+  while the notification is still being sent: it waits for the outcome of the
+  notification, so it is told to wait only if the owner was in fact asked, and
+  gets the error if the notification fails. The rest of the text tells the agent that this is a wait, not a refusal,
   and asks it not to call the tool again for that scope until the approval message
   arrives, not to do the task another way, and to end its turn and tell the person that
   the owner's approval is pending. The call returns at once instead of blocking because
   the queue runs one turn at a time, and a blocked call would stall every other
   message. A malformed `approval` field, a missing scope value, or a notification the
-  owner could not receive is returned as a tool error instead. When the notification
-  fails, the pending request is dropped, so the next call asks the owner again,
+  owner could not receive is returned as a tool error instead. That includes the case
+  where no channel can reach the owner, because without a notification the owner never
+  gets the link that approves the request. When the notification fails, the pending request is dropped, so the next call asks the owner again,
   unless the owner approved it meanwhile on the approvals page; then the agent gets
   the wait text. A notification that has not finished within 30 seconds counts as
   failed, so a stalled transport cannot hold the turn queue.
@@ -745,9 +751,9 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   and whenever that channel has no owner identity in `[owner]` or no transport
   configured, it takes the first of Telegram, Signal, WhatsApp and email that has both.
   Email also needs `[email].smtpHost`. If no
-  channel can reach the owner, the request stays on the approvals page, in the list of
-  waiting requests. The owner can then see the call but cannot approve it on the web,
-  because the secret reaches the owner only inside the notification link.
+  channel can reach the owner, the function sends nothing and throws, so the
+  approval check drops the request and returns a tool error (see "Wait result").
+  Otherwise the function returns the channel it used, and the wait text names it.
 - **Notification text.** The message holds a title, the agent's name, the plugin and
   tool, one line per parameter, what each duration covers, and the link
   `<publicHostname>/approvals#<secret>`, where `<secret>` is the request's secret. A

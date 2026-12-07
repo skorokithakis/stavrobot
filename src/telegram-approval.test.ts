@@ -57,7 +57,7 @@ async function loadFresh(): Promise<FreshModules> {
   const approvals = await import("./approvals.js");
   const send = vi.fn().mockResolvedValue("ok");
   approvals.registerApprovalMessageSender(send);
-  const notifier = vi.fn();
+  const notifier = vi.fn().mockResolvedValue("telegram");
   approvals.registerApprovalNotifier(notifier);
   const telegram = await import("./telegram.js");
   return { approvals, telegram, notifier, send, fetchCalls };
