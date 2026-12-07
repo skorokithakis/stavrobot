@@ -41,9 +41,12 @@ import {
   handleConfigure,
   migrateExistingPlugins,
   migrateGitInstalledMarkers,
+  backfillGitRepositories,
   isEditable,
+  getGitRepository,
 } from "./plugin-lifecycle.js";
 import type { TransportedFile, ScriptResult } from "./script-runner.js";
+import type { LoadedBundle } from "./bundle-registry.js";
 
 const CONFIG_TOML_PATH = "/root/config/config.toml";
 const INSTRUCTIONS_MAX_LENGTH = 5000;
@@ -152,6 +155,15 @@ function handleGetBundleConfig(bundleName: string, response: http.ServerResponse
   response.end(JSON.stringify({ schema, values }));
 }
 
+// An MCP plugin is never git-installed, so it has no repository even if a
+// marker file was left behind for its name by a plugin that was removed by
+// hand. Editable plugins and plugins whose marker holds no URL report nothing
+// as well, so callers can rely on the field being a usable URL.
+function repositoryField(bundle: LoadedBundle): { repository?: string } {
+  const repository = bundle.type === "mcp" ? undefined : getGitRepository(bundle.manifest.name);
+  return repository === undefined ? {} : { repository };
+}
+
 function handleListBundles(response: http.ServerResponse): void {
   loadBundles();
 
@@ -161,6 +173,7 @@ function handleListBundles(response: http.ServerResponse): void {
     type: bundle.type,
     editable: bundle.type === "mcp" ? false : isEditable(bundle.manifest.name),
     permissions: bundle.permissions,
+    ...repositoryField(bundle),
   }));
 
   response.writeHead(200, { "Content-Type": "application/json" });
@@ -206,6 +219,7 @@ async function handleGetBundle(bundleName: string, response: http.ServerResponse
     editable: currentBundle.type === "mcp" ? false : isEditable(currentBundle.manifest.name),
     permissions: currentBundle.permissions,
     tools,
+    ...repositoryField(currentBundle),
   };
 
   if (currentBundle.manifest.instructions !== undefined) {
@@ -771,6 +785,7 @@ async function main(): Promise<void> {
   removeStaleRunTempDirs();
   migrateExistingPlugins();
   migrateGitInstalledMarkers();
+  backfillGitRepositories();
   loadBundles();
 
   const server = http.createServer((request: http.IncomingMessage, response: http.ServerResponse): void => {

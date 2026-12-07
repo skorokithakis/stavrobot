@@ -392,6 +392,13 @@ These proxy to the plugin runner. Bodies are JSON.
 
 - `GET /api/settings/plugins/list`: all installed plugins.
 - `GET /api/settings/plugins/<name>/detail`: one plugin's manifest.
+- Both `GET` endpoints include `repository` for a plugin installed from git: the URL
+  it was installed from, with any password, query string and fragment removed. `http`
+  and `https` URLs also lose the user name, since tokens are often put there; other
+  forms such as `git@github.com:user/repo.git` or `ssh://git@host/user/repo.git` keep
+  the user name, because it is part of the address rather than a secret. The field is
+  omitted for editable and MCP plugins, and when no origin could be recorded (for
+  example because the checkout has no remote, or the origin could not be read safely).
 - `GET /api/settings/plugins/<name>/config`: the plugin's configuration **without its
   secret values**. Returns `{ "schema", "set", "values" }`. `schema` maps each key to
   its description, whether it is required, and its resolved `type` (`secret`, `text`,

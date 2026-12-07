@@ -361,7 +361,7 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
     manifest.json        # tool manifest (name, description, entrypoint, parameters, async?)
     <entrypoint>         # executable script (any language, run via shebang)
 
-/plugins/.git-installed/<name>   # empty marker file; presence means git-installed (non-editable)
+/plugins/.git-installed/<name>   # marker file; presence means git-installed (non-editable), contents are the origin URL without credentials
 /plugins/.permissions/<name>.json # JSON array of permitted tool names; root-owned (`plugin-permissions.ts`)
 ```
 
@@ -383,6 +383,33 @@ Plugins live in `/plugins/<name>/` (shared volume between `plugin-runner` and `c
   temporary dot-prefixed directory that is renamed into place once the scan completes,
   so a crash cannot leave a partial marker directory behind. If the directory already
   exists, startup does nothing, so a later `git init` does not reclassify a plugin.
+- The marker also records where a git-installed plugin came from. `install` writes
+  the clone URL into it with credentials removed: for `http(s)` URLs both the user
+  name and the password are dropped (tokens are often put in the user name slot),
+  for other `scheme://` URLs only the password, so `ssh://git@host/x` stays
+  copyable, and scp-like `git@host:path` values are kept as they are. The query
+  string and fragment are dropped as well. Any other value is recorded as empty:
+  a URL that cannot be parsed, a remote helper (`ext::...`), a URL wrapped in one
+  (`foo::https://user:token@host/x`), or anything else that is neither a
+  `scheme://` URL nor an SCP-style remote. The field is then omitted, and the
+  parse-failure warning names the plugin but never the URL.
+- On every startup, after `migrateExistingPlugins`, `backfillGitRepositories`
+  fills in markers that are empty (including the ones the marker migration has
+  just created) by running `git remote get-url origin` as the plugin's own user
+  through `runPluginGit` and storing the sanitized result. If git fails or does
+  not finish within 10 seconds (the plugin user controls `.git/config` and can
+  make git block), the runner logs a warning and leaves the marker empty, so it
+  is retried on the next startup.
+- The settings page shows that value on the plugin detail card, under the
+  description and only when present (`detailHtml` in `src/plugins.ts`). An
+  `http`/`https` value is rendered as a link with `target="_blank"` and
+  `rel="noopener noreferrer"`; every other value is plain monospace text, because
+  the value originates in a file the plugin user owns and must not reach an
+  `href` unless it is a web URL.
+- `GET /bundles` and `GET /bundles/<name>` return that stored URL as
+  `repository`. The field is omitted for editable plugins, for MCP plugins, and
+  when the marker is empty. The marker is the source of truth because it is
+  root-owned; the plugin-owned `.git/config` is read only once, by the backfill.
 - Directory scans (`loadBundles`, `migrateExistingPlugins`) skip all dot-prefixed
   entries (`.git-installed`, `.permissions`, `.git-installed-tmp`, `.tmp-install-*`); valid
   plugin names never start with a dot.

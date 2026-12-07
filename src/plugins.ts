@@ -685,6 +685,19 @@ function buildPluginsContent(): string {
     if (plugin.description) {
       html += '<p style="margin: 0; max-width: 720px">' + esc(plugin.description) + "</p>";
     }
+    // The value comes from a file the plugin user owns, so only an http(s) URL
+    // may become a link; anything else (javascript:, data:, a stray protocol
+    // relative URL) is rendered as text rather than put in an href. SSH and
+    // git URLs are text anyway, since the browser cannot open them. This page
+    // is a template literal, so the check avoids regular expressions: a
+    // backslash escape in them would be eaten before the browser sees it.
+    if (plugin.repository) {
+      var repository = esc(plugin.repository);
+      var isWebUrl = plugin.repository.indexOf("https://") === 0 || plugin.repository.indexOf("http://") === 0;
+      html += isWebUrl
+        ? '<p style="margin: 0"><a class="sb-mono" href="' + repository + '" target="_blank" rel="noopener noreferrer">' + repository + "</a></p>"
+        : '<p style="margin: 0"><code class="sb-mono">' + repository + "</code></p>";
+    }
     // On mobile the header row is hidden, so the action block lives in the body
     // directly under the description. Editable plugins have no Update button, but
     // the feedback span still needs a mobile home.
@@ -880,6 +893,7 @@ function buildPluginsContent(): string {
       plugin.error = detail.data.error || "";
       plugin.permissions = detail.data.permissions || plugin.permissions;
       plugin.tools = detail.data.tools || [];
+      plugin.repository = typeof detail.data.repository === "string" ? detail.data.repository : "";
     }
     if (config.ok && config.data && typeof config.data === "object") {
       plugin.schema = config.data.schema || {};
@@ -912,6 +926,7 @@ function buildPluginsContent(): string {
         error: detail.error || "",
         permissions: detail.permissions || item.permissions || ["*"],
         tools: detail.tools || [],
+        repository: typeof detail.repository === "string" ? detail.repository : "",
         schema: config.schema || {},
         set: config.set || {},
         values: config.values || {},

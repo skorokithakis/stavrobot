@@ -1,4 +1,5 @@
 import http from "http";
+import vm from "vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Config } from "./config.js";
 import { initInternalFetch } from "./internal-fetch.js";
@@ -345,5 +346,120 @@ describe("servePluginsPage", (): void => {
     servePluginsPage(response as unknown as http.ServerResponse, makeConfig());
 
     expect(response.body).toContain("esc(plugin.error)");
+  });
+
+  // The page script is a template literal, so what the browser receives can
+  // differ from the source without any syntax error: a backslash escape is
+  // eaten before the browser sees it and silently changes the logic. Parsing
+  // the script cannot catch that, so this runs the emitted script against a
+  // stand-in DOM and reads the detail card it renders.
+  function makeFakeElement(): Record<string, unknown> {
+    const element: Record<string, unknown> = {
+      innerHTML: "",
+      textContent: "",
+      hidden: false,
+      value: "",
+      checked: false,
+      disabled: false,
+      firstChild: null,
+      style: {},
+      dataset: {},
+      classList: { add: (): void => undefined, remove: (): void => undefined },
+      addEventListener: (): void => undefined,
+      setAttribute: (): void => undefined,
+      focus: (): void => undefined,
+      remove: (): void => undefined,
+      insertBefore: (): void => undefined,
+    };
+    element["querySelector"] = (): Record<string, unknown> => makeFakeElement();
+    element["querySelectorAll"] = (): Record<string, unknown>[] => [];
+    return element;
+  }
+
+  async function renderDetailCard(pluginDetail: Record<string, unknown>): Promise<string> {
+    const elements = new Map<string, Record<string, unknown>>();
+    const fakeElement = (key: string): Record<string, unknown> => {
+      let element = elements.get(key);
+      if (element === undefined) {
+        element = makeFakeElement();
+        elements.set(key, element);
+      }
+      return element;
+    };
+    const routes: Record<string, unknown> = {
+      "/api/settings/plugins/list": { plugins: [{ name: "my-plugin", permissions: ["*"] }] },
+      "/api/settings/plugins/my-plugin/detail": pluginDetail,
+      "/api/settings/plugins/my-plugin/config": { schema: {}, set: {}, values: {} },
+    };
+    const document = {
+      querySelector: (selector: string): Record<string, unknown> => fakeElement(selector),
+      getElementById: (id: string): Record<string, unknown> => fakeElement(id),
+      createElement: (): Record<string, unknown> => makeFakeElement(),
+      querySelectorAll: (): Record<string, unknown>[] => [],
+      addEventListener: (): void => undefined,
+      activeElement: null,
+    };
+    const window = {
+      matchMedia: (): { matches: boolean } => ({ matches: false }),
+      addEventListener: (): void => undefined,
+      scrollTo: (): void => undefined,
+      scrollY: 0,
+      location: { href: "https://example.com/settings/plugins" },
+    };
+    const fetchMock = vi.fn((url: string): Promise<unknown> =>
+      Promise.resolve({ ok: true, status: 200, json: (): Promise<unknown> => Promise.resolve(routes[url]) }),
+    );
+
+    const response = makeMockResponse();
+    servePluginsPage(response as unknown as http.ServerResponse, makeConfig());
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(response.body ?? "");
+    expect(scriptMatch, "the plugins page embeds an inline script").not.toBeNull();
+    const script = scriptMatch ? scriptMatch[1] : "";
+
+    vm.runInNewContext(script, {
+      document,
+      window,
+      history: { state: null, pushState: (): void => undefined, replaceState: (): void => undefined, back: (): void => undefined },
+      fetch: fetchMock,
+    });
+
+    // The script loads the plugin list and then each plugin asynchronously, so
+    // the card is complete only once its data has gone through the event loop.
+    const listBody = fakeElement("[data-list-body]");
+    const detailCard = fakeElement("plugin-detail");
+    for (let attempt = 0; attempt < 50 && detailCard["innerHTML"] === ""; attempt += 1) {
+      await new Promise<void>((resolve): void => setTimeout(resolve, 0));
+    }
+    expect(String(listBody["innerHTML"])).not.toContain("Could not load plugins");
+    return detailCard["innerHTML"] as string;
+  }
+
+  it.each([
+    { label: "an https URL", repository: "https://github.com/user/repo.git", linked: true },
+    { label: "an http URL", repository: "http://example.com/user/repo.git", linked: true },
+    { label: "an SCP-style remote", repository: "git@github.com:user/repo.git", linked: false },
+    { label: "an ssh URL", repository: "ssh://git@github.com/user/repo.git", linked: false },
+    { label: "a javascript URL", repository: "javascript:alert(1)", linked: false },
+    { label: "a protocol-relative URL", repository: "//evil.example/repo.git", linked: false },
+  ])("renders $label as $linked linked", async ({ repository, linked }): Promise<void> => {
+    const html = await renderDetailCard({ name: "my-plugin", description: "A plugin.", repository });
+
+    const escaped = repository.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    expect(html).toContain(escaped);
+    expect(
+      html.includes(
+        '<a class="sb-mono" href="' + escaped + '" target="_blank" rel="noopener noreferrer">' + escaped + "</a>",
+      ),
+    ).toBe(linked);
+  });
+
+  it("escapes the repository and omits the row when there is none", async (): Promise<void> => {
+    const html = await renderDetailCard({ name: "my-plugin", repository: 'https://example.com/a?b="1"' });
+
+    expect(html).not.toContain('b="1"');
+    expect(html).toContain("https://example.com/a?b=&quot;1&quot;");
+
+    const withoutRepository = await renderDetailCard({ name: "my-plugin" });
+    expect(withoutRepository).not.toContain("sb-mono");
   });
 });
