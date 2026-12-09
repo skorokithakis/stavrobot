@@ -324,6 +324,7 @@ function buildPluginsContent(): string {
 <div class="sb-plugins-layout" data-add-inert>
   <section class="sb-card" id="installed-card" style="overflow: hidden" aria-labelledby="installed-heading">
     <div class="sb-card-h"><h2 class="sb-h2" id="installed-heading">Installed</h2><span class="sb-badge sb-badge-solid" data-count-badge>0</span></div>
+    <div data-plugin-filter-wrap hidden><div style="padding: 8px; border-bottom: 1px solid var(--border)"><div class="sb-search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-4-4"></path></svg><input class="sb-input" type="search" data-plugin-filter placeholder="Filter plugins and tools" style="height: 32px" aria-label="Filter plugins"></div></div></div>
     <div data-list-body><div class="sb-state"><span class="sb-spinner sb-spinner-lg" style="color: var(--muted)"></span><strong>Loading plugins...</strong></div></div>
   </section>
   <section class="sb-card sb-detail-card" id="plugin-detail" hidden></section>
@@ -363,6 +364,8 @@ function buildPluginsContent(): string {
   var addRequestId = 0;
 
   var listBody = document.querySelector("[data-list-body]");
+  var pluginFilterWrap = document.querySelector("[data-plugin-filter-wrap]");
+  var pluginFilter = document.querySelector("[data-plugin-filter]");
   var countBadge = document.querySelector("[data-count-badge]");
   var listCard = document.getElementById("installed-card");
   var detailCard = document.getElementById("plugin-detail");
@@ -467,6 +470,39 @@ function buildPluginsContent(): string {
     return '<span class="sb-status is-warn" style="font-size: 12px"><span class="sb-dot sb-dot-warn"></span>Selected tools (' + selectedToolCount(plugin) + " of " + (plugin.tools || []).length + ")</span>";
   }
 
+  function firstMatchingTool(plugin, query) {
+    var tools = plugin.tools || [];
+    for (var i = 0; i < tools.length; i++) {
+      if (String(tools[i].name).toLowerCase().indexOf(query) !== -1) {
+        return tools[i].name;
+      }
+    }
+    return null;
+  }
+
+  function pluginFilterQuery() {
+    return pluginFilter ? pluginFilter.value.trim() : "";
+  }
+
+  // renderList() and the arrow-key handler share this so the keyboard never
+  // lands on a plugin the filter has hidden.
+  function filteredPlugins() {
+    var query = pluginFilterQuery().toLowerCase();
+    var matches = [];
+    for (var i = 0; i < state.plugins.length; i++) {
+      var plugin = state.plugins[i];
+      if (query === "" || plugin.name.toLowerCase().indexOf(query) !== -1) {
+        matches.push({ plugin: plugin, matchedTool: null });
+        continue;
+      }
+      var matchedTool = firstMatchingTool(plugin, query);
+      if (matchedTool !== null) {
+        matches.push({ plugin: plugin, matchedTool: matchedTool });
+      }
+    }
+    return matches;
+  }
+
   function renderList() {
     if (countBadge) {
       countBadge.textContent = String(state.plugins.length);
@@ -474,18 +510,25 @@ function buildPluginsContent(): string {
     if (!listBody) {
       return;
     }
+    if (pluginFilterWrap) {
+      pluginFilterWrap.hidden = state.plugins.length === 0;
+    }
     if (state.plugins.length === 0) {
       listBody.innerHTML = '<div class="sb-state"><div class="sb-state-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"></path></svg></div><strong>No plugins installed</strong><p>Use Add plugin to install one.</p></div>';
       return;
     }
+    var matches = filteredPlugins();
     var html = "";
-    for (var i = 0; i < state.plugins.length; i++) {
-      html += listItemHtml(state.plugins[i]);
+    for (var i = 0; i < matches.length; i++) {
+      html += listItemHtml(matches[i].plugin, matches[i].matchedTool);
+    }
+    if (matches.length === 0) {
+      html = '<div class="sb-state"><strong>No plugins match</strong><p>No plugin or tool name contains "' + esc(pluginFilterQuery()) + '".</p></div>';
     }
     listBody.innerHTML = html;
   }
 
-  function listItemHtml(plugin) {
+  function listItemHtml(plugin, matchedTool) {
     var isActive = plugin.name === state.selectedName && (!mobileQuery.matches || state.mobileShowDetail);
     var badge = plugin.type === "mcp"
       ? '<span class="sb-badge" style="margin-left: 6px">mcp</span>'
@@ -495,10 +538,13 @@ function buildPluginsContent(): string {
     var notConfigured = missingRequired(plugin) > 0
       ? '<span class="sb-status is-err" style="font-size: 12px">Not configured</span>'
       : "";
-    var subStyle = notConfigured ? ' style="display: flex; gap: 10px"' : "";
+    var matchedToolHtml = matchedTool
+      ? '<span class="sb-muted" style="font-size: 12px">Tool: <span class="sb-mono">' + esc(matchedTool) + "</span></span>"
+      : "";
+    var subStyle = notConfigured || matchedToolHtml ? ' style="display: flex; gap: 10px"' : "";
     return '<button class="sb-list-item' + (isActive ? " is-active" : "") + '" type="button" data-name="' + esc(plugin.name) + '"' + (isActive ? ' aria-current="true"' : "") + ">"
       + '<span class="sb-list-item-main"><span>' + esc(plugin.name) + " " + badge + "</span>"
-      + '<span class="sb-list-item-sub"' + subStyle + ">" + permissionStatusHtml(plugin) + notConfigured + "</span></span>"
+      + '<span class="sb-list-item-sub"' + subStyle + ">" + permissionStatusHtml(plugin) + notConfigured + matchedToolHtml + "</span></span>"
       + CHEV + "</button>";
   }
 
@@ -1868,6 +1914,10 @@ function buildPluginsContent(): string {
     if (!target || !target.matches) {
       return;
     }
+    if (target.matches("[data-plugin-filter]")) {
+      renderList();
+      return;
+    }
     if (target.matches("[data-filter]")) {
       applyToolFilter();
       return;
@@ -1898,16 +1948,27 @@ function buildPluginsContent(): string {
   });
 
   listCard.addEventListener("keydown", function (event) {
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+    if (event.isComposing || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) {
       return;
     }
-    if (state.plugins.length === 0) {
+    var fromFilter = event.target && event.target.matches && event.target.matches("[data-plugin-filter]");
+    if (fromFilter && event.key === "ArrowUp") {
+      return;
+    }
+    var matches = filteredPlugins();
+    if (matches.length === 0) {
       return;
     }
     event.preventDefault();
+    // From the filter box, ArrowDown enters the results at the top rather than
+    // stepping past the currently selected plugin, which may be far down the list.
+    if (fromFilter) {
+      selectPlugin(matches[0].plugin.name, true);
+      return;
+    }
     var index = -1;
-    for (var i = 0; i < state.plugins.length; i++) {
-      if (state.plugins[i].name === state.selectedName) {
+    for (var i = 0; i < matches.length; i++) {
+      if (matches[i].plugin.name === state.selectedName) {
         index = i;
       }
     }
@@ -1915,10 +1976,10 @@ function buildPluginsContent(): string {
     if (next < 0) {
       next = 0;
     }
-    if (next >= state.plugins.length) {
-      next = state.plugins.length - 1;
+    if (next >= matches.length) {
+      next = matches.length - 1;
     }
-    selectPlugin(state.plugins[next].name, true);
+    selectPlugin(matches[next].plugin.name, true);
   });
 
   if (mobileQuery.addEventListener) {
