@@ -823,6 +823,7 @@ export function handlePrompt(
   attachments?: FileAttachment[],
   isRetry: boolean = false,
   participant?: Participant,
+  onSteeredMessageDelivered?: () => void,
 ): Promise<string> {
   // The single shared Agent instance is only safe to drive one turn at a time.
   // The queue serialises turns so this re-entrancy check should never fire; if
@@ -832,7 +833,7 @@ export function handlePrompt(
     throw new Error("handlePrompt re-entered while another turn is still in progress; this is a queue bug.");
   }
   handlePromptInProgress = true;
-  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, isRetry, participant)
+  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, isRetry, participant, onSteeredMessageDelivered)
     .finally(() => {
       handlePromptInProgress = false;
     });
@@ -848,6 +849,7 @@ async function runHandlePrompt(
   attachments?: FileAttachment[],
   isRetry: boolean = false,
   participant?: Participant,
+  onSteeredMessageDelivered?: () => void,
 ): Promise<string> {
   pendingAutoSearchBlocks.delete(agent);
 
@@ -1019,6 +1021,13 @@ async function runHandlePrompt(
     // messages that get saved without sender metadata.
     let initialPromptEventConsumed = false;
 
+    // The silent-subagent nudge below is a second prompt() call, so its own user
+    // message arrives after the initial prompt event was already consumed and
+    // would otherwise look like a steered message. The flag is set right before
+    // that prompt and cleared by its first user message_end, so the queue never
+    // counts the nudge as delivered steering.
+    let nudgePromptMessagePending = false;
+
     // Whether the model called a send tool in this turn. Any call counts, even
     // one whose tool result is an error, because the person may still have seen
     // an attempt to reach them. Used to nudge chat-triggered subagents that end
@@ -1057,6 +1066,13 @@ async function runHandlePrompt(
             // The initial prompt message_end event: already pre-saved above, skip it.
             initialPromptEventConsumed = true;
           } else {
+            if (message.role === "user") {
+              if (nudgePromptMessagePending) {
+                nudgePromptMessagePending = false;
+              } else {
+                onSteeredMessageDelivered?.();
+              }
+            }
             // Any persisted message here represents progress beyond the initial
             // user row: a steered user message, an assistant turn, or a tool
             // result. Steered messages are saved without sender metadata because
@@ -1093,6 +1109,7 @@ async function runHandlePrompt(
         shouldForwardSubagentFinalText(extractFinalAssistantText(agent.state.messages))
       ) {
         log.info(`[stavrobot] Subagent ${agentId} ended a chat-triggered turn without a send tool call but left a report; nudging it to send any reply.`);
+        nudgePromptMessagePending = true;
         await agent.prompt(NO_SEND_NUDGE_TEXT);
       }
     } finally {

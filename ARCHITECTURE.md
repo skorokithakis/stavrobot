@@ -107,6 +107,31 @@ A message with one or more attachments is never steered, because a steered messa
 carries text only and the files would be lost. It is queued and runs as its own turn
 with its attachments, even when its sender would otherwise qualify for steering.
 
+Steering additionally requires `agent.state.isStreaming`, so a turn only accepts a
+steered message while a Pi run is actually in flight. The queue's `processing` flag
+stays true in several places where no run exists (the retry sleep, the awaits in
+`resolveTargetAgent` and `sendErrorToSource`, the work `handlePrompt` does after
+`agent.prompt` returns), and a message steered then would sit in Pi's steering queue
+until the next prompt drained it — possibly a subagent's conversation. Such a message
+now takes the normal queue path and gets a normal answer instead of the steering
+reply.
+
+Pi drains its steering queue first-in-first-out, but a run can end after its last
+drain (or be aborted by `/stop`) with messages still queued. To stop those leaking
+into a later conversation, `enqueueMessage` records every message it steers for the
+current entry (text, source, sender, participant), and `handlePrompt` reports each
+steered user message Pi delivers: the non-initial `user` `message_end` events of the
+prompt. The initial user message of the turn is persisted before the prompt and
+skipped by that count, and so is the initial user message of the silent-subagent
+nudge, which is a second `prompt()` call whose text is not steering. When the entry
+finishes with any outcome (success, abort, error, or on the way to a retry, before
+the retry sleep), the queue calls `Agent.clearSteeringQueue()`, puts the undelivered
+tail of the record at the front of the queue in its original order as normal owner
+entries, and resets the record. The caller of a re-queued message already received
+the steering acknowledgement, so the re-queued entry's promise is never observed. If
+Pi ever reports more delivered steered messages than the record holds, the queue
+throws, since that means the bookkeeping is out of sync.
+
 The queue is a plain in-memory array (`queue: QueueEntry[]`) with a single `processing`
 boolean flag. It is strictly single-threaded — only one `handlePrompt` call runs at a
 time. `handlePrompt` additionally enforces this with a module-level `handlePromptInProgress`
@@ -1674,7 +1699,7 @@ its notification. The app and the bridge share the work:
 | `src/openai-api.ts` | OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` handler |
 | `src/bot.ts` | Bot channel: `POST /bot/message` and `POST /bot/verify` handlers, send to a peer, sender verification by call-back, rate limit |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |
-| `src/queue.ts` | Single-threaded message queue, routing, steering logic, retry |
+| `src/queue.ts` | Single-threaded message queue, routing, steering logic and accounting, retry |
 | `src/channels.ts` | Table of the chat channels and their behaviour; the source of truth for which channels exist |
 | `src/typing.ts` | Typing/presence indicator for the chat that triggered a turn |
 | `src/database.ts` | All SQL queries, schema init, migrations |

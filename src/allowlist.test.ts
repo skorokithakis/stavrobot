@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import fc from "fast-check";
 import fs from "fs";
 import type { Config } from "./config.js";
 
@@ -497,6 +498,55 @@ describe("matchesEmailEntry", () => {
   ])("matches $name", async ({ email, pattern, expected }) => {
     const { matchesEmailEntry } = await import("./allowlist.js");
     expect(matchesEmailEntry(email, pattern)).toBe(expected);
+  });
+});
+
+describe("matchesEmailEntry (properties)", () => {
+  // Alphabets without '*' so a generated pattern's only wildcard is the one the
+  // property adds itself. '@' is kept out of the address parts so the positive
+  // control has exactly one '@' and the negative case has exactly two.
+  const addressCharacter = fc.constantFrom(..."abcxyz019.+-_ ".split(""));
+
+  it("prop: a wildcard never matches across an '@'", async () => {
+    const { matchesEmailEntry } = await import("./allowlist.js");
+    const part = fc.string({ unit: addressCharacter, maxLength: 6 });
+    fc.assert(
+      fc.property(part, part, part, (local, middle, domain) => {
+        // With an extra '@' in the way, '*' cannot reach the domain.
+        expect(matchesEmailEntry(`${local}@${middle}@${domain}`, `*@${domain}`)).toBe(false);
+        // The same pattern still matches when only one '@' is in the way.
+        expect(matchesEmailEntry(`${local}@${domain}`, `*@${domain}`)).toBe(true);
+        // The same holds for a wildcard after the '@'.
+        expect(matchesEmailEntry(`${local}@${middle}@${domain}`, `${local}@*`)).toBe(false);
+        expect(matchesEmailEntry(`${local}@${domain}`, `${local}@*`)).toBe(true);
+      }),
+    );
+  });
+
+  it("prop: regex metacharacters in a pattern match only themselves", async () => {
+    const { matchesEmailEntry } = await import("./allowlist.js");
+    const metacharacter = fc.constantFrom(".", "+", "?", "(", ")", "[", "]", "{", "}", "^", "$", "|", "\\");
+    fc.assert(
+      fc.property(fc.string({ unit: metacharacter, minLength: 1, maxLength: 3 }), (pattern) => {
+        expect(matchesEmailEntry(pattern, pattern)).toBe(true);
+        expect(matchesEmailEntry(`${pattern}a`, pattern)).toBe(false);
+      }),
+    );
+  });
+
+  it("prop: a pattern without '*' matches only the identical address, case-insensitively", async () => {
+    const { matchesEmailEntry } = await import("./allowlist.js");
+    const literal = fc.string({
+      unit: fc.constantFrom(..."abcdefghijklmnopqrstuvwxyzABCXYZ0123456789.+-_@ ".split("")),
+      maxLength: 8,
+    });
+    fc.assert(
+      fc.property(literal, literal, (pattern, address) => {
+        expect(matchesEmailEntry(address, pattern)).toBe(address.toLowerCase() === pattern.toLowerCase());
+        // Independent strings rarely collide, so check the same address in another case directly.
+        expect(matchesEmailEntry(pattern.toUpperCase(), pattern)).toBe(true);
+      }),
+    );
   });
 });
 

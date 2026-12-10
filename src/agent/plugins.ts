@@ -75,11 +75,16 @@ export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[
         const wrappedTool: AgentTool = {
           ...tool,
           execute: async (toolCallId, params, signal, onUpdate) => {
-            const raw = params as Record<string, unknown>;
+            // The permission check resolves the names itself rather than trusting
+            // the caller: Pi validates arguments before a tool runs today, but a
+            // check that guards access must not depend on that, so a non-object
+            // params or a non-string name is refused here like any other denial.
+            const raw: Record<string, unknown> =
+              typeof params === "object" && params !== null ? (params as Record<string, unknown>) : {};
             const pluginName = typeof raw["plugin"] === "string" ? raw["plugin"] : undefined;
             const toolName = typeof raw["tool"] === "string" ? raw["tool"] : undefined;
             if (pluginName === undefined || toolName === undefined) {
-              return originalExecute(toolCallId, params, signal, onUpdate);
+              return toolError('run_plugin_tool requires string "plugin" and "tool" parameters.');
             }
             const access = pluginAccessMap.get(pluginName);
             if (access === undefined) {

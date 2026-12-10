@@ -75,9 +75,25 @@ interface QueueEntry {
   reject: (reason: unknown) => void;
 }
 
+interface SteeredMessage {
+  text: string;
+  source: string | undefined;
+  sender: string | undefined;
+  participant: Participant | undefined;
+}
+
 const queue: QueueEntry[] = [];
 let processing = false;
 let currentEntry: QueueEntry | undefined;
+
+// Messages steered into the turn currently running, in steering order, and how
+// many of them Pi has delivered to the model. Pi drains its steering queue
+// first-in-first-out, so the delivered messages are always a prefix of this
+// list. Whatever is left was steered after the turn's last steering poll (or
+// before a /stop aborted it) and would otherwise sit in Pi's queue until the
+// next prompt, which may well belong to another conversation.
+let steeredMessages: SteeredMessage[] = [];
+let deliveredSteeredMessageCount = 0;
 
 let queueAgent: Agent | undefined;
 let queuePool: pg.Pool | undefined;
@@ -91,6 +107,48 @@ export function initializeQueue(agent: Agent, pool: pg.Pool, config: Config): vo
 
 function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
+// Passed to handlePrompt, which calls it once per steered user message Pi
+// actually injects into the turn.
+function recordSteeredMessageDelivered(): void {
+  // Checked before the increment so the count stays valid for the re-queue in
+  // processQueue even when this throws.
+  if (deliveredSteeredMessageCount >= steeredMessages.length) {
+    throw new Error(`Pi delivered more steered messages than the ${steeredMessages.length} the queue recorded; steering bookkeeping is out of sync.`);
+  }
+  deliveredSteeredMessageCount += 1;
+}
+
+// Pi's steering queue outlives a single run, so a message steered too late for
+// this turn must be taken back out and run as its own turn; otherwise it is
+// injected into whatever conversation prompts next. Every steer the queue makes
+// is recorded above, so clearing the rest is safe. The sender already received
+// the steering acknowledgement, so the re-queued entries' promises are never
+// observed.
+function reclaimUndeliveredSteeredMessages(): void {
+  const undelivered = steeredMessages.slice(deliveredSteeredMessageCount);
+  steeredMessages = [];
+  deliveredSteeredMessageCount = 0;
+  queueAgent!.clearSteeringQueue();
+  if (undelivered.length === 0) {
+    return;
+  }
+  log.info(`[stavrobot] Re-queueing ${undelivered.length} steered message(s) the finished turn did not receive.`);
+  const entries: QueueEntry[] = undelivered.map((steered) => ({
+    message: steered.text,
+    source: steered.source,
+    sender: steered.sender,
+    attachments: undefined,
+    targetAgentId: undefined,
+    participant: steered.participant,
+    senderLabel: undefined,
+    addressedToBot: undefined,
+    retries: 0,
+    resolve: () => undefined,
+    reject: () => undefined,
+  }));
+  queue.unshift(...entries);
 }
 
 // Internal sources are system-generated (not from external interlocutors) and
@@ -367,9 +425,13 @@ async function processQueue(): Promise<void> {
       const stopTyping = startTypingIndicator(entry.source, entry.sender, queueConfig!, entry.participant, entry.addressedToBot);
       let response: string;
       try {
-        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant);
+        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant, recordSteeredMessageDelivered);
       } finally {
         stopTyping();
+        // The re-queue lives here, not after the outer catch, so it runs on
+        // success, abort and error alike, and before the retry sleep rather
+        // than after it.
+        reclaimUndeliveredSteeredMessages();
       }
       forwardSubagentFinalMessage(routing, response);
       entry.resolve(response);
@@ -475,14 +537,19 @@ export function enqueueMessage(
   // A steered message carries text only, so a message with attachments must take
   // the queue path, where handlePrompt receives the attachments, instead of being
   // injected into the running turn and losing its files.
+  //
+  // Steering also requires a Pi run to actually be streaming. Without that check
+  // `processing` stays true while no run exists, and the steer would sit in Pi's
+  // queue until some later conversation's prompt drained it.
   const hasAttachments = attachments !== undefined && attachments.length > 0;
-  if (processing && message !== undefined && !hasAttachments && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
+  if (processing && queueAgent!.state.isStreaming && message !== undefined && !hasAttachments && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
     const formatted = formatUserMessage(message, source, "owner");
     const agentMessage: AgentMessage = {
       role: "user",
       content: [{ type: "text", text: formatted }],
       timestamp: Date.now(),
     };
+    steeredMessages.push({ text: message, source, sender, participant });
     queueAgent!.steer(agentMessage);
     log.info(`[stavrobot] Steering agent with message from ${source ?? "cli"}.`);
     return Promise.resolve("Message received, steering the current request.");

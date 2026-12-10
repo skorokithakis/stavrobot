@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, type MockedFunction, beforeEach } from "vitest";
+import fc from "fast-check";
 import type { Agent, AgentMessage, AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { Pool } from "pg";
-import { serializeMessagesForSummary, filterToolsForSubagent, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, injectAutoSearchBlock, pendingAutoSearchBlocks, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN, COMPACTION_THRESHOLD_FRACTION, LEVEL3_MAX_OUTPUT_FRACTION } from "./agent/index.js";
+import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, injectAutoSearchBlock, pendingAutoSearchBlocks, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN, COMPACTION_THRESHOLD_FRACTION, LEVEL3_MAX_OUTPUT_FRACTION } from "./agent/index.js";
 import { getApiKey } from "./auth.js";
 import { loadMessages, loadAllMemories, loadAllScratchpadTitles, getMainAgentId, saveMessage, loadAgent, loadLatestCompaction, saveCompaction, isOwnerIdentity } from "./database.js";
 import { runSearch } from "./search.js";
@@ -395,6 +396,36 @@ function makeTool(name: string): AgentTool {  return {
   };
 }
 
+// Arbitraries shared by the property tests below. The names are drawn from a
+// small alphabet so generated entry lists collide often enough for order and
+// override rules to be exercised.
+const pluginNameArbitrary = fc.constantFrom("alpha", "beta", "gamma");
+const pluginEntryArbitrary = fc.oneof(
+  pluginNameArbitrary,
+  fc.tuple(pluginNameArbitrary, fc.constantFrom("one", "two", "three")).map(([pluginName, toolName]) => `${pluginName}.${toolName}`),
+);
+
+function accessMapEntries(map: Map<string, Set<string> | "*">): Array<[string, string[] | "*"]> {
+  return [...map]
+    .map(([pluginName, tools]): [string, string[] | "*"] => [pluginName, tools === "*" ? "*" : [...tools].sort()])
+    .sort(([first], [second]) => first.localeCompare(second));
+}
+
+describe("buildPluginAccessMap (properties)", () => {
+  it("prop: entry order never changes the map and a bare plugin entry always wins", () => {
+    fc.assert(
+      fc.property(fc.array(pluginEntryArbitrary), (entries) => {
+        const map = buildPluginAccessMap(entries);
+        // A bare name covers its whole plugin, whichever dotted entries share the list.
+        for (const entry of entries.filter((value) => !value.includes("."))) {
+          expect(map.get(entry)).toBe("*");
+        }
+        expect(accessMapEntries(map)).toEqual(accessMapEntries(buildPluginAccessMap([...entries].reverse())));
+      }),
+    );
+  });
+});
+
 describe("filterToolsForSubagent", () => {
   it("excludes tools not in the allowed list", () => {
     const tools = [makeTool("execute_sql"), makeTool("manage_cron"), makeTool("send_agent_message")];
@@ -590,13 +621,79 @@ describe("filterToolsForSubagent", () => {
     expect(tool.execute).toHaveBeenCalled();
   });
 
-  it("wrapped run_plugin_tool passes through when plugin/tool params are missing", async () => {
+  it.each([
+    { label: "tool is missing", params: { plugin: "weather" } },
+    { label: "tool is not a string", params: { plugin: "weather", tool: null } },
+    { label: "params is null", params: null },
+  ])("wrapped run_plugin_tool denies the call when $label", async ({ params }) => {
     const tool = makeTool("run_plugin_tool");
-    const result = filterToolsForSubagent([tool], [], ["weather"]);
-    const wrapped = result.find((t) => t.name === "run_plugin_tool")!;
-    // Missing params: delegate to original (let it handle the error).
-    await wrapped.execute("id1", { plugin: "weather" });
-    expect(tool.execute).toHaveBeenCalled();
+    const wrapped = filterToolsForSubagent([tool], [], ["weather"]).find((entry) => entry.name === "run_plugin_tool")!;
+    const response = await wrapped.execute("id1", params as never) as AgentToolResult<{ message: string }>;
+    expect(resultText(response)).toContain("requires string");
+    expect(tool.execute).not.toHaveBeenCalled();
+  });
+
+  // The permission rules below are restated as plain data checks, so each
+  // property compares the code against the requirement rather than against a
+  // second call into the code under test.
+  const callValue = fc.oneof(
+    fc.constantFrom("alpha", "beta", "gamma", "one", "two", "list", "create", "any_tool"),
+    fc.constant(undefined), fc.constant(null), fc.integer(), fc.boolean(),
+  );
+  const callParams: fc.Arbitrary<Record<string, unknown>> = fc.oneof(
+    fc.constant({}),
+    fc.record({ plugin: callValue, tool: callValue }),
+    fc.record({ plugin: callValue, tool: callValue, action: callValue }),
+  );
+
+  it("prop: run_plugin_tool reaches its execute only when the plugin allow-list permits the call", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.oneof(fc.constant("*"), pluginEntryArbitrary), { maxLength: 4 }),
+        fc.array(fc.constantFrom("execute_sql", "manage_interlocutors.list"), { maxLength: 3 }),
+        callParams,
+        async (allowedPlugins, allowedTools, params) => {
+          const tool = makeTool("run_plugin_tool");
+          const wrapped = filterToolsForSubagent([tool], allowedTools, allowedPlugins).find((entry) => entry.name === "run_plugin_tool");
+          if (allowedPlugins.length === 0) {
+            expect(wrapped).toBeUndefined();
+            return;
+          }
+          const pluginName = params["plugin"];
+          const toolName = params["tool"];
+          // A "*" entry leaves run_plugin_tool unwrapped, so every call reaches it.
+          const permitted = allowedPlugins.includes("*") || (typeof pluginName === "string" && typeof toolName === "string" &&
+            allowedPlugins.some((entry) => entry === pluginName || entry === `${pluginName}.${toolName}`));
+          await wrapped!.execute("call", params);
+          expect(tool.execute).toHaveBeenCalledTimes(permitted ? 1 : 0);
+        },
+      ),
+    );
+  });
+
+  it("prop: an action-scoped tool reaches its execute only when allowedTools permits the action", async () => {
+    const actionEntry = fc.oneof(
+      fc.constant("manage_interlocutors"),
+      fc.constantFrom("list", "create", "delete").map((action) => `manage_interlocutors.${action}`),
+    );
+    const actionParams: fc.Arbitrary<Record<string, unknown>> = fc.oneof(
+      fc.constant({}), fc.record({ action: callValue }), fc.record({ action: callValue, query: callValue }),
+    );
+    await fc.assert(
+      fc.asyncProperty(fc.array(actionEntry, { maxLength: 4 }), actionParams, async (allowedTools, params) => {
+        const tool = makeTool("manage_interlocutors");
+        const wrapped = filterToolsForSubagent([tool], allowedTools, []).find((entry) => entry.name === "manage_interlocutors");
+        if (!allowedTools.some((entry) => entry.startsWith("manage_interlocutors"))) {
+          expect(wrapped).toBeUndefined();
+          return;
+        }
+        const action = params["action"];
+        const permitted = allowedTools.includes("manage_interlocutors") ||
+          (typeof action === "string" && allowedTools.includes(`manage_interlocutors.${action}`));
+        await wrapped!.execute("call", params);
+        expect(tool.execute).toHaveBeenCalledTimes(permitted ? 1 : 0);
+      }),
+    );
   });
 });
 

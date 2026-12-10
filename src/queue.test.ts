@@ -70,12 +70,41 @@ const mockSendSignalTyping = vi.mocked(sendSignalTyping);
 // Minimal stubs — the queue only passes these through to handlePrompt, which is mocked.
 const mockAbort = vi.fn();
 const mockSteer = vi.fn();
-const stubAgent = { abort: mockAbort, steer: mockSteer } as unknown as Agent;
+const mockClearSteeringQueue = vi.fn();
+// Steering only happens while Pi reports a run in flight, so the handlePrompt
+// mocks below flip this the way a real prompt does.
+const agentState = { isStreaming: false };
+const stubAgent = {
+  abort: mockAbort,
+  steer: mockSteer,
+  clearSteeringQueue: mockClearSteeringQueue,
+  state: agentState,
+} as unknown as Agent;
 const stubPool = {} as unknown as pg.Pool;
 const stubConfig = { publicHostname: "http://localhost" } as unknown as Config;
 
+// A handlePrompt mock that behaves like a real Pi run: it reports the turn as
+// streaming, then reports the given number of steered messages as delivered
+// (Pi drains them mid-run) before resolving.
+function runTurn(response: string, deliveredSteeredMessages: number): void {
+  mockHandlePrompt.mockImplementationOnce(
+    (...args: Parameters<typeof handlePrompt>) =>
+      new Promise<string>((resolve) => {
+        agentState.isStreaming = true;
+        setTimeout(() => {
+          agentState.isStreaming = false;
+          for (let delivered = 0; delivered < deliveredSteeredMessages; delivered++) {
+            args[9]?.();
+          }
+          resolve(response);
+        }, 10);
+      }),
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  agentState.isStreaming = false;
   mockGetMainAgentId.mockReturnValue(1);
   mockIsOwnerIdentity.mockReturnValue(false);
   mockIsInAllowlist.mockReturnValue(false);
@@ -464,7 +493,7 @@ describe("message routing", () => {
     await enqueueMessage("hi", "telegram", "-100", undefined, undefined, { id: "42", name: "Alice" }, "Platform label");
 
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    // Arguments: agent, pool, message, config, routing, source, attachments, isRetry, participant.
+    // Arguments: agent, pool, message, config, routing, source, attachments, isRetry, participant, steered-message callback.
     expect(mockHandlePrompt.mock.calls[0][8]).toEqual({ id: "42", name: "Alice" });
     expect(mockHandlePrompt).toHaveBeenCalledWith(
       stubAgent,
@@ -476,8 +505,9 @@ describe("message routing", () => {
       undefined,
       false,
       { id: "42", name: "Alice" },
+      expect.any(Function),
     );
-    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(9);
+    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(10);
   });
 
   it("drops a non-internal message that has a source but no sender", async () => {
@@ -781,12 +811,7 @@ describe("/stop command", () => {
 describe("steering", () => {
   it("steers the running agent when the owner sends a message on an interactive source while processing an owner conversation", async () => {
     mockIsOwnerIdentity.mockReturnValue(true);
-    mockHandlePrompt.mockImplementationOnce(
-      () => new Promise<string>((resolve) => {
-        // Resolve after a tick so the steering message arrives while processing.
-        setTimeout(() => resolve("done"), 10);
-      }),
-    );
+    runTurn("done", 1);
 
     // The first message must be from the owner so the current entry is an owner conversation.
     const promptPromise = enqueueMessage("first message", "signal", "+1234567890");
@@ -810,9 +835,7 @@ describe("steering", () => {
     const secret = "zKa9fLm2Qp";
     const quoted = `[In reply to Stavrobot: "Approval needed\ncommand: rm -rf data\n\nApprove: https://robot.example/approvals#${secret}"]\nGo ahead.`;
     const redacted = `[In reply to Stavrobot: "Approval needed\ncommand: rm -rf data\n\nApprove: https://robot.example/approvals#[removed]"]\nGo ahead.`;
-    mockHandlePrompt.mockImplementationOnce(() => new Promise<string>((resolve) => {
-      setTimeout(() => resolve("done"), 10);
-    }));
+    runTurn("done", 1);
     const promptPromise = enqueueMessage("first message", "signal", "+1234567890");
     await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -830,11 +853,7 @@ describe("steering", () => {
   });
 
   it("steers the running agent when the owner sends a CLI message (no source) while processing", async () => {
-    mockHandlePrompt.mockImplementationOnce(
-      () => new Promise<string>((resolve) => {
-        setTimeout(() => resolve("done"), 10);
-      }),
-    );
+    runTurn("done", 1);
 
     // CLI message: no source, no sender — always treated as owner.
     const promptPromise = enqueueMessage("first message");
@@ -850,11 +869,7 @@ describe("steering", () => {
 
   it("does not steer when the message is undefined (attachment-only)", async () => {
     mockIsOwnerIdentity.mockReturnValue(true);
-    mockHandlePrompt.mockImplementationOnce(
-      () => new Promise<string>((resolve) => {
-        setTimeout(() => resolve("done"), 10);
-      }),
-    );
+    runTurn("done", 0);
 
     const promptPromise = enqueueMessage("first message", "signal", "+1234567890");
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -875,7 +890,11 @@ describe("steering", () => {
     mockHandlePrompt.mockImplementationOnce(
       () =>
         new Promise<string>((resolve) => {
-          releaseFirstTurn = () => resolve("first done");
+          agentState.isStreaming = true;
+          releaseFirstTurn = () => {
+            agentState.isStreaming = false;
+            resolve("first done");
+          };
         }),
     );
     mockHandlePrompt.mockResolvedValue("attachment done");
@@ -915,7 +934,7 @@ describe("steering", () => {
       mentionsOnly: false,
       displayName: "Alice",
     });
-    mockHandlePrompt.mockResolvedValue("done");
+    runTurn("done", 0);
 
     const promptPromise = enqueueMessage("first message");
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -951,11 +970,7 @@ describe("steering", () => {
       mentionsOnly: false,
       displayName: "Alice",
     });
-    mockHandlePrompt.mockImplementationOnce(
-      () => new Promise<string>((resolve) => {
-        setTimeout(() => resolve("done"), 10);
-      }),
-    );
+    runTurn("done", 0);
 
     // Alice's message starts processing — not the owner's conversation.
     const promptPromise = enqueueMessage("hello from alice", "signal", "+9876543210");
@@ -976,11 +991,7 @@ describe("steering", () => {
     mockIsOwnerIdentity.mockImplementation(
       (_source: string, sender: string) => sender === "+1111111111" || sender === "42",
     );
-    mockHandlePrompt.mockImplementationOnce(
-      () => new Promise<string>((resolve) => {
-        setTimeout(() => resolve("done"), 10);
-      }),
-    );
+    runTurn("done", 0);
 
     // The first message is from the owner, so the active turn is an owner conversation.
     const ownerTurn = enqueueMessage("owner message", "signal", "+1111111111");
@@ -1006,6 +1017,99 @@ describe("steering", () => {
     expect(groupResult).toBe("");
     expect(mockRecordRejectedSender).toHaveBeenCalledOnce();
     expect(mockRecordRejectedSender).toHaveBeenCalledWith("signal", "group.abc123", "The Group");
+  });
+
+  // Regression: `processing` stays true while no Pi run exists (here, during the
+  // retry sleep), so a message steered then sat in Pi's steering queue and was
+  // drained into the next prompt, which belonged to a subagent's conversation.
+  it("does not steer an owner message into the retry sleep's next turn, and runs it as its own owner turn", async () => {
+    mockIsOwnerIdentity.mockImplementation(
+      (_source: string, sender: string) => sender === "+1111111111",
+    );
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor.mockResolvedValue({
+      interlocutorId: 42,
+      identityId: 10,
+      agentId: 2,
+      isOwner: false,
+      mentionsOnly: false,
+      displayName: "Alice",
+    });
+    mockHandlePrompt
+      .mockRejectedValueOnce(new Error("network timeout"))
+      // The subagent's empty final text is not forwarded to the main agent, so
+      // it does not add another turn to the list asserted below.
+      .mockImplementation((...args: Parameters<typeof handlePrompt>) =>
+        Promise.resolve((args[4] as RoutingResult).isMainAgent ? "done" : ""),
+      );
+
+    vi.useFakeTimers();
+    const firstTurn = enqueueMessage("first message", "signal", "+1111111111");
+    // Let routing run, handlePrompt fail, and the retry sleep start.
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockSteer).not.toHaveBeenCalled();
+    const ownerMessage = enqueueMessage("owner message", "signal", "+1111111111");
+    const subagentMessage = enqueueMessage("hello from alice", "signal", "+9876543210");
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    vi.useRealTimers();
+
+    // The owner message took the queue path, so it gets a normal answer of its own.
+    expect(await ownerMessage).toBe("done");
+    expect(await subagentMessage).toBe("");
+    expect(await firstTurn).toBe("done");
+    expect(mockSteer).not.toHaveBeenCalled();
+
+    const prompts = mockHandlePrompt.mock.calls.map((call) => ({
+      message: call[2],
+      isMainAgent: (call[4] as RoutingResult).isMainAgent,
+    }));
+    // The owner message ran as its own owner turn, and the subagent never saw it.
+    expect(prompts).toEqual([
+      { message: "first message", isMainAgent: true },
+      { message: "owner message", isMainAgent: true },
+      { message: "hello from alice", isMainAgent: false },
+      { message: "first message", isMainAgent: true },
+    ]);
+  });
+
+  // /stop aborts the run without draining Pi's steering queue, so a message
+  // steered just before the abort would otherwise leak into the next prompt.
+  it("re-queues a steered message the finishing turn never received", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    let endTurn: (error: Error) => void = () => undefined;
+    mockHandlePrompt.mockImplementationOnce(
+      () =>
+        new Promise<string>((_resolve, reject) => {
+          agentState.isStreaming = true;
+          endTurn = (error) => {
+            agentState.isStreaming = false;
+            reject(error);
+          };
+        }),
+    );
+
+    const firstTurn = enqueueMessage("first message", "signal", "+1234567890");
+    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledOnce());
+
+    const steeringResult = await enqueueMessage("steer me", "signal", "+1234567890");
+    expect(steeringResult).toBe("Message received, steering the current request.");
+    expect(mockSteer).toHaveBeenCalledOnce();
+
+    // The run ends before Pi ever drains the steering queue.
+    endTurn(new AbortError());
+
+    expect(await firstTurn).toBe("Aborted.");
+    expect(mockClearSteeringQueue).toHaveBeenCalled();
+
+    // The undelivered message is taken back out of Pi and runs as its own owner turn.
+    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledTimes(2));
+    const requeuedCall = mockHandlePrompt.mock.calls[1];
+    expect(requeuedCall[2]).toBe("steer me");
+    expect(requeuedCall[5]).toBe("signal");
+    expect((requeuedCall[4] as RoutingResult).isMainAgent).toBe(true);
+    expect(requeuedCall[7]).toBe(false);
   });
 });
 
