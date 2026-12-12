@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type pg from "pg";
-import type { Agent } from "@earendil-works/pi-agent-core";
+import type { Agent, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Config } from "./config.js";
 import { AuthError, invalidateCredentials } from "./auth.js";
 import { AbortError, TurnProgressPersistedError } from "./errors.js";
@@ -493,7 +493,7 @@ describe("message routing", () => {
     await enqueueMessage("hi", "telegram", "-100", undefined, undefined, { id: "42", name: "Alice" }, "Platform label");
 
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    // Arguments: agent, pool, message, config, routing, source, attachments, isRetry, participant, steered-message callback.
+    // Arguments: agent, pool, message, config, routing, source, attachments, isRetry, participant, steered-message callback, extra tools.
     expect(mockHandlePrompt.mock.calls[0][8]).toEqual({ id: "42", name: "Alice" });
     expect(mockHandlePrompt).toHaveBeenCalledWith(
       stubAgent,
@@ -506,8 +506,9 @@ describe("message routing", () => {
       false,
       { id: "42", name: "Alice" },
       expect.any(Function),
+      undefined,
     );
-    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(10);
+    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(11);
   });
 
   it("drops a non-internal message that has a source but no sender", async () => {
@@ -1110,6 +1111,49 @@ describe("steering", () => {
     expect(requeuedCall[5]).toBe("signal");
     expect((requeuedCall[4] as RoutingResult).isMainAgent).toBe(true);
     expect(requeuedCall[7]).toBe(false);
+  });
+});
+
+describe("per-turn extra tools", () => {
+  // The queue only passes the tools through to handlePrompt, so a stub is enough.
+  const clientTool = {
+    name: "client_tool",
+    label: "Client tool",
+    description: "A tool the caller supplied for this turn.",
+    parameters: {},
+    execute: async () => ({ content: [] }),
+  } as unknown as AgentTool;
+
+  it("queues a message with extra tools instead of steering it, and passes the tools to its turn", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    runTurn("done", 0);
+
+    const promptPromise = enqueueMessage("first message", "signal", "+1234567890");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Owner, interactive source and a streaming turn: everything steering needs,
+    // except that this message carries extra tools the steering path would drop.
+    mockHandlePrompt.mockResolvedValueOnce("second done");
+    const toolTurn = enqueueMessage("use your tools", "signal", "+1234567890", undefined, undefined, undefined, undefined, undefined, [clientTool]);
+    expect(mockSteer).not.toHaveBeenCalled();
+
+    expect(await promptPromise).toBe("done");
+    expect(await toolTurn).toBe("second done");
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[1][10]).toEqual([clientTool]);
+  });
+
+  it("passes the extra tools to the retried turn", async () => {
+    mockHandlePrompt.mockRejectedValueOnce(new Error("network timeout")).mockResolvedValueOnce("done");
+
+    vi.useFakeTimers();
+    const resultPromise = enqueueMessage("hello", "openai-api", undefined, undefined, undefined, undefined, undefined, undefined, [clientTool]);
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+
+    expect(await resultPromise).toBe("done");
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[1][10]).toEqual([clientTool]);
   });
 });
 

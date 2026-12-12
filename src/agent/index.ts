@@ -824,6 +824,7 @@ export function handlePrompt(
   isRetry: boolean = false,
   participant?: Participant,
   onSteeredMessageDelivered?: () => void,
+  extraTools?: AgentTool[],
 ): Promise<string> {
   // The single shared Agent instance is only safe to drive one turn at a time.
   // The queue serialises turns so this re-entrancy check should never fire; if
@@ -833,7 +834,7 @@ export function handlePrompt(
     throw new Error("handlePrompt re-entered while another turn is still in progress; this is a queue bug.");
   }
   handlePromptInProgress = true;
-  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, isRetry, participant, onSteeredMessageDelivered)
+  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, isRetry, participant, onSteeredMessageDelivered, extraTools)
     .finally(() => {
       handlePromptInProgress = false;
     });
@@ -850,6 +851,7 @@ async function runHandlePrompt(
   isRetry: boolean = false,
   participant?: Participant,
   onSteeredMessageDelivered?: () => void,
+  extraTools?: AgentTool[],
 ): Promise<string> {
   pendingAutoSearchBlocks.delete(agent);
 
@@ -975,6 +977,14 @@ async function runHandlePrompt(
         agent.state.tools = filteredTools;
         toolsWereSwapped = true;
       }
+    }
+
+    // Extra tools belong to this turn only, and they are appended after the
+    // subagent filter so a subagent's allowed list cannot drop the tools the
+    // caller supplied for this request. The outer finally's restore removes them.
+    if (extraTools !== undefined && extraTools.length > 0) {
+      agent.state.tools = [...agent.state.tools, ...extraTools.map(wrapToolWithLogging)];
+      toolsWereSwapped = true;
     }
 
     // The Pi agent loop's getApiKey callback runs inside an async context where thrown
@@ -1177,11 +1187,12 @@ async function runHandlePrompt(
     }
     throw error;
   } finally {
-    // Restore the full tool list if it was filtered for a subagent. This lives
-    // in the outer finally rather than the inner one so exceptions thrown
-    // before the inner try (getApiKey, saveMessage, embedding insert, subscribe)
-    // still restore the tools. Without this, the shared Agent instance would
-    // keep the subagent's filtered tools for the next turn.
+    // Restore the full tool list if this turn replaced it, either by filtering
+    // for a subagent or by appending the turn's extra tools. This lives in the
+    // outer finally rather than the inner one so exceptions thrown before the
+    // inner try (getApiKey, saveMessage, embedding insert, subscribe) still
+    // restore the tools. Without this, the shared Agent instance would keep
+    // this turn's tool list for the next turn.
     if (toolsWereSwapped) {
       agent.state.tools = fullTools;
     }

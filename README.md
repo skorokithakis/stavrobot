@@ -158,10 +158,11 @@ Even Realities G2 glasses, through the custom agent in the Even App.
 2. In the client, set the base URL to `<publicHostname>/v1`, the API key to the
    token, and the model to any name.
 
-Only the last `user` message in each request reaches the bot, because the bot
-keeps its own conversation history. Streaming is not supported. A request waits
-for the bot's whole turn, which can take a while when it uses tools, so allow
-long timeouts in any reverse proxy in front of the app. See
+The bot keeps its own conversation history, so only the last `user` message in
+each request reaches it, unless the request is returning the results of a tool
+call from an earlier response. Streaming is not supported. A request waits for
+the bot's whole turn, which can take a while when it uses tools, so allow long
+timeouts in any reverse proxy in front of the app. See
 [OpenAI-compatible API](#openai-compatible-api-1) for the details.
 
 The token gives full access to the main agent and all of its tools, and it is
@@ -299,19 +300,42 @@ wrong token returns `401`. When the `[openaiApi]` section is absent from
 - `GET /v1/models` returns
   `{"object":"list","data":[{"id":"stavrobot","object":"model"}]}`.
 - `POST /v1/chat/completions` takes a Chat Completions request body (maximum
-  1 MB) and returns a non-streaming `chat.completion` response. The `model` of
+  10 MiB) and returns a non-streaming `chat.completion` response. The `model` of
   the response is the `model` from the request, or `stavrobot` when omitted.
 
 For `POST /v1/chat/completions`, the `content` of the last message with role
 `user` may be a string or an array of content parts. Its text parts are joined
 with newlines and sent to the main agent as source `openai-api` with no sender,
-so the agent sees `Sender: openai-api`. Earlier messages in the request are
-ignored. The agent's reply becomes `choices[0].message.content`.
+so the agent sees `Sender: openai-api`. Image parts must be `image_url` parts
+with a base64 `data:` URL for a JPEG, PNG, GIF, or WebP image; remote URLs and
+other image types are refused. Earlier messages in the request are ignored
+because the bot keeps its own history. The agent's reply becomes
+`choices[0].message.content`.
+
+The request may also contain a `tools` array of functions. The bot can call
+those tools, and when it does the response has a `tool_calls` array with
+`finish_reason: "tool_calls"`; the client runs them and sends the results back
+in its next request, as the OpenAI Chat Completions API specifies. On that next
+request, the `role: "tool"` messages after the last assistant message, plus any
+user message after them, are sent to the bot as a new message. Tool names are
+prefixed with `client_` on the server, so they cannot collide with the bot's own
+tools. A name that would be invalid for the model provider after prefixing gets
+a `400`.
+
+Some behaviour is deliberately non-standard:
+
+- `tool_choice` and `parallel_tool_calls` are ignored. A batch of tool calls
+  ends the bot's turn only when every tool in it is a client tool. A batch that
+  mixes client and server tools continues the turn, and the client calls in it
+  are still returned.
+- Only base64 `data:` image URLs are accepted, not remote URLs.
+- The server keeps its own conversation history, so it does not replay the
+  client's system prompt or earlier messages.
 
 Errors on this route use the OpenAI error shape,
 `{"error": {"message": "...", "type": "invalid_request_error"}}`: `400` for
-invalid JSON, `"stream": true`, or a request whose last user message has no
-text; `413` above 1 MB.
+invalid JSON, `"stream": true`, a request whose last user message has no text
+or image, or an invalid client tool name; `413` above 10 MiB.
 
 ### Webhooks
 

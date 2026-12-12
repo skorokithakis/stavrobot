@@ -2335,6 +2335,105 @@ describe("handlePrompt — subagent tool restoration", () => {
   });
 });
 
+describe("handlePrompt — per-turn extra tools", () => {
+  function setupCommonMocks(): void {
+    vi.clearAllMocks();
+    vi.mocked(loadMessages).mockResolvedValue([]);
+    vi.mocked(loadAllMemories).mockResolvedValue([]);
+    vi.mocked(loadAllScratchpadTitles).mockResolvedValue([]);
+    vi.mocked(getMainAgentId).mockReturnValue(1);
+    vi.mocked(internalFetch).mockResolvedValue({
+      ok: true,
+      json: async () => ({ plugins: [] }),
+    } as unknown as Response);
+    vi.mocked(runSearch).mockResolvedValue({ tableResults: [], messages: [] });
+    vi.mocked(saveMessage).mockResolvedValue(42);
+  }
+
+  const extraTool: AgentTool = {
+    name: "client_tool",
+    label: "Client tool",
+    description: "A tool the caller supplied for this turn.",
+    parameters: {},
+    execute: async (): Promise<AgentToolResult<{ message: string }>> => ({
+      content: [{ type: "text" as const, text: "ok" }],
+      details: { message: "ok" },
+    }),
+  };
+
+  it("adds the turn's extra tools for the turn and restores the full list afterwards", async () => {
+    setupCommonMocks();
+    vi.mocked(getApiKey).mockResolvedValue("test-key");
+    const agent = await createAgent(minimalConfig, makePool());
+    const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
+    const fullTools = fakeAgent.state.tools;
+
+    let toolsDuringTurn: AgentTool[] = [];
+    vi.mocked(getApiKey).mockImplementation(async () => {
+      // getApiKey runs after the tool list is assembled and before the model
+      // request, so this is what the turn's run would offer the model.
+      toolsDuringTurn = fakeAgent.state.tools as AgentTool[];
+      return "test-key";
+    });
+
+    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, "openai-api", undefined, false, undefined, undefined, [extraTool]);
+
+    expect(toolsDuringTurn).toHaveLength(fullTools.length + 1);
+    expect(toolsDuringTurn[toolsDuringTurn.length - 1].name).toBe("client_tool");
+    expect(fakeAgent.state.tools).toBe(fullTools);
+  });
+
+  it("restores the full tool list when the turn fails with the extra tools in place", async () => {
+    setupCommonMocks();
+    const agent = await createAgent(minimalConfig, makePool());
+    const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
+    const fullTools = fakeAgent.state.tools;
+    vi.mocked(getApiKey).mockImplementation(async () => {
+      throw new Error("auth failed");
+    });
+
+    await expect(
+      handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, "openai-api", undefined, false, undefined, undefined, [extraTool]),
+    ).rejects.toThrow("auth failed");
+
+    expect(fakeAgent.state.tools).toBe(fullTools);
+  });
+
+  it("appends the extra tools after a subagent's filtered list and restores the full list afterwards", async () => {
+    setupCommonMocks();
+    const agent = await createAgent(minimalConfig, makePool());
+    const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
+    const fullTools = fakeAgent.state.tools;
+    vi.mocked(loadAgent).mockResolvedValue({
+      id: 2,
+      name: "restricted",
+      systemPrompt: "You are a restricted subagent.",
+      allowedTools: ["manage_cron"],
+      allowedPlugins: [],
+      createdAt: new Date(),
+    });
+
+    let toolNamesDuringTurn: string[] = [];
+    vi.mocked(getApiKey).mockImplementation(async () => {
+      toolNamesDuringTurn = (fakeAgent.state.tools as AgentTool[]).map((tool) => tool.name);
+      return "test-key";
+    });
+
+    const subagentRouting = {
+      agentId: 2,
+      senderIdentityId: undefined,
+      senderAgentId: undefined,
+      senderLabel: "test-user",
+      isMainAgent: false,
+    };
+
+    await handlePrompt(agent, makePool(), "hello", minimalConfig, subagentRouting, "agent", undefined, false, undefined, undefined, [extraTool]);
+
+    expect(toolNamesDuringTurn).toEqual(["manage_knowledge", "manage_cron", "client_tool"]);
+    expect(fakeAgent.state.tools).toBe(fullTools);
+  });
+});
+
 describe("isTurnBoundary", () => {
   const assistantWithToolCall = assistantMessage([{ type: "toolCall", id: "tc1", name: "execute_sql", arguments: {} }]);
 

@@ -1,5 +1,5 @@
 import type pg from "pg";
-import type { Agent, AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Agent, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Config } from "./config.js";
 import { handlePrompt, formatUserMessage } from "./agent/index.js";
 import { AbortError, TurnProgressPersistedError } from "./errors.js";
@@ -66,6 +66,9 @@ interface QueueEntry {
   source: string | undefined;
   sender: string | undefined;
   attachments: FileAttachment[] | undefined;
+  // Tools that exist for this message's turn only. A retry keeps them in the
+  // spread copy processQueue re-queues, because a retry runs the same message.
+  extraTools: AgentTool[] | undefined;
   targetAgentId: number | undefined;
   participant: Participant | undefined;
   senderLabel: string | undefined;
@@ -140,6 +143,9 @@ function reclaimUndeliveredSteeredMessages(): void {
     source: steered.source,
     sender: steered.sender,
     attachments: undefined,
+    // Steering only accepts text-only messages, so a steered message never
+    // carries extra tools.
+    extraTools: undefined,
     targetAgentId: undefined,
     participant: steered.participant,
     senderLabel: undefined,
@@ -425,7 +431,7 @@ async function processQueue(): Promise<void> {
       const stopTyping = startTypingIndicator(entry.source, entry.sender, queueConfig!, entry.participant, entry.addressedToBot);
       let response: string;
       try {
-        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant, recordSteeredMessageDelivered);
+        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant, recordSteeredMessageDelivered, entry.extraTools);
       } finally {
         stopTyping();
         // The re-queue lives here, not after the outer catch, so it runs on
@@ -501,6 +507,7 @@ export function enqueueMessage(
   participant?: Participant,
   senderLabel?: string,
   addressedToBot?: boolean,
+  extraTools?: AgentTool[],
 ): Promise<string> {
   // Recorded before the /stop and steering paths, which return without queueing
   // anything, so every message from the owner counts, whatever it says.
@@ -538,11 +545,16 @@ export function enqueueMessage(
   // the queue path, where handlePrompt receives the attachments, instead of being
   // injected into the running turn and losing its files.
   //
+  // Extra tools are bound to handlePrompt's single call for this message, and the
+  // steering path never reaches it, so a message with extra tools must be queued
+  // as its own turn or the tools would be silently lost.
+  //
   // Steering also requires a Pi run to actually be streaming. Without that check
   // `processing` stays true while no run exists, and the steer would sit in Pi's
   // queue until some later conversation's prompt drained it.
   const hasAttachments = attachments !== undefined && attachments.length > 0;
-  if (processing && queueAgent!.state.isStreaming && message !== undefined && !hasAttachments && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
+  const hasExtraTools = extraTools !== undefined && extraTools.length > 0;
+  if (processing && queueAgent!.state.isStreaming && message !== undefined && !hasAttachments && !hasExtraTools && isCurrentEntryOwnerConversation() && isInteractiveOwnerMessage(source, sender)) {
     const formatted = formatUserMessage(message, source, "owner");
     const agentMessage: AgentMessage = {
       role: "user",
@@ -556,7 +568,7 @@ export function enqueueMessage(
   }
 
   return new Promise<string>((resolve, reject) => {
-    queue.push({ message, source, sender, attachments, targetAgentId, participant, senderLabel, addressedToBot, retries: 0, resolve, reject });
+    queue.push({ message, source, sender, attachments, extraTools, targetAgentId, participant, senderLabel, addressedToBot, retries: 0, resolve, reject });
     if (!processing) {
       void processQueue();
     }
