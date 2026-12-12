@@ -308,9 +308,11 @@ For `POST /v1/chat/completions`, the `content` of the last message with role
 with newlines and sent to the main agent as source `openai-api` with no sender,
 so the agent sees `Sender: openai-api`. Image parts must be `image_url` parts
 with a base64 `data:` URL for a JPEG, PNG, GIF, or WebP image; remote URLs and
-other image types are refused. Earlier messages in the request are ignored
-because the bot keeps its own history. The agent's reply becomes
-`choices[0].message.content`.
+other image types are refused. Audio parts must be `input_audio` parts with a
+base64 `data` field and a `format` of `wav` or `mp3`; the agent receives the
+audio as an attachment and transcribes it with its own tools. Earlier messages
+in the request are ignored because the bot keeps its own history. The agent's
+reply becomes `choices[0].message.content`.
 
 The request may also contain a `tools` array of functions. The bot can call
 those tools, and when it does the response has a `tool_calls` array with
@@ -328,14 +330,15 @@ Some behaviour is deliberately non-standard:
   ends the bot's turn only when every tool in it is a client tool. A batch that
   mixes client and server tools continues the turn, and the client calls in it
   are still returned.
-- Only base64 `data:` image URLs are accepted, not remote URLs.
+- Only base64 `data:` image URLs are accepted, not remote URLs. Audio must be
+  base64 `input_audio` data in `wav` or `mp3` format.
 - The server keeps its own conversation history, so it does not replay the
   client's system prompt or earlier messages.
 
 Errors on this route use the OpenAI error shape,
 `{"error": {"message": "...", "type": "invalid_request_error"}}`: `400` for
-invalid JSON, `"stream": true`, a request whose last user message has no text
-or image, or an invalid client tool name; `413` above 10 MiB.
+invalid JSON, `"stream": true`, a request whose last user message has no text,
+image, or audio, or an invalid client tool name; `413` above 10 MiB.
 
 ### Webhooks
 

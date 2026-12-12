@@ -31,9 +31,16 @@ const CLIENT_TOOL_DESCRIPTION_SUFFIX =
 // can be written to the uploads directory and persisted in the transcript.
 const ALLOWED_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 
+// OpenAI defines only these two input audio formats. The agent transcribes the
+// saved file with its own tools, so the endpoint only needs the right MIME type.
+const ALLOWED_AUDIO_FORMATS: ReadonlyMap<string, string> = new Map([
+  ["wav", "audio/wav"],
+  ["mp3", "audio/mpeg"],
+]);
+
 const EMPTY_PARAMETERS: Record<string, unknown> = { type: "object", properties: {} };
 
-class InvalidImageError extends Error {}
+class InvalidContentError extends Error {}
 class InvalidToolsError extends Error {}
 
 interface ClientToolDefinition {
@@ -100,37 +107,51 @@ interface ParsedImage {
   data: Buffer;
 }
 
+interface ParsedAudio {
+  mimeType: string;
+  // The OpenAI format name ("wav" or "mp3"), which is also the file extension.
+  format: string;
+  data: Buffer;
+}
+
 interface ParsedUserMessage {
   text: string;
   images: ParsedImage[];
+  audio: ParsedAudio[];
+}
+
+// Images arrive inside a data URL and audio arrives as bare base64, but both need
+// the same strict decoding so a malformed part is refused before anything is saved.
+function decodeBase64Data(base64: string, subject: string): Buffer {
+  const compact = base64.replace(/\s/g, "");
+  if (compact === "" || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    throw new InvalidContentError(`${subject} contains malformed base64 data`);
+  }
+  const data = Buffer.from(compact, "base64");
+  if (data.length === 0) {
+    throw new InvalidContentError(`${subject} contains no data`);
+  }
+  return data;
 }
 
 function parseImageDataUrl(url: string): ParsedImage {
   if (!/^data:/i.test(url)) {
-    throw new InvalidImageError("image_url.url must be a data URL; remote image URLs are not supported");
+    throw new InvalidContentError("image_url.url must be a data URL; remote image URLs are not supported");
   }
   const commaIndex = url.indexOf(",");
   if (commaIndex === -1) {
-    throw new InvalidImageError("image_url.url is a malformed data URL");
+    throw new InvalidContentError("image_url.url is a malformed data URL");
   }
   const [mimeType, ...parameters] = url.slice("data:".length, commaIndex).split(";");
   if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType.toLowerCase())) {
-    throw new InvalidImageError(
+    throw new InvalidContentError(
       `image_url.url must use an image MIME type (${[...ALLOWED_IMAGE_MIME_TYPES].join(", ")}), got: ${mimeType}`,
     );
   }
   if (parameters.length !== 1 || parameters[0].toLowerCase() !== "base64") {
-    throw new InvalidImageError("image_url.url must be a base64-encoded data URL");
+    throw new InvalidContentError("image_url.url must be a base64-encoded data URL");
   }
-  const base64 = url.slice(commaIndex + 1).replace(/\s/g, "");
-  if (base64 === "" || base64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
-    throw new InvalidImageError("image_url.url contains malformed base64 data");
-  }
-  const data = Buffer.from(base64, "base64");
-  if (data.length === 0) {
-    throw new InvalidImageError("image_url.url contains no image data");
-  }
-  return { mimeType: mimeType.toLowerCase(), data };
+  return { mimeType: mimeType.toLowerCase(), data: decodeBase64Data(url.slice(commaIndex + 1), "image_url.url") };
 }
 
 function parseImageUrlPart(imageUrl: unknown): ParsedImage {
@@ -139,20 +160,39 @@ function parseImageUrlPart(imageUrl: unknown): ParsedImage {
     imageUrl === null ||
     typeof (imageUrl as Record<string, unknown>).url !== "string"
   ) {
-    throw new InvalidImageError("image_url parts must contain an object with a url string");
+    throw new InvalidContentError("image_url parts must contain an object with a url string");
   }
   return parseImageDataUrl((imageUrl as Record<string, unknown>).url as string);
 }
 
+function parseInputAudioPart(inputAudio: unknown): ParsedAudio {
+  if (typeof inputAudio !== "object" || inputAudio === null) {
+    throw new InvalidContentError("input_audio parts must contain an object with data and format strings");
+  }
+  const record = inputAudio as Record<string, unknown>;
+  if (typeof record.data !== "string" || typeof record.format !== "string") {
+    throw new InvalidContentError("input_audio parts must contain an object with data and format strings");
+  }
+  const format = record.format;
+  const mimeType = ALLOWED_AUDIO_FORMATS.get(format);
+  if (mimeType === undefined) {
+    throw new InvalidContentError(
+      `input_audio.format must be one of ${[...ALLOWED_AUDIO_FORMATS.keys()].join(", ")}, got: ${record.format}`,
+    );
+  }
+  return { mimeType, format, data: decodeBase64Data(record.data, "input_audio.data") };
+}
+
 function parseUserContent(content: unknown): ParsedUserMessage {
   if (typeof content === "string") {
-    return { text: content, images: [] };
+    return { text: content, images: [], audio: [] };
   }
   if (!Array.isArray(content)) {
-    return { text: "", images: [] };
+    return { text: "", images: [], audio: [] };
   }
   const texts: string[] = [];
   const images: ParsedImage[] = [];
+  const audio: ParsedAudio[] = [];
   for (const part of content) {
     if (typeof part !== "object" || part === null) {
       continue;
@@ -162,9 +202,11 @@ function parseUserContent(content: unknown): ParsedUserMessage {
       texts.push(partObject.text as string);
     } else if (partObject.type === "image_url") {
       images.push(parseImageUrlPart(partObject.image_url));
+    } else if (partObject.type === "input_audio") {
+      audio.push(parseInputAudioPart(partObject.input_audio));
     }
   }
-  return { text: texts.join("\n"), images };
+  return { text: texts.join("\n"), images, audio };
 }
 
 // Only the last user message is used: Stavrobot keeps its own history, so the
@@ -325,6 +367,7 @@ function parseToolResultContent(content: unknown): string {
 interface ConversationInput {
   text: string;
   images: ParsedImage[];
+  audio: ParsedAudio[];
   isContinuation: boolean;
 }
 
@@ -343,7 +386,7 @@ function extractConversationInput(messages: unknown, hasTools: boolean): Convers
     if (userMessage === undefined) {
       return undefined;
     }
-    return { text: userMessage.text, images: userMessage.images, isContinuation: false };
+    return { text: userMessage.text, images: userMessage.images, audio: userMessage.audio, isContinuation: false };
   }
   let lastAssistantIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -358,6 +401,7 @@ function extractConversationInput(messages: unknown, hasTools: boolean): Convers
 
   const resultLines: string[] = [];
   const images: ParsedImage[] = [];
+  const audio: ParsedAudio[] = [];
   let lastToolIndex = -1;
   for (let index = 0; index < tail.length; index++) {
     if (messageRole(tail[index]) !== "tool") {
@@ -383,21 +427,26 @@ function extractConversationInput(messages: unknown, hasTools: boolean): Convers
         userTexts.push(parsed.text);
       }
       images.push(...parsed.images);
+      audio.push(...parsed.audio);
     }
     const lines = ["Results from the user's device:", ...resultLines, ...userTexts];
-    return { text: lines.join("\n\n"), images, isContinuation: true };
+    return { text: lines.join("\n\n"), images, audio, isContinuation: true };
   }
 
   const userMessage = findLastUserMessage(messages);
   if (userMessage === undefined) {
     return undefined;
   }
-  return { text: userMessage.text, images: userMessage.images, isContinuation: false };
+  return { text: userMessage.text, images: userMessage.images, audio: userMessage.audio, isContinuation: false };
 }
 
 function imageFilename(index: number, mimeType: string): string {
   const subtype = mimeType.slice("image/".length).split("+")[0];
   return `image-${index + 1}.${subtype}`;
+}
+
+function audioFilename(index: number, format: string): string {
+  return `audio-${index + 1}.${format}`;
 }
 
 // A missing token means the [openaiApi] section is absent, in which case both
@@ -455,8 +504,12 @@ export async function handleOpenAiApiRequest(
       sendError(response, 400, "messages must contain a user message");
       return;
     }
-    if (conversationInput.text.trim() === "" && conversationInput.images.length === 0) {
-      sendError(response, 400, "messages must contain a user message with non-empty text or an image");
+    if (
+      conversationInput.text.trim() === "" &&
+      conversationInput.images.length === 0 &&
+      conversationInput.audio.length === 0
+    ) {
+      sendError(response, 400, "messages must contain a user message with non-empty text, an image, or audio");
       return;
     }
 
@@ -472,6 +525,17 @@ export async function handleOpenAiApiRequest(
         size: image.data.length,
       });
     }
+    for (let index = 0; index < conversationInput.audio.length; index++) {
+      const clip = conversationInput.audio[index];
+      const originalFilename = audioFilename(index, clip.format);
+      const saved = await saveAttachment(clip.data, originalFilename, clip.mimeType);
+      attachments.push({
+        storedPath: saved.storedPath,
+        originalFilename,
+        mimeType: clip.mimeType,
+        size: clip.data.length,
+      });
+    }
     const text = conversationInput.text.trim() === "" ? undefined : conversationInput.text;
 
     // tool_choice and parallel_tool_calls are deliberately ignored. A batch ends the
@@ -481,7 +545,7 @@ export async function handleOpenAiApiRequest(
     const extraTools = clientTools.map((definition) => createClientTool(definition, recordedCalls));
 
     const model = typeof bodyObject.model === "string" ? bodyObject.model : MODEL_ID;
-    log.info("[stavrobot] OpenAI API chat completion received, images:", attachments.length, "continuation:", conversationInput.isContinuation, "client tools:", clientTools.length);
+    log.info("[stavrobot] OpenAI API chat completion received, attachments:", attachments.length, "continuation:", conversationInput.isContinuation, "client tools:", clientTools.length);
     const reply = extraTools.length > 0
       ? await enqueueMessage(text, "openai-api", undefined, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools)
       : await enqueueMessage(text, "openai-api", undefined, attachments.length > 0 ? attachments : undefined);
@@ -507,7 +571,7 @@ export async function handleOpenAiApiRequest(
       choices: [{ index: 0, message, finish_reason: finishReason }],
     });
   } catch (error) {
-    if (error instanceof InvalidImageError || error instanceof InvalidToolsError) {
+    if (error instanceof InvalidContentError || error instanceof InvalidToolsError) {
       sendError(response, 400, error.message);
       return;
     }

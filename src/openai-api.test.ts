@@ -197,6 +197,138 @@ describe("handleOpenAiApiRequest", () => {
     ]);
   });
 
+  it("saves the audio parts of the last user message and passes them to the agent", async () => {
+    const bytes = Buffer.from("fake wav bytes");
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Answer what the wearer says in this audio." },
+              { type: "input_audio", input_audio: { data: bytes.toString("base64"), format: "wav" } },
+            ],
+          },
+        ],
+      }),
+      AUTHORIZED,
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(saveAttachment).toHaveBeenCalledWith(bytes, "audio-1.wav", "audio/wav");
+    expect(enqueueMessage).toHaveBeenCalledWith("Answer what the wearer says in this audio.", "openai-api", undefined, [
+      {
+        storedPath: "/tmp/upload-image-1.jpeg",
+        originalFilename: "audio-1.wav",
+        mimeType: "audio/wav",
+        size: bytes.length,
+      },
+    ]);
+  });
+
+  it("accepts a last user message that contains only an mp3 audio part", async () => {
+    const bytes = Buffer.from("fake mp3 bytes");
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({
+        messages: [
+          { role: "user", content: [{ type: "input_audio", input_audio: { data: bytes.toString("base64"), format: "mp3" } }] },
+        ],
+      }),
+      AUTHORIZED,
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(saveAttachment).toHaveBeenCalledWith(bytes, "audio-1.mp3", "audio/mpeg");
+    expect(enqueueMessage).toHaveBeenCalledWith(undefined, "openai-api", undefined, [
+      {
+        storedPath: "/tmp/upload-image-1.jpeg",
+        originalFilename: "audio-1.mp3",
+        mimeType: "audio/mpeg",
+        size: bytes.length,
+      },
+    ]);
+  });
+
+  it.each([
+    { label: "an unsupported format", part: { data: "AAAA", format: "ogg" }, message: /format/ },
+    { label: "an uppercase format name", part: { data: "AAAA", format: "WAV" }, message: /format/ },
+    { label: "a missing format", part: { data: "AAAA" }, message: /data and format/ },
+    { label: "a non-string data field", part: { data: 5, format: "wav" }, message: /data and format/ },
+    { label: "a missing input_audio object", part: undefined, message: /object with data and format/ },
+    { label: "malformed base64 data", part: { data: "!!!!", format: "wav" }, message: /base64/ },
+    { label: "base64 whose length is not a multiple of 4", part: { data: "AAA", format: "wav" }, message: /base64/ },
+    { label: "base64 that is only whitespace", part: { data: "   ", format: "wav" }, message: /base64/ },
+  ])("answers 400 and writes nothing for $label", async ({ part, message }) => {
+    const bytes = Buffer.from("fake jpeg bytes");
+    const audioPart: Record<string, unknown> = { type: "input_audio" };
+    if (part !== undefined) {
+      audioPart.input_audio = part;
+    }
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "image_url", image_url: { url: dataUrl("image/jpeg", bytes) } },
+              audioPart,
+            ],
+          },
+        ],
+      }),
+      AUTHORIZED,
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(String((parsedBody(response).error as Record<string, unknown>).message)).toMatch(message);
+    expect(saveAttachment).not.toHaveBeenCalled();
+    expect(enqueueMessage).not.toHaveBeenCalled();
+  });
+
+  it("passes audio from the user message after client tool results to the agent", async () => {
+    const bytes = Buffer.from("fake wav bytes");
+    vi.mocked(enqueueMessage).mockResolvedValueOnce("He said hello.");
+
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({
+        messages: [
+          { role: "user", content: "Listen." },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: "call_1", type: "function", function: { name: "listen", arguments: "{}" } }],
+          },
+          { role: "tool", tool_call_id: "call_1", content: "Recording started." },
+          {
+            role: "user",
+            content: [{ type: "input_audio", input_audio: { data: bytes.toString("base64"), format: "wav" } }],
+          },
+        ],
+        tools: [{ type: "function", function: { name: "listen", description: "Listen.", parameters: { type: "object", properties: {} } } }],
+      }),
+      AUTHORIZED,
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(saveAttachment).toHaveBeenCalledWith(bytes, "audio-1.wav", "audio/wav");
+    expect(vi.mocked(enqueueMessage).mock.calls[0][3]).toEqual([
+      {
+        storedPath: "/tmp/upload-image-1.jpeg",
+        originalFilename: "audio-1.wav",
+        mimeType: "audio/wav",
+        size: bytes.length,
+      },
+    ]);
+  });
+
   it("accepts a request body larger than the 1 MiB default", async () => {
     const bytes = Buffer.alloc(1_200_000, 7);
     const response = await send(

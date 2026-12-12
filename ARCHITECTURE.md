@@ -1391,15 +1391,19 @@ compared through sha256 digests with `timingSafeEqual`, the same approach as
   from `messages`. Its `content` may be a string or an array of parts; the text
   parts are joined with newlines. `image_url` parts are decoded from base64
   `data:` URLs, saved through `saveAttachment`, and passed to the agent as
-  `FileAttachment`s (so `handlePrompt` sends them to the model as images). The
-  text is enqueued with `enqueueMessage(text, "openai-api")`, with no sender (the
-  agent sees `Sender: openai-api`), and the request waits for the reply. A
-  message with at least one image needs no text; `enqueueMessage` then receives
+  `FileAttachment`s (so `handlePrompt` sends them to the model as images).
+  `input_audio` parts are decoded from their base64 `data` field, saved the same
+  way, and passed as `audio/wav` or `audio/mpeg` attachments; the agent
+  transcribes them with its own tools. The text is enqueued with
+  `enqueueMessage(text, "openai-api")`, with no sender (the agent sees
+  `Sender: openai-api`), and the request waits for the reply. A message with at
+  least one image or audio part needs no text; `enqueueMessage` then receives
   `undefined` as the text. The response is a non-streaming `chat.completion`
   object that echoes the request's `model` (or `stavrobot`).
-- `"stream": true` and a request with neither text nor an image both return
-  `400`. Remote image URLs, non-image MIME types, and malformed data URLs also
-  return `400`.
+- `"stream": true` and a request with neither text, an image, nor audio all
+  return `400`. Remote image URLs, non-image MIME types, malformed data URLs, an
+  audio format other than `wav` or `mp3`, and malformed audio base64 also return
+  `400`.
 - The route accepts request bodies up to 10 MiB, because the Visor client sends a
   base64 image plus the whole history on every request.
 - When `[openaiApi]` is absent, both routes return `404`.
@@ -1431,10 +1435,10 @@ one `role: "tool"` message per call. When the messages after the last assistant
 message contain a tool message, the endpoint treats the request as a continuation:
 it looks up each tool's name from the assistant message's `tool_calls` by
 `tool_call_id` (falling back to the tool message's own `name` or id), joins the
-tool results, and appends the text and images of any user message that follows
-them. That combined text is enqueued as the new user message. Otherwise only the
-last user message is used, as above. The server keeps its own history in both
-cases, so earlier messages in the request are still ignored.
+tool results, and appends the text, images, and audio of any user message that
+follows them. That combined text is enqueued as the new user message. Otherwise
+only the last user message is used, as above. The server keeps its own history
+in both cases, so earlier messages in the request are still ignored.
 
 A client tool name is rejected with `400` if `client_<name>` does not match
 `^[a-zA-Z0-9_-]{1,64}$` or if two tools share a name, because Anthropic would
@@ -1443,9 +1447,10 @@ with `type: "object"`; omitting it means the tool takes no arguments. All tool
 validation runs before any attachment is saved. `tool_choice` and
 `parallel_tool_calls` are ignored: a batch ends the turn only when every tool in
 it is a client tool, so the server cannot parallelise a client call with anything
-else. The endpoint only accepts base64 `data:` URLs for JPEG, PNG, GIF, and WebP
-images; remote URLs and other image types are refused before anything is written
-to disk.
+else. The endpoint accepts base64 `data:` URLs only for JPEG, PNG, GIF, and WebP
+images (remote URLs and other image types are refused), and audio only as
+`input_audio` parts with format `wav` or `mp3`, all before anything is written to
+disk.
 
 The server's transcript records the client tool call and its
 "sent to the client" result. A later turn that no longer offers that tool still
