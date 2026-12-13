@@ -53,7 +53,9 @@ export interface EmailConfig {
 }
 
 export interface OpenaiApiConfig {
-  token: string;
+  // Device name to bearer token. The name of the token a request presents
+  // becomes that request's client name, so the owner can tell devices apart.
+  tokens: Record<string, string>;
 }
 
 // The per-channel identity fields are typed from the channel table, so a channel
@@ -90,6 +92,46 @@ export interface Config {
   email?: EmailConfig;
   openaiApi?: OpenaiApiConfig;
   owner: OwnerConfig;
+}
+
+function validateOpenaiApiTokens(openaiApi: OpenaiApiConfig): void {
+  const rawOpenaiApi = openaiApi as unknown as Record<string, unknown>;
+  if (Object.prototype.hasOwnProperty.call(rawOpenaiApi, "token")) {
+    throw new Error(
+      "Config [openaiApi] must not specify token. Move it into a [openaiApi.tokens] table that maps each device name to its token.",
+    );
+  }
+  const tokens = rawOpenaiApi.tokens;
+  if (tokens === undefined) {
+    throw new Error("Config [openaiApi] section must specify a [openaiApi.tokens] table of device names to tokens.");
+  }
+  // Arrays are objects too, and an array here is a config mistake worth naming
+  // rather than an empty map.
+  if (typeof tokens !== "object" || tokens === null || Array.isArray(tokens)) {
+    throw new Error("Config [openaiApi.tokens] must be a table of device names to tokens.");
+  }
+  const entries = Object.entries(tokens as Record<string, unknown>);
+  if (entries.length === 0) {
+    throw new Error("Config [openaiApi.tokens] must contain at least one device.");
+  }
+  // The token values are never put in an error, because these errors reach the
+  // logs. Device names are not secret and they tell the owner which lines to fix.
+  const devicesByToken = new Map<string, string>();
+  for (const [deviceName, token] of entries) {
+    if (deviceName.trim() === "") {
+      throw new Error("Config [openaiApi.tokens] must not have an empty device name.");
+    }
+    if (typeof token !== "string" || token.trim() === "") {
+      throw new Error(`Config [openaiApi.tokens] must give device "${deviceName}" a non-empty string token.`);
+    }
+    const existingDevice = devicesByToken.get(token);
+    if (existingDevice !== undefined) {
+      throw new Error(
+        `Config [openaiApi.tokens] gives the same token to devices "${existingDevice}" and "${deviceName}". Each device needs its own token.`,
+      );
+    }
+    devicesByToken.set(token, deviceName);
+  }
 }
 
 export function parseConfig(content: string): Config {
@@ -151,10 +193,8 @@ export function parseConfig(content: string): Config {
     throw new Error("Config must specify a password.");
   }
 
-  // The error deliberately does not include the value, because a token that is
-  // not a string (or an empty one) would otherwise end up in logs.
-  if (config.openaiApi !== undefined && (typeof config.openaiApi.token !== "string" || config.openaiApi.token.trim() === "")) {
-    throw new Error("Config [openaiApi] section must specify a non-empty token.");
+  if (config.openaiApi !== undefined) {
+    validateOpenaiApiTokens(config.openaiApi);
   }
 
   if (config.cacheRetention !== undefined && config.cacheRetention !== "short" && config.cacheRetention !== "long") {

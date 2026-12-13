@@ -817,7 +817,7 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       (request.method === "GET" && pathname === "/v1/models") ||
       (request.method === "POST" && pathname === "/v1/chat/completions")
     ) {
-      void handleOpenAiApiRequest(request, response, config.openaiApi?.token, pathname);
+      void handleOpenAiApiRequest(request, response, config.openaiApi?.tokens, pathname);
     } else if (request.method === "POST" && pathname === "/bot/message") {
       void handleBotMessageRequest(request, response, config, pool);
     } else if (request.method === "POST" && pathname === "/bot/verify") {

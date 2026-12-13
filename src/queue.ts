@@ -228,23 +228,27 @@ async function resolveTargetAgent(
     };
   }
 
-  // External messages require both source and sender. Drop if either is missing.
-  if (source === undefined) {
-    return null;
-  }
-  // The OpenAI-compatible API has no per-device identity, so it never has a
-  // sender. It is the one source allowed through without one.
-  if (sender === undefined) {
-    if (source !== "openai-api") {
-      return null;
-    }
+  // The OpenAI-compatible API's sender is the name of the device whose token
+  // matched, not an identity. A device name must never be looked up as an owner
+  // identity or an allowlist entry, so this case comes before both checks.
+  // The handler always supplies a name; the source is the fallback label for a
+  // senderless call, which would otherwise carry no name at all.
+  if (source === "openai-api") {
     return {
       agentId: mainAgentId,
       senderIdentityId: undefined,
       senderAgentId: undefined,
-      senderLabel: source,
+      senderLabel: sender ?? source,
       isMainAgent: true,
     };
+  }
+
+  // External messages require both source and sender. Drop if either is missing.
+  if (source === undefined) {
+    return null;
+  }
+  if (sender === undefined) {
+    return null;
   }
 
   // If the sender matches the owner's configured identities, route to main agent

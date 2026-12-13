@@ -48,8 +48,8 @@ function makeRequest(method: string, body: string, authorization?: string): http
 
 interface SendOptions {
   authorization?: string;
-  // An undefined token means the [openaiApi] config section is absent.
-  token?: string;
+  // An undefined map means the [openaiApi] config section is absent.
+  tokens?: Record<string, string>;
 }
 
 async function send(method: "GET" | "POST", pathname: string, body: string = "{}", options: SendOptions = {}): Promise<MockResponse> {
@@ -57,13 +57,13 @@ async function send(method: "GET" | "POST", pathname: string, body: string = "{}
   await handleOpenAiApiRequest(
     makeRequest(method, body, options.authorization),
     response as unknown as http.ServerResponse,
-    options.token,
+    options.tokens,
     pathname,
   );
   return response;
 }
 
-const AUTHORIZED: SendOptions = { authorization: "Bearer secret-token", token: "secret-token" };
+const AUTHORIZED: SendOptions = { authorization: "Bearer secret-token", tokens: { glasses: "secret-token" } };
 
 function parsedBody(response: MockResponse): Record<string, unknown> {
   return JSON.parse(response.body ?? "{}") as Record<string, unknown>;
@@ -95,7 +95,7 @@ describe("handleOpenAiApiRequest", () => {
   ])("answers 401 and enqueues nothing when given $label", async ({ authorization }) => {
     const response = await send("POST", "/v1/chat/completions", JSON.stringify({ messages: [{ role: "user", content: "hi" }] }), {
       authorization,
-      token: "secret-token",
+      tokens: { glasses: "secret-token" },
     });
 
     expect(response.statusCode).toBe(401);
@@ -103,9 +103,34 @@ describe("handleOpenAiApiRequest", () => {
   });
 
   it("accepts a lowercase bearer scheme", async () => {
-    const response = await send("GET", "/v1/models", "", { authorization: "bearer secret-token", token: "secret-token" });
+    const response = await send("GET", "/v1/models", "", { authorization: "bearer secret-token", tokens: { glasses: "secret-token" } });
 
     expect(response.statusCode).toBe(200);
+  });
+
+  it("names the device whose token matched as the sender", async () => {
+    const tokens = { glasses: "glasses-token", watch: "watch-token" };
+
+    await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+      { authorization: "Bearer watch-token", tokens },
+    );
+
+    expect(enqueueMessage).toHaveBeenCalledWith("hi", "openai-api", "watch", undefined);
+  });
+
+  it("matches a token exactly rather than as a prefix of another device's token", async () => {
+    const tokens = { watch: "token", glasses: "token-glasses" };
+
+    const shortTokenResponse = await send("GET", "/v1/models", "", { authorization: "Bearer token", tokens });
+    const longTokenResponse = await send("GET", "/v1/models", "", { authorization: "Bearer token-glasses", tokens });
+    const prefixResponse = await send("GET", "/v1/models", "", { authorization: "Bearer tok", tokens });
+
+    expect(shortTokenResponse.statusCode).toBe(200);
+    expect(longTokenResponse.statusCode).toBe(200);
+    expect(prefixResponse.statusCode).toBe(401);
   });
 
   it("lists the single model", async () => {
@@ -131,7 +156,7 @@ describe("handleOpenAiApiRequest", () => {
       AUTHORIZED,
     );
 
-    expect(enqueueMessage).toHaveBeenCalledWith("And tomorrow?", "openai-api", undefined, undefined);
+    expect(enqueueMessage).toHaveBeenCalledWith("And tomorrow?", "openai-api", "glasses", undefined);
     expect(response.statusCode).toBe(200);
     const completion = parsedBody(response);
     expect(completion.object).toBe("chat.completion");
@@ -163,7 +188,7 @@ describe("handleOpenAiApiRequest", () => {
 
     expect(response.statusCode).toBe(200);
     expect(saveAttachment).toHaveBeenCalledWith(bytes, "image-1.jpeg", "image/jpeg");
-    expect(enqueueMessage).toHaveBeenCalledWith("What is this?", "openai-api", undefined, [
+    expect(enqueueMessage).toHaveBeenCalledWith("What is this?", "openai-api", "glasses", [
       {
         storedPath: "/tmp/upload-image-1.jpeg",
         originalFilename: "image-1.jpeg",
@@ -187,7 +212,7 @@ describe("handleOpenAiApiRequest", () => {
     );
 
     expect(response.statusCode).toBe(200);
-    expect(enqueueMessage).toHaveBeenCalledWith(undefined, "openai-api", undefined, [
+    expect(enqueueMessage).toHaveBeenCalledWith(undefined, "openai-api", "glasses", [
       {
         storedPath: "/tmp/upload-image-1.jpeg",
         originalFilename: "image-1.png",
@@ -218,7 +243,7 @@ describe("handleOpenAiApiRequest", () => {
 
     expect(response.statusCode).toBe(200);
     expect(saveAttachment).toHaveBeenCalledWith(bytes, "audio-1.wav", "audio/wav");
-    expect(enqueueMessage).toHaveBeenCalledWith("Answer what the wearer says in this audio.", "openai-api", undefined, [
+    expect(enqueueMessage).toHaveBeenCalledWith("Answer what the wearer says in this audio.", "openai-api", "glasses", [
       {
         storedPath: "/tmp/upload-image-1.jpeg",
         originalFilename: "audio-1.wav",
@@ -243,7 +268,7 @@ describe("handleOpenAiApiRequest", () => {
 
     expect(response.statusCode).toBe(200);
     expect(saveAttachment).toHaveBeenCalledWith(bytes, "audio-1.mp3", "audio/mpeg");
-    expect(enqueueMessage).toHaveBeenCalledWith(undefined, "openai-api", undefined, [
+    expect(enqueueMessage).toHaveBeenCalledWith(undefined, "openai-api", "glasses", [
       {
         storedPath: "/tmp/upload-image-1.jpeg",
         originalFilename: "audio-1.mp3",
@@ -417,7 +442,7 @@ describe("handleOpenAiApiRequest", () => {
     expect(enqueueMessage).toHaveBeenCalledWith(
       "Ask the glasses something.",
       "openai-api",
-      undefined,
+      "glasses",
       undefined,
       undefined,
       undefined,
@@ -547,7 +572,7 @@ describe("handleOpenAiApiRequest", () => {
       AUTHORIZED,
     );
 
-    expect(enqueueMessage).toHaveBeenCalledWith("hi", "openai-api", undefined, undefined);
+    expect(enqueueMessage).toHaveBeenCalledWith("hi", "openai-api", "glasses", undefined);
   });
 
   it.each([
@@ -635,7 +660,7 @@ describe("handleOpenAiApiRequest", () => {
     );
 
     expect(response.statusCode).toBe(200);
-    expect(enqueueMessage).toHaveBeenCalledWith("hi", "openai-api", undefined, undefined);
+    expect(enqueueMessage).toHaveBeenCalledWith("hi", "openai-api", "glasses", undefined);
   });
 
   it.each([

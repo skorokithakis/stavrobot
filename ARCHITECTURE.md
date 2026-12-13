@@ -1372,8 +1372,12 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
   - `[signal]` — enables Signal bridge integration (separate Docker profile).
   - The bot channel has no section. It is always registered and works only when
     `publicHostname` is an `https` URL; see "Bot channel".
-  - `[openaiApi]` — enables the OpenAI-compatible API routes below. `token` must be a
-    non-empty string.
+  - `[openaiApi]` — enables the OpenAI-compatible API routes below.
+    `[openaiApi.tokens]` maps each device name to its own non-empty token; the
+    name of the token a request presents is that request's client name. Startup
+    fails on the old single `token` key, an empty or missing table, a non-string
+    or empty token, or two devices that share a token. Errors never contain a
+    token value.
 
 ---
 
@@ -1382,9 +1386,12 @@ to the endpoint (as `reasoning_effort` for `openai-completions`). It is ignored 
 Two routes let an OpenAI Chat Completions client talk to the main agent. The
 first client is the Even Realities G2 glasses, which cannot send Basic auth, so
 the routes are public in `isPublicRoute()` and the handler checks
-`Authorization: Bearer <token>` against `[openaiApi].token` instead. The token is
-compared through sha256 digests with `timingSafeEqual`, the same approach as
-`checkBasicAuth`, and is never logged.
+`Authorization: Bearer <token>` against the `[openaiApi.tokens]` table instead.
+Every entry is compared through sha256 digests with `timingSafeEqual`, the same
+approach as `checkBasicAuth`, and the loop runs over all entries so the result
+does not depend on map order. Neither a token nor any part of one is ever
+logged. The name of the device whose token matched becomes the message's sender,
+so the owner can tell devices apart in the transcript.
 
 - `GET /v1/models` returns `{"object":"list","data":[{"id":"stavrobot","object":"model"}]}`.
 - `POST /v1/chat/completions` normally reads the last message with role `user`
@@ -1395,8 +1402,8 @@ compared through sha256 digests with `timingSafeEqual`, the same approach as
   `input_audio` parts are decoded from their base64 `data` field, saved the same
   way, and passed as `audio/wav` or `audio/mpeg` attachments; the agent
   transcribes them with its own tools. The text is enqueued with
-  `enqueueMessage(text, "openai-api")`, with no sender (the agent sees
-  `Sender: openai-api`), and the request waits for the reply. A message with at
+  `enqueueMessage(text, "openai-api", <device name>)`, so the agent sees
+  `Sender: <device name>`, and the request waits for the reply. A message with at
   least one image or audio part needs no text; `enqueueMessage` then receives
   `undefined` as the text. The response is a non-streaming `chat.completion`
   object that echoes the request's `model` (or `stavrobot`).
@@ -1479,7 +1486,7 @@ requests. The request holds the HTTP connection open for the whole agent turn.
 | `"email"` | Email webhook |
 | `"bot"` | Another Stavrobot instance, through `POST /bot/message` (sender is the peer's host name) |
 | `"pebble-index"` | Pebble Index ring webhook |
-| `"openai-api"` | OpenAI-compatible chat completions endpoint |
+| `"openai-api"` | OpenAI-compatible chat completions endpoint (sender is the device name from `[openaiApi.tokens]`) |
 | `"cron"` | Scheduler |
 | `"coder"` | Coder agent callback |
 | `"plugin:<name>/<tool>"` | Async plugin tool callback |
@@ -1495,10 +1502,11 @@ main agent or a subagent. External sources that are chat channels (the channels
 with `gated` set in the channel table) go through allowlist + interlocutor lookup to
 determine the target agent. Any other source (such as `pebble-index`) routes directly to the
 main agent without those gates. Every message needs both a source and a sender, and a
-message missing either is dropped, with one exception: `openai-api` has no per-device
-identity, so it is let through
-without a sender. A senderless message is labelled with its source name, so the agent
-sees `Sender: openai-api`. `openai-api` is not a channel in the channel table
+message missing either is dropped, except `openai-api`: its sender is a device name from
+`[openaiApi.tokens]`, not an identity, so it is handled before the owner and gated checks
+(a device name must never match an owner identity or an allowlist entry) and it is let
+through even without a sender, which then falls back to the source name. The sender is the
+label, so the agent sees `Sender: <device name>`. `openai-api` is not a channel in the channel table
 (`src/channels.ts`), so it never steers a running turn and never triggers a typing indicator.
 
 ## Channels (src/channels.ts)

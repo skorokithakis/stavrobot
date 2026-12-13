@@ -66,6 +66,50 @@ describe("parseConfig", (): void => {
   });
 });
 
+describe("parseConfig openaiApi validation", (): void => {
+  function withOpenaiApi(section: string): string {
+    return `${BASE_TOML}\n[openaiApi]\n${section}\n`;
+  }
+
+  it("accepts a table of device names to tokens", (): void => {
+    const config = parseConfig(withOpenaiApi('[openaiApi.tokens]\nglasses = "glasses-token"\nwatch = "watch-token"'));
+
+    expect(config.openaiApi?.tokens).toEqual({ glasses: "glasses-token", watch: "watch-token" });
+  });
+
+  it("rejects the old single token key", (): void => {
+    expect(() => parseConfig(withOpenaiApi('token = "old-token"'))).toThrow(/\[openaiApi\.tokens\]/);
+  });
+
+  it("rejects a section with no tokens table, an empty one, or a non-table one", (): void => {
+    expect(() => parseConfig(withOpenaiApi(""))).toThrow(/tokens/);
+    expect(() => parseConfig(withOpenaiApi("[openaiApi.tokens]"))).toThrow(/at least one device/);
+    expect(() => parseConfig(withOpenaiApi('tokens = "glasses-token"'))).toThrow(/must be a table/);
+  });
+
+  it("rejects an empty or non-string token without printing it", (): void => {
+    for (const token of ['""', "5"]) {
+      let message = "";
+      try {
+        parseConfig(withOpenaiApi(`[openaiApi.tokens]\nglasses = ${token}`));
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message).toMatch(/device "glasses"/);
+    }
+  });
+
+  it("rejects two devices that share a token", (): void => {
+    expect(() => parseConfig(withOpenaiApi('[openaiApi.tokens]\nglasses = "same"\nwatch = "same"'))).toThrow(
+      /"glasses" and "watch"/,
+    );
+  });
+
+  it("rejects an empty device name", (): void => {
+    expect(() => parseConfig(withOpenaiApi('[openaiApi.tokens]\n"" = "glasses-token"'))).toThrow(/empty device name/);
+  });
+});
+
 describe("getConfigPath", (): void => {
   it("falls back to config.toml when CONFIG_PATH is empty", (): void => {
     const previousConfigPath = process.env.CONFIG_PATH;

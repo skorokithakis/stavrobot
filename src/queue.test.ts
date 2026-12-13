@@ -540,18 +540,39 @@ describe("message routing", () => {
     expect(mockResolveInterlocutor).not.toHaveBeenCalled();
   });
 
-  it("routes the senderless openai-api source to the main agent under its own name", async () => {
+  it("routes the openai-api source to the main agent labelled with the device name", async () => {
     mockHandlePrompt.mockResolvedValueOnce("reply");
-    const result = await enqueueMessage("hello", "openai-api");
+    const result = await enqueueMessage("hello", "openai-api", "glasses");
 
     expect(result).toBe("reply");
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
     const routingArgument = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
     expect(routingArgument.isMainAgent).toBe(true);
     expect(routingArgument.agentId).toBe(1);
-    expect(routingArgument.senderLabel).toBe("openai-api");
+    expect(routingArgument.senderLabel).toBe("glasses");
     expect(mockIsInAllowlist).not.toHaveBeenCalled();
     expect(mockResolveInterlocutor).not.toHaveBeenCalled();
+  });
+
+  it("never treats an openai-api device name as the owner identity", async () => {
+    mockIsOwnerIdentity.mockReturnValue(true);
+    mockHandlePrompt.mockResolvedValueOnce("reply");
+
+    await enqueueMessage("hello", "openai-api", "owner:telegram");
+
+    const routingArgument = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
+    expect(routingArgument.senderLabel).toBe("owner:telegram");
+    expect(mockIsOwnerIdentity).not.toHaveBeenCalled();
+    expect(mockIsInAllowlist).not.toHaveBeenCalled();
+  });
+
+  it("labels a senderless openai-api message with its source name", async () => {
+    mockHandlePrompt.mockResolvedValueOnce("reply");
+
+    await enqueueMessage("hello", "openai-api");
+
+    const routingArgument = mockHandlePrompt.mock.calls[0][4] as RoutingResult;
+    expect(routingArgument.senderLabel).toBe("openai-api");
   });
 
   it("drops any other non-gated source that has no sender", async () => {

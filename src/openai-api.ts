@@ -75,22 +75,32 @@ async function readRequestBody(
   return Buffer.concat(chunks).toString("utf-8");
 }
 
-function checkBearerToken(request: http.IncomingMessage, token: string): boolean {
+// Returns the device name of the token the request presents, or undefined when
+// the header is missing, malformed, or matches no device. Every entry is
+// compared so the work done does not reveal which device (if any) matched, and
+// the result does not depend on the map's order.
+function matchBearerToken(request: http.IncomingMessage, tokens: Record<string, string>): string | undefined {
   const authHeader = request.headers["authorization"];
   if (authHeader === undefined) {
-    return false;
+    return undefined;
   }
   // The scheme is matched case-insensitively, as RFC 9110 requires for it.
   const match = /^bearer +/i.exec(authHeader);
   if (match === null) {
-    return false;
+    return undefined;
   }
   // Compare sha256 digests rather than the raw tokens so the lengths passed to
   // timingSafeEqual are always equal (it throws on length mismatch) and the
   // comparison runs in constant time to avoid timing-based token recovery.
   const providedDigest = createHash("sha256").update(authHeader.slice(match[0].length)).digest();
-  const expectedDigest = createHash("sha256").update(token).digest();
-  return timingSafeEqual(providedDigest, expectedDigest);
+  let matchedDeviceName: string | undefined;
+  for (const [deviceName, token] of Object.entries(tokens)) {
+    const expectedDigest = createHash("sha256").update(token).digest();
+    if (timingSafeEqual(providedDigest, expectedDigest) && matchedDeviceName === undefined) {
+      matchedDeviceName = deviceName;
+    }
+  }
+  return matchedDeviceName;
 }
 
 function sendJson(response: http.ServerResponse, status: number, payload: unknown, headers: Record<string, string> = {}): void {
@@ -449,20 +459,21 @@ function audioFilename(index: number, format: string): string {
   return `audio-${index + 1}.${format}`;
 }
 
-// A missing token means the [openaiApi] section is absent, in which case both
-// routes answer 404 so that the feature is not discoverable when it is off.
+// A missing tokens map means the [openaiApi] section is absent, in which case
+// both routes answer 404 so that the feature is not discoverable when it is off.
 export async function handleOpenAiApiRequest(
   request: http.IncomingMessage,
   response: http.ServerResponse,
-  token: string | undefined,
+  tokens: Record<string, string> | undefined,
   pathname: string,
 ): Promise<void> {
-  if (token === undefined) {
+  if (tokens === undefined) {
     sendJson(response, 404, { error: "Not found" });
     return;
   }
 
-  if (!checkBearerToken(request, token)) {
+  const clientName = matchBearerToken(request, tokens);
+  if (clientName === undefined) {
     log.info("[stavrobot] OpenAI API request rejected: invalid or missing Authorization header:", pathname);
     sendError(response, 401, "Unauthorized", { "WWW-Authenticate": "Bearer" });
     return;
@@ -545,10 +556,10 @@ export async function handleOpenAiApiRequest(
     const extraTools = clientTools.map((definition) => createClientTool(definition, recordedCalls));
 
     const model = typeof bodyObject.model === "string" ? bodyObject.model : MODEL_ID;
-    log.info("[stavrobot] OpenAI API chat completion received, attachments:", attachments.length, "continuation:", conversationInput.isContinuation, "client tools:", clientTools.length);
+    log.info("[stavrobot] OpenAI API chat completion received, client:", clientName, "attachments:", attachments.length, "continuation:", conversationInput.isContinuation, "client tools:", clientTools.length);
     const reply = extraTools.length > 0
-      ? await enqueueMessage(text, "openai-api", undefined, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools)
-      : await enqueueMessage(text, "openai-api", undefined, attachments.length > 0 ? attachments : undefined);
+      ? await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools)
+      : await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined);
     log.info("[stavrobot] OpenAI API chat completion finished, reply length:", reply.length, "client tool calls:", recordedCalls.length);
 
     const message: Record<string, unknown> = { role: "assistant", content: reply };
