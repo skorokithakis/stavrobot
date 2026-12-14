@@ -363,10 +363,19 @@ params, and truncated result at `info` level.
   `compactions` tables from the table scan.
 - Subagents skip the generic table scan entirely and search only their own messages,
   memories, and scratchpad entries.
-- Searches `messages` separately with a JSON-aware text extraction query.
+- Searches `messages` separately: the text is extracted from the JSON content by
+  `message_search_text(json)` (migration 4) and matched with `to_tsvector` /
+  `plainto_tsquery`. The expression and the `role IN ('user', 'assistant')` predicate
+  match the partial GIN index `messages_full_text_search`, so the search does not have
+  to build a tsvector for every row.
 - If `config.embeddings` is present (OpenAI API key), also runs a semantic vector
   search on `message_embeddings` and merges results via Reciprocal Rank Fusion (RRF,
   k=60).
+- The generic table scan, the message full-text search and the semantic search are
+  independent, so they run concurrently and a search costs as long as the slowest step.
+  Each step logs its duration at `debug` level, with the OpenAI embedding call and the
+  vector query timed separately, so production logs can show whether a vector index is
+  needed.
 - The automatic pre-turn search in `src/agent/index.ts` calls `runSearch` with the
   main agent id, so it only returns main-agent knowledge rows. Its result block is
   appended to the user message text before that message is saved, so the reloaded
@@ -1105,6 +1114,20 @@ transaction, and the applied number is kept in the `schema_version` table. Migra
 not always additive: migration 2 changes `stored_files.id` from SERIAL to TEXT and drops
 its sequence, so an app build from before it cannot save stored files on an upgraded
 database.
+
+Migration 4 adds the message full-text search index. `message_search_text(content json)`
+is an `IMMUTABLE` SQL function in the public schema that returns the searchable text of a
+message: the inner `content` value when it is a string, the concatenated `text` parts when
+it is an array, and `''` otherwise. It lives in a function because Postgres does not allow
+a subquery inside an index expression. The function keeps only the first 100,000 characters
+of a message, because Postgres rejects a tsvector over 1 MB and, with the expression
+indexed, that rejection would fail the message INSERT instead of the search; text past that
+point is not searchable. The partial GIN index
+`messages_full_text_search` covers `to_tsvector('english', message_search_text(content))`
+`WHERE role IN ('user', 'assistant')`, mirroring the query in `src/search.ts`. The index is
+partial so that tool results, which can be very large, are neither indexed nor searched. A
+change to the expression or that predicate in the query without a matching index change
+drops the search back to a sequential scan.
 
 ---
 

@@ -310,6 +310,49 @@ const migrations: Migration[] = [
     // this check moves the rejection back to write time.
     await client.query("ALTER TABLE messages ADD CONSTRAINT messages_content_is_jsonb CHECK ((content::jsonb) IS NOT NULL)");
   },
+
+  // Migration 4: message full-text search parsed the JSON content and built a
+  // tsvector for every row on every search, which took seconds over a large
+  // history. The GIN index below lets the planner answer the same expression from
+  // an index instead of a sequential scan.
+  //
+  // The extraction lives in a function because Postgres does not allow a subquery
+  // inside an index expression.
+  //
+  // The index is partial on role IN ('user', 'assistant') for two reasons: the
+  // search query has the same predicate, and tool results, which can be very
+  // large, never need to be searchable.
+  //
+  // left(..., 100000) caps the indexed text. Postgres rejects a tsvector over 1 MB,
+  // and once the expression is indexed that rejection would fail the INSERT of the
+  // message rather than the search. A tsvector costs a few bytes per character of
+  // input, so 100,000 characters stays well below the limit. The trade-off is that
+  // text after the first 100,000 characters of a message is not found by
+  // full-text search.
+  async (client) => {
+    await client.query(`
+      CREATE FUNCTION message_search_text(content json) RETURNS text
+      LANGUAGE sql IMMUTABLE
+      AS $$
+        SELECT left((
+          CASE
+            WHEN json_typeof(content->'content') = 'string' THEN content->>'content'
+            WHEN json_typeof(content->'content') = 'array' THEN (
+              SELECT coalesce(string_agg(part->>'text', ' '), '')
+              FROM json_array_elements(content->'content') AS part
+              WHERE part->>'type' = 'text'
+            )
+            ELSE ''
+          END
+        ), 100000)
+      $$
+    `);
+    await client.query(`
+      CREATE INDEX messages_full_text_search
+        ON messages USING GIN (to_tsvector('english', message_search_text(content)))
+        WHERE role IN ('user', 'assistant')
+    `);
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

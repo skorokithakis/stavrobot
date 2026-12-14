@@ -244,10 +244,92 @@ describe("runSearch — agent scoping", () => {
   });
 });
 
+describe("runSearch — step concurrency", () => {
+  // The three searches used to run one after another, so the wall time was the sum
+  // of the three. Each step is held on a gate here, so a sequential implementation
+  // never gets more than one step in flight and the wait below times out.
+  it("starts the table scan, the message full-text search and the embedding call before any of them finishes", async () => {
+    const releaseFunctions: (() => void)[] = [];
+    function gate(): Promise<void> {
+      return new Promise<void>((resolve) => {
+        releaseFunctions.push(resolve);
+      });
+    }
+
+    const tableGate = gate();
+    const fullTextGate = gate();
+    const embeddingGate = gate();
+    const started: string[] = [];
+
+    const pool = makeMockPool((text) => {
+      if (isColumnDiscoveryQuery(text)) {
+        return Promise.resolve({
+          rows: [{ table_name: "notes", column_name: "body", has_created_at: false }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      if (isFullTextMessageQuery(text)) {
+        started.push("full-text");
+        return fullTextGate.then(() => ({ rows: [], rowCount: 0 } as unknown as QueryResult));
+      }
+      if (isSemanticMessageQuery(text)) {
+        return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+      }
+      started.push("table");
+      return tableGate.then(() => ({ rows: [], rowCount: 0 } as unknown as QueryResult));
+    });
+    fetchEmbeddingsMock.mockImplementation(() => {
+      started.push("embedding");
+      return embeddingGate.then(() => [[0.1, 0.2]]);
+    });
+
+    const search = runSearch(pool, "test", 5, 1, embeddingsConfig);
+    try {
+      await vi.waitFor(() => {
+        expect(started).toEqual(expect.arrayContaining(["table", "full-text", "embedding"]));
+      });
+    } finally {
+      for (const release of releaseFunctions) {
+        release();
+      }
+    }
+
+    const results = await search;
+    expect(results.messages).toEqual([]);
+  });
+});
+
+describe("runSearch — step failure", () => {
+  it("rejects when the table scan fails while the other steps are still in flight", async () => {
+    const pool = makeMockPool((text) => {
+      if (isColumnDiscoveryQuery(text)) {
+        return Promise.resolve({
+          rows: [{ table_name: "notes", column_name: "body", has_created_at: false }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      if (isFullTextMessageQuery(text)) {
+        // Rejects after the table scan has already failed, so the step is still
+        // running when runSearch has returned its error.
+        return new Promise<QueryResult>((_resolve, reject) => {
+          setTimeout(() => { reject(new Error("full-text failed")); }, 0);
+        });
+      }
+      return Promise.reject(new Error("table scan failed"));
+    });
+
+    await expect(runSearch(pool, "test", 5, 1, undefined)).rejects.toThrow("table scan failed");
+    // Any rejection from the still-running step that nobody handles fails the test
+    // run here, which is what the Promise.all in runSearch has to prevent.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+});
+
 describe("runSearch — table result row capping", () => {
-  // Builds a pool that returns one fake table with `rowCount` rows.
+  // Builds a pool that returns one fake table with `rowCount` rows. Queries are
+  // dispatched by the table they select from, not by call order, so the tests do
+  // not care how the searches are interleaved.
   function poolWithTableRows(rowCount: number): Pool {
-    let tableQueryCount = 0;
     return makeMockPool((text) => {
       if (isColumnDiscoveryQuery(text)) {
         // Return one fake table with one text column.
@@ -256,12 +338,9 @@ describe("runSearch — table result row capping", () => {
           rowCount: 1,
         } as unknown as QueryResult);
       }
-      if (!isFullTextMessageQuery(text) && !isSemanticMessageQuery(text)) {
-        tableQueryCount++;
-        if (tableQueryCount === 1) {
-          const rows = Array.from({ length: rowCount }, (_, i) => ({ id: i + 1, body: `row${i + 1}` }));
-          return Promise.resolve({ rows, rowCount } as unknown as QueryResult);
-        }
+      if (text.includes(`FROM "notes"`)) {
+        const rows = Array.from({ length: rowCount }, (_, i) => ({ id: i + 1, body: `row${i + 1}` }));
+        return Promise.resolve({ rows, rowCount } as unknown as QueryResult);
       }
       return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
     });
@@ -269,7 +348,9 @@ describe("runSearch — table result row capping", () => {
 
   // Builds a pool that returns rows for two different tables.
   function poolWithTwoTableResults(firstCount: number, secondCount: number): Pool {
-    let tableQueryCount = 0;
+    const tableRows = (count: number, column: string, prefix: string): Record<string, unknown>[] =>
+      Array.from({ length: count }, (_, i) => ({ id: i + 1, [column]: `${prefix}${i}` }));
+
     return makeMockPool((text) => {
       if (isColumnDiscoveryQuery(text)) {
         return Promise.resolve({
@@ -280,16 +361,13 @@ describe("runSearch — table result row capping", () => {
           rowCount: 2,
         } as unknown as QueryResult);
       }
-      if (!isFullTextMessageQuery(text) && !isSemanticMessageQuery(text)) {
-        tableQueryCount++;
-        if (tableQueryCount === 1) {
-          const rows = Array.from({ length: firstCount }, (_, i) => ({ id: i + 1, body: `a${i}` }));
-          return Promise.resolve({ rows, rowCount: firstCount } as unknown as QueryResult);
-        }
-        if (tableQueryCount === 2) {
-          const rows = Array.from({ length: secondCount }, (_, i) => ({ id: i + 1, title: `b${i}` }));
-          return Promise.resolve({ rows, rowCount: secondCount } as unknown as QueryResult);
-        }
+      if (text.includes(`FROM "notes"`)) {
+        const rows = tableRows(firstCount, "body", "a");
+        return Promise.resolve({ rows, rowCount: firstCount } as unknown as QueryResult);
+      }
+      if (text.includes(`FROM "tasks"`)) {
+        const rows = tableRows(secondCount, "title", "b");
+        return Promise.resolve({ rows, rowCount: secondCount } as unknown as QueryResult);
       }
       return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
     });

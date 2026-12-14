@@ -4,6 +4,7 @@ import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import type { EmbeddingsConfig } from "./config.js";
 import { fetchEmbeddings, extractText } from "./embeddings.js";
 import { getMainAgentId, loadLatestCompaction } from "./database.js";
+import type { Compaction } from "./database.js";
 import { encodeToToon } from "./toon.js";
 import { log } from "./log.js";
 import { toolSuccess } from "./tool-result.js";
@@ -68,14 +69,21 @@ function capTableResults(tableResults: TableResult[]): TableResult[] {
   return capped;
 }
 
-export async function runSearch(
+interface SemanticResults {
+  ranks: Map<number, number>;
+  rows: Map<number, MessageRow>;
+  queryEmbedding?: number[];
+}
+
+async function searchTables(
   pool: pg.Pool,
   query: string,
   limit: number,
   agentId: number,
-  embeddingsConfig?: EmbeddingsConfig,
-): Promise<SearchResults> {
-  const isMainAgent = agentId === getMainAgentId();
+  isMainAgent: boolean,
+): Promise<TableResult[]> {
+  const start = Date.now();
+
   const columnsResult = await pool.query<ColumnRow>(
     `SELECT
        c.table_name,
@@ -149,110 +157,147 @@ export async function runSearch(
     }
   }
 
+  log.debug(`[stavrobot] search: table scan took ${Date.now() - start}ms`);
+  return tableResults;
+}
+
+async function searchMessagesFullText(
+  pool: pg.Pool,
+  query: string,
+  limit: number,
+  agentId: number,
+  compaction: Compaction | null,
+): Promise<MessageRow[]> {
+  const start = Date.now();
+
+  // Full-text search on messages. The text extraction lives in the
+  // message_search_text function (migration 4) because the partial GIN index is
+  // built on exactly this expression, and Postgres does not allow a subquery inside
+  // an index expression. The role predicate and the expression below have to stay
+  // identical to the index, or the planner silently falls back to a sequential scan.
+  const compactionClause = compaction !== null ? "AND m.id <= $4" : "";
+  const params: unknown[] = compaction !== null
+    ? [query, limit, agentId, compaction.upToMessageId]
+    : [query, limit, agentId];
+  const result = await pool.query<MessageRow>(
+    `SELECT m.id, m.role, m.content, m.created_at
+     FROM messages m
+     WHERE m.role IN ('user', 'assistant')
+       AND m.agent_id = $3
+       ${compactionClause}
+       AND to_tsvector('english', message_search_text(m.content)) @@ plainto_tsquery('english', $1)
+     ORDER BY m.created_at DESC
+     LIMIT $2`,
+    params,
+  );
+  log.debug(`[stavrobot] search: messages full-text returned ${result.rows.length} match(es)`);
+  log.debug(`[stavrobot] search: messages full-text took ${Date.now() - start}ms`);
+  return result.rows;
+}
+
+async function searchMessagesSemantic(
+  pool: pg.Pool,
+  query: string,
+  limit: number,
+  agentId: number,
+  compaction: Compaction | null,
+  embeddingsConfig: EmbeddingsConfig,
+): Promise<SemanticResults> {
+  const start = Date.now();
+  const results: SemanticResults = { ranks: new Map(), rows: new Map() };
+
+  const truncatedQuery = query.slice(0, TEXT_TRUNCATION_LIMIT);
+  try {
+    const embeddingStart = Date.now();
+    const embeddings = await fetchEmbeddings([truncatedQuery], embeddingsConfig.apiKey);
+    log.debug(`[stavrobot] search: embedding call took ${Date.now() - embeddingStart}ms`);
+    // Kept on the result before the vector query runs, so a failed query still
+    // returns the embedding the callers can reuse.
+    const queryEmbedding = embeddings[0];
+    results.queryEmbedding = queryEmbedding;
+    const queryVector = `[${queryEmbedding.join(",")}]`;
+
+    const compactionClause = compaction !== null ? "AND m.id <= $4" : "";
+    const params: unknown[] = compaction !== null
+      ? [queryVector, limit, agentId, compaction.upToMessageId]
+      : [queryVector, limit, agentId];
+    const vectorStart = Date.now();
+    const semanticResult = await pool.query<MessageRow>(
+      `SELECT m.id, m.role, m.content, m.created_at
+       FROM messages m
+       JOIN message_embeddings me ON me.message_id = m.id
+       WHERE m.role IN ('user', 'assistant')
+         AND m.agent_id = $3
+         ${compactionClause}
+       ORDER BY me.embedding <=> $1
+       LIMIT $2`,
+      params,
+    );
+    log.debug(`[stavrobot] search: vector query took ${Date.now() - vectorStart}ms`);
+    log.debug(`[stavrobot] search: messages semantic returned ${semanticResult.rows.length} match(es)`);
+
+    for (let index = 0; index < semanticResult.rows.length; index++) {
+      const row = semanticResult.rows[index];
+      results.ranks.set(row.id, index + 1);
+      results.rows.set(row.id, row);
+    }
+  } catch (error) {
+    log.error("[stavrobot] search: semantic search failed, falling back to full-text only:", error instanceof Error ? error.message : String(error));
+  }
+
+  log.debug(`[stavrobot] search: messages semantic took ${Date.now() - start}ms`);
+  return results;
+}
+
+export async function runSearch(
+  pool: pg.Pool,
+  query: string,
+  limit: number,
+  agentId: number,
+  embeddingsConfig?: EmbeddingsConfig,
+): Promise<SearchResults> {
+  const isMainAgent = agentId === getMainAgentId();
+
   // Load the latest compaction to determine which messages are already in the
   // agent's active context. Messages with id > compaction.upToMessageId are
   // still in context and are excluded from search results to avoid redundancy.
   // When no compaction exists, all messages are in context but search is still
   // useful, so no exclusion is applied.
   const compaction = await loadLatestCompaction(pool, agentId);
-
-  // Build the optional upper-bound clause. When a compaction exists, restrict
-  // to messages at or before the compaction boundary (those are the archived
-  // messages no longer in the active context window).
-  const compactionClause = compaction !== null ? "AND m.id <= $4" : "";
-  const compactionParam = compaction !== null ? compaction.upToMessageId : null;
-
   if (compaction !== null) {
     log.debug(`[stavrobot] search: excluding messages with id > ${compaction.upToMessageId} (still in active context)`);
   } else {
     log.debug("[stavrobot] search: no compaction found, searching all messages");
   }
 
-  // Full-text search on messages. We extract only the text parts from the
-  // JSON content to avoid hitting Postgres's 1MB tsvector limit that would
-  // be triggered by casting the whole blob (which includes metadata, model
-  // info, usage stats, etc.). User messages may store their inner content as
-  // a plain string; assistant messages store it as an array of typed parts.
-  const fullTextParams: unknown[] = compaction !== null
-    ? [query, limit, agentId, compactionParam]
-    : [query, limit, agentId];
-  const fullTextResult = await pool.query<MessageRow>(
-    `SELECT m.id, m.role, m.content, m.created_at
-     FROM messages m
-     WHERE m.role IN ('user', 'assistant')
-       AND m.agent_id = $3
-       ${compactionClause}
-       AND to_tsvector('english',
-         CASE
-           WHEN json_typeof(m.content->'content') = 'string' THEN m.content->>'content'
-           WHEN json_typeof(m.content->'content') = 'array' THEN (
-             SELECT coalesce(string_agg(part->>'text', ' '), '')
-             FROM json_array_elements(m.content->'content') AS part
-             WHERE part->>'type' = 'text'
-           )
-           ELSE ''
-         END
-       ) @@ plainto_tsquery('english', $1)
-     ORDER BY m.created_at DESC
-     LIMIT $2`,
-    fullTextParams,
-  );
-  log.debug(`[stavrobot] search: messages full-text returned ${fullTextResult.rows.length} match(es)`);
+  // The three searches are independent, so they run together and the search costs
+  // as long as the slowest one. Promise.all attaches a handler to every step
+  // immediately, so a step that rejects after another one has already failed
+  // runSearch is not reported as an unhandled rejection.
+  const [tableResults, fullTextRows, semantic] = await Promise.all([
+    searchTables(pool, query, limit, agentId, isMainAgent),
+    searchMessagesFullText(pool, query, limit, agentId, compaction),
+    embeddingsConfig === undefined
+      ? Promise.resolve<SemanticResults>({ ranks: new Map(), rows: new Map() })
+      : searchMessagesSemantic(pool, query, limit, agentId, compaction, embeddingsConfig),
+  ]);
 
   // Assign RRF ranks to full-text results (1-indexed).
   const fullTextRanks = new Map<number, number>();
-  for (let i = 0; i < fullTextResult.rows.length; i++) {
-    fullTextRanks.set(fullTextResult.rows[i].id, i + 1);
-  }
-
-  // Semantic search on messages when embeddings are configured.
-  const semanticRanks = new Map<number, number>();
-  const semanticRows = new Map<number, MessageRow>();
-  let queryEmbedding: number[] | undefined;
-
-  if (embeddingsConfig !== undefined) {
-    const truncatedQuery = query.slice(0, TEXT_TRUNCATION_LIMIT);
-    try {
-      const embeddings = await fetchEmbeddings([truncatedQuery], embeddingsConfig.apiKey);
-      queryEmbedding = embeddings[0];
-      const queryVector = `[${queryEmbedding.join(",")}]`;
-
-      const semanticParams: unknown[] = compaction !== null
-        ? [queryVector, limit, agentId, compactionParam]
-        : [queryVector, limit, agentId];
-      const semanticResult = await pool.query<MessageRow>(
-        `SELECT m.id, m.role, m.content, m.created_at
-         FROM messages m
-         JOIN message_embeddings me ON me.message_id = m.id
-         WHERE m.role IN ('user', 'assistant')
-           AND m.agent_id = $3
-           ${compactionClause}
-         ORDER BY me.embedding <=> $1
-         LIMIT $2`,
-        semanticParams,
-      );
-      log.debug(`[stavrobot] search: messages semantic returned ${semanticResult.rows.length} match(es)`);
-
-      for (let i = 0; i < semanticResult.rows.length; i++) {
-        const row = semanticResult.rows[i];
-        semanticRanks.set(row.id, i + 1);
-        semanticRows.set(row.id, row);
-      }
-    } catch (error) {
-      log.error("[stavrobot] search: embedding call failed, falling back to full-text only:", error instanceof Error ? error.message : String(error));
-    }
+  for (let i = 0; i < fullTextRows.length; i++) {
+    fullTextRanks.set(fullTextRows[i].id, i + 1);
   }
 
   // Merge full-text and semantic results using Reciprocal Rank Fusion.
   const allMessageIds = new Set<number>([
-    ...fullTextResult.rows.map((row) => row.id),
-    ...semanticRanks.keys(),
+    ...fullTextRows.map((row) => row.id),
+    ...semantic.ranks.keys(),
   ]);
 
   const mergedMessages: RankedMessage[] = [];
   for (const messageId of allMessageIds) {
     const ftRank = fullTextRanks.get(messageId);
-    const semRank = semanticRanks.get(messageId);
+    const semRank = semantic.ranks.get(messageId);
 
     let score = 0;
     if (ftRank !== undefined) {
@@ -263,7 +308,7 @@ export async function runSearch(
     }
 
     // Prefer the row from full-text results; fall back to semantic results.
-    const row = fullTextResult.rows.find((r) => r.id === messageId) ?? semanticRows.get(messageId);
+    const row = fullTextRows.find((candidate) => candidate.id === messageId) ?? semantic.rows.get(messageId);
     if (row === undefined) {
       continue;
     }
@@ -275,7 +320,7 @@ export async function runSearch(
   mergedMessages.sort((a, b) => b.score - a.score);
   const topMessages = mergedMessages.slice(0, limit);
 
-  return { tableResults: capTableResults(tableResults), messages: topMessages, queryEmbedding };
+  return { tableResults: capTableResults(tableResults), messages: topMessages, queryEmbedding: semantic.queryEmbedding };
 }
 
 export function createSearchTool(pool: pg.Pool, getCurrentAgentId: () => number, embeddingsConfig?: EmbeddingsConfig): AgentTool {
