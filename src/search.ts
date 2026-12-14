@@ -169,7 +169,7 @@ export async function runSearch(
   }
 
   // Full-text search on messages. We extract only the text parts from the
-  // JSONB content to avoid hitting Postgres's 1MB tsvector limit that would
+  // JSON content to avoid hitting Postgres's 1MB tsvector limit that would
   // be triggered by casting the whole blob (which includes metadata, model
   // info, usage stats, etc.). User messages may store their inner content as
   // a plain string; assistant messages store it as an array of typed parts.
@@ -184,10 +184,10 @@ export async function runSearch(
        ${compactionClause}
        AND to_tsvector('english',
          CASE
-           WHEN jsonb_typeof(m.content->'content') = 'string' THEN m.content->>'content'
-           WHEN jsonb_typeof(m.content->'content') = 'array' THEN (
+           WHEN json_typeof(m.content->'content') = 'string' THEN m.content->>'content'
+           WHEN json_typeof(m.content->'content') = 'array' THEN (
              SELECT coalesce(string_agg(part->>'text', ' '), '')
-             FROM jsonb_array_elements(m.content->'content') AS part
+             FROM json_array_elements(m.content->'content') AS part
              WHERE part->>'type' = 'text'
            )
            ELSE ''

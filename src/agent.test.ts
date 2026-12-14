@@ -4,7 +4,7 @@ import type { Agent, AgentMessage, AgentTool, AgentToolResult } from "@earendil-
 import type { JsonObject } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { Pool } from "pg";
-import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, injectAutoSearchBlock, pendingAutoSearchBlocks, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN, COMPACTION_THRESHOLD_FRACTION, LEVEL3_MAX_OUTPUT_FRACTION } from "./agent/index.js";
+import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN, COMPACTION_THRESHOLD_FRACTION, LEVEL3_MAX_OUTPUT_FRACTION } from "./agent/index.js";
 import { getApiKey } from "./auth.js";
 import { loadMessages, loadAllMemories, loadAllScratchpadTitles, getMainAgentId, saveMessage, loadAgent, loadLatestCompaction, saveCompaction, isOwnerIdentity } from "./database.js";
 import { runSearch } from "./search.js";
@@ -206,7 +206,7 @@ const { FakeAgent } = vi.hoisted(() => {
       }
     }
 
-    async prompt(message: unknown): Promise<void> {
+    async prompt(message: unknown, images?: unknown[]): Promise<void> {
       this.promptMessages.push(message);
       const promptError = this.promptErrors.length > 0 ? this.promptErrors.shift() : this.promptError;
       if (promptError !== undefined) {
@@ -215,18 +215,21 @@ const { FakeAgent } = vi.hoisted(() => {
         }
         throw promptError;
       }
+      // Mirror the real Agent's normalisation of a string prompt into a text
+      // block plus any image blocks, so tests can compare the live message with
+      // the row saved to the database.
       if (this.transformContextFn !== undefined) {
         // Mirror the real Agent: append the incoming user message to the stored
         // messages before invoking transformContext, so the callback sees the
         // full context (history + new prompt) exactly as the real agent does.
         const userMessage = typeof message === "string"
-          ? { role: "user", content: message, timestamp: Date.now() }
+          ? { role: "user", content: [{ type: "text", text: message }, ...(images ?? [])], timestamp: Date.now() }
           : message;
         this.capturedContextMessages = await this.transformContextFn([...this.state.messages, userMessage]);
       }
       // Fire message_end for the initial prompt message (mirrors the real agent-loop).
       const promptMessage = typeof message === "string"
-        ? { role: "user", content: [{ type: "text", text: message }], timestamp: Date.now() }
+        ? { role: "user", content: [{ type: "text", text: message }, ...(images ?? [])], timestamp: Date.now() }
         : message;
       this.emit({ type: "message_end", message: promptMessage });
       // Fire message_end for any queued steered messages.
@@ -1063,101 +1066,6 @@ describe("createManageCronTool — agent scoping", () => {
   });
 });
 
-describe("injectAutoSearchBlock", () => {
-  const unchangedCases: Array<{ label: string; messages: AgentMessage[]; searchBlock: string | undefined }> = [
-    {
-      label: "searchBlock is undefined",
-      messages: [{ role: "user", content: "Hello", timestamp: 0 }],
-      searchBlock: undefined,
-    },
-    {
-      label: "there are no user messages",
-      messages: [assistantMessage([{ type: "text", text: "Hi!" }])],
-      searchBlock: "search results",
-    },
-  ];
-
-  it.each(unchangedCases)("returns messages unchanged when $label", ({ messages, searchBlock }) => {
-    const result = injectAutoSearchBlock(messages, searchBlock);
-    expect(result).toBe(messages);
-  });
-
-  it("appends the search block to a string-content user message", () => {
-    const messages: AgentMessage[] = [
-      { role: "user", content: "Hello", timestamp: 0 },
-    ];
-    const result = injectAutoSearchBlock(messages, "search results");
-    expect(result).not.toBe(messages);
-    const content = (result[0] as { content: string }).content;
-    expect(content).toBe("Hello\n\nsearch results");
-  });
-
-  it("appends to the last user message, not an earlier one", () => {
-    const messages: AgentMessage[] = [
-      { role: "user", content: "First message", timestamp: 0 },
-      assistantMessage([{ type: "text", text: "Response" }]),
-      { role: "user", content: "Second message", timestamp: 1 },
-    ];
-    const result = injectAutoSearchBlock(messages, "search results");
-    const firstContent = (result[0] as { content: string }).content;
-    const lastContent = (result[2] as { content: string }).content;
-    expect(firstContent).toBe("First message");
-    expect(lastContent).toBe("Second message\n\nsearch results");
-  });
-
-  it("appends to the last text block in an array-content user message", () => {
-    const messages: AgentMessage[] = [
-      {
-        role: "user",
-        content: [{ type: "text", text: "Hello" }],
-        timestamp: 0,
-      } as unknown as AgentMessage,
-    ];
-    const result = injectAutoSearchBlock(messages, "search results");
-    const content = (result[0] as { content: Array<{ type: string; text: string }> }).content;
-    expect(content[0].text).toBe("Hello\n\nsearch results");
-  });
-
-  it("adds a new text block when array-content user message has no text blocks", () => {
-    const messages: AgentMessage[] = [
-      {
-        role: "user",
-        content: [{ type: "image", data: "base64data", mimeType: "image/png" }],
-        timestamp: 0,
-      } as unknown as AgentMessage,
-    ];
-    const result = injectAutoSearchBlock(messages, "search results");
-    const content = (result[0] as { content: Array<{ type: string; text?: string }> }).content;
-    expect(content).toHaveLength(2);
-    expect(content[1]).toMatchObject({ type: "text", text: "search results" });
-  });
-
-  it.each([
-    {
-      label: "array content",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: "Hello" }],
-        timestamp: 0,
-      } as unknown as AgentMessage,
-    },
-    {
-      label: "string content",
-      message: { role: "user", content: "Hello", timestamp: 0 } as unknown as AgentMessage,
-    },
-  ])("does not mutate the original messages or their content ($label)", ({ message }) => {
-    const messages: AgentMessage[] = [message];
-    const originalContent = message.content;
-    const originalContentSnapshot = JSON.stringify(message.content);
-
-    injectAutoSearchBlock(messages, "search results");
-
-    expect(messages[0]).toBe(message);
-    expect(message.content).toBe(originalContent);
-    expect(JSON.stringify(message.content)).toBe(originalContentSnapshot);
-  });
-});
-
 // Minimal config for integration tests that exercise handlePrompt and createAgent.
 // Only the fields read by the code paths under test are populated.
 const minimalConfig = {
@@ -1186,22 +1094,40 @@ function makePool(): Pool {
   } as unknown as Pool;
 }
 
-describe("pendingAutoSearchBlocks — integration tests via handlePrompt and createAgent", () => {
-  it("cleans up the pending block when a pre-prompt exception is thrown", async () => {
-    // Set up database mocks for this test.
+describe("auto-search block persistence", () => {
+  beforeEach(() => {
+    vi.mocked(saveMessage).mockClear();
+    vi.mocked(runSearch).mockClear();
     vi.mocked(loadMessages).mockResolvedValue([]);
     vi.mocked(loadAllMemories).mockResolvedValue([]);
     vi.mocked(loadAllScratchpadTitles).mockResolvedValue([]);
     vi.mocked(getMainAgentId).mockReturnValue(1);
-
+    vi.mocked(getApiKey).mockResolvedValue("test-key");
+    vi.mocked(saveMessage).mockResolvedValue(1);
     // internalFetch is called by fetchPluginList; return an empty plugin list.
     vi.mocked(internalFetch).mockResolvedValue({
       ok: true,
       json: async () => ({ plugins: [] }),
     } as unknown as Response);
+  });
 
-    // runSearch returns a result so handlePrompt sets a pending block.
-    vi.mocked(runSearch).mockResolvedValue({
+  function savedUserMessage(): { role: string; content: unknown } {
+    const call = vi.mocked(saveMessage).mock.calls.at(-1);
+    expect(call).toBeDefined();
+    return call![1] as { role: string; content: unknown };
+  }
+
+  function savedUserMessageText(): string {
+    const content = savedUserMessage().content;
+    expect(Array.isArray(content)).toBe(true);
+    return (content as Array<{ type: string; text?: string }>)
+      .filter((block) => block.type === "text")
+      .map((block) => block.text ?? "")
+      .join("");
+  }
+
+  it("appends the auto-search block to the stored user message and to the prompt text", async () => {
+    vi.mocked(runSearch).mockResolvedValueOnce({
       tableResults: [{ tableName: "notes", matchCount: 1, rows: [{ body: "relevant note" }] }],
       messages: [],
     });
@@ -1209,83 +1135,77 @@ describe("pendingAutoSearchBlocks — integration tests via handlePrompt and cre
     const agent = await createAgent(minimalConfig, makePool());
     const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
 
-    // getApiKey throws after the block is set, triggering the finally cleanup.
-    // The assertion inside the mock proves the pending block was set before the
-    // exception propagated, making the subsequent cleanup assertion meaningful.
-    vi.mocked(getApiKey).mockImplementation(async () => {
-      expect(pendingAutoSearchBlocks.has(fakeAgent as unknown as Agent)).toBe(true);
-      throw new Error("auth failed");
-    });
+    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
 
-    let caughtError: unknown;
-    try {
-      await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
-    } catch (error) {
-      caughtError = error;
-    }
+    const storedText = savedUserMessageText();
+    expect(storedText).toContain("Text: find my notes");
+    expect(storedText).toContain("[Auto-search results for context");
+    expect(storedText).toContain("relevant note");
 
-    expect(caughtError).toBeInstanceOf(Error);
-    // The finally block in handlePrompt must have deleted the entry.
-    expect(pendingAutoSearchBlocks.has(fakeAgent as unknown as Agent)).toBe(false);
+    // The stored text and the text handed to the agent must be identical, or
+    // the history reloaded next turn would differ from what the model saw.
+    expect(fakeAgent.promptMessages[0]).toBe(storedText);
   });
 
-  it("does not inject the turn-1 auto-search block into the turn-2 prompt context", async () => {
-    // Set up database mocks for both turns.
-    vi.mocked(loadMessages).mockResolvedValue([]);
-    vi.mocked(loadAllMemories).mockResolvedValue([]);
-    vi.mocked(loadAllScratchpadTitles).mockResolvedValue([]);
-    vi.mocked(getMainAgentId).mockReturnValue(1);
+  it("searches with the user's own text, not the text with the block appended", async () => {
+    vi.mocked(runSearch).mockResolvedValueOnce({
+      tableResults: [{ tableName: "notes", matchCount: 1, rows: [{ body: "relevant note" }] }],
+      messages: [],
+    });
 
-    vi.mocked(internalFetch).mockResolvedValue({
-      ok: true,
-      json: async () => ({ plugins: [] }),
-    } as unknown as Response);
+    const agent = await createAgent(minimalConfig, makePool());
+    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
 
-    // getApiKey succeeds for both turns.
-    vi.mocked(getApiKey).mockResolvedValue("test-key");
+    expect(vi.mocked(runSearch).mock.calls[0][1]).toBe("find my notes");
+  });
 
-    const pool = makePool();
-    const agent = await createAgent(minimalConfig, pool);
+  it("does not append a block when the search returns nothing", async () => {
+    vi.mocked(runSearch).mockResolvedValueOnce({ tableResults: [], messages: [] });
+
+    const agent = await createAgent(minimalConfig, makePool());
     const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
 
-    // Turn 1: auto-search returns results, so a block is set and injected.
+    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
+
+    const storedText = savedUserMessageText();
+    expect(storedText).toContain("Text: find my notes");
+    expect(storedText).not.toContain("[Auto-search results");
+    expect(fakeAgent.promptMessages[0]).toBe(storedText);
+  });
+
+  it("prompts with the same message shape it stores, and reloads it unchanged", async () => {
     vi.mocked(runSearch).mockResolvedValueOnce({
       tableResults: [{ tableName: "notes", matchCount: 1, rows: [{ body: "turn 1 result" }] }],
       messages: [],
     });
 
-    await handlePrompt(agent, pool, "find my notes", minimalConfig, mainAgentRouting, "signal");
+    const agent = await createAgent(minimalConfig, makePool());
+    const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
 
-    // After turn 1, the finally block must have cleared the pending entry.
-    expect(pendingAutoSearchBlocks.has(fakeAgent as unknown as Agent)).toBe(false);
+    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
 
-    // Turn 2: auto-search returns no results, so no block is set.
-    vi.mocked(runSearch).mockResolvedValueOnce({
-      tableResults: [],
-      messages: [],
-    });
+    const savedTurnOneMessage = savedUserMessage();
+    // The message Pi builds from the text prompt and the stored row must have
+    // the same shape, or the history sent next turn differs from this one.
+    const liveTurnOneMessage = (fakeAgent.capturedContextMessages as Array<{ role: string; content: unknown }>).at(-1)!;
+    expect(liveTurnOneMessage.role).toBe(savedTurnOneMessage.role);
+    expect(liveTurnOneMessage.content).toEqual(savedTurnOneMessage.content);
+    expect(JSON.stringify(savedTurnOneMessage.content)).toContain("turn 1 result");
 
-    await handlePrompt(agent, pool, "what did I say?", minimalConfig, mainAgentRouting, "signal");
+    // Turn 2 reloads the conversation from the database, which now holds the
+    // persisted block, and finds no new search results.
+    vi.mocked(loadMessages).mockResolvedValueOnce([savedTurnOneMessage as unknown as AgentMessage]);
+    vi.mocked(runSearch).mockResolvedValueOnce({ tableResults: [], messages: [] });
 
-    // The entry-point delete at the top of handlePrompt ran, and no new block
-    // was set. The transformContext callback must therefore see no block.
-    expect(pendingAutoSearchBlocks.has(fakeAgent as unknown as Agent)).toBe(false);
+    await handlePrompt(agent, makePool(), "what did I say?", minimalConfig, mainAgentRouting, "signal");
 
-    // Verify that the captured context for turn 2 does not contain the turn-1
-    // auto-search block. capturedContextMessages holds what transformContext
-    // returned on the most recent prompt() call. The assertions are
-    // unconditional: a missing or empty context is itself a test failure,
-    // because FakeAgent.prompt() always populates capturedContextMessages when
-    // transformContextFn is set (and createAgent always sets it).
     const capturedMessages = fakeAgent.capturedContextMessages as Array<{ role: string; content: unknown }>;
-    expect(capturedMessages).toBeDefined();
-    const lastUserMessage = capturedMessages.filter((m) => m.role === "user").at(-1);
-    expect(lastUserMessage).toBeDefined();
-    const contentText = typeof lastUserMessage!.content === "string"
-      ? lastUserMessage!.content
-      : JSON.stringify(lastUserMessage!.content);
-    expect(contentText).not.toContain("turn 1 result");
-    expect(contentText).not.toContain("Auto-search results");
+    const userMessages = capturedMessages.filter((message) => message.role === "user");
+    expect(userMessages).toHaveLength(2);
+    // The cached prefix is preserved only if the reloaded turn-1 message equals
+    // the one that was sent to the model on turn 1.
+    expect(userMessages[0].content).toEqual(savedTurnOneMessage.content);
+    expect(JSON.stringify(userMessages[1].content)).not.toContain("[Auto-search results");
   });
 });
 

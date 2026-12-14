@@ -2,7 +2,6 @@ import { complete } from "@earendil-works/pi-ai/compat";
 import { type TextContent, type ImageContent, type ThinkingContent, type ToolCall } from "@earendil-works/pi-ai";
 import type { Model, Api } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { Agent } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
 import type { SearchResults } from "../search.js";
 import { extractText } from "../embeddings.js";
@@ -68,12 +67,6 @@ export function buildAutoSearchBlock(results: SearchResults, query: string): str
 
   return parts.join("\n");
 }
-
-// Holds the auto-search block for the current turn, keyed by Agent instance.
-// Using a WeakMap ensures each Agent's pending block is isolated from others,
-// and entries are garbage-collected when the Agent is no longer referenced.
-// Exported for testing only.
-export const pendingAutoSearchBlocks = new WeakMap<Agent, string | undefined>();
 
 // Conservative estimate: structured data and non-English text tokenize at
 // closer to 3 chars/token rather than the 4 chars/token typical of English prose.
@@ -327,57 +320,6 @@ export function truncateContext(messages: AgentMessage[], tokenBudget: number): 
 
   log.info(`[stavrobot] truncateContext: reduced estimated tokens from ${Math.round(estimateTokens(messages))} to ${Math.round(estimateTokens(result))} (budget: ${tokenBudget})`);
 
-  return result;
-}
-
-// Injects the auto-search block ephemerally into the last user message in the
-// context. Returns the messages array unchanged if there is no block or no user
-// message. Does not mutate the original message objects.
-export function injectAutoSearchBlock(messages: AgentMessage[], searchBlock: string | undefined): AgentMessage[] {
-  if (searchBlock === undefined) {
-    return messages;
-  }
-
-  const lastUserIndex = messages.reduce(
-    (found, message, index) => (message.role === "user" ? index : found),
-    -1,
-  );
-
-  if (lastUserIndex === -1) {
-    return messages;
-  }
-
-  const lastUserMessage = messages[lastUserIndex];
-
-  // Narrow to UserMessage: only user messages have string | array content.
-  if (lastUserMessage.role !== "user") {
-    return messages;
-  }
-
-  let updatedMessage: AgentMessage;
-
-  if (typeof lastUserMessage.content === "string") {
-    updatedMessage = { ...lastUserMessage, content: `${lastUserMessage.content}\n\n${searchBlock}` };
-  } else {
-    // Array content: find the last text block and append to it, or add a new one.
-    const contentArray = [...lastUserMessage.content];
-    const lastTextIndex = contentArray.reduce(
-      (found, block, index) => (block.type === "text" ? index : found),
-      -1,
-    );
-
-    if (lastTextIndex !== -1) {
-      const textBlock = contentArray[lastTextIndex] as TextContent;
-      contentArray[lastTextIndex] = { ...textBlock, text: `${textBlock.text}\n\n${searchBlock}` };
-    } else {
-      contentArray.push({ type: "text", text: searchBlock });
-    }
-
-    updatedMessage = { ...lastUserMessage, content: contentArray };
-  }
-
-  const result = [...messages];
-  result[lastUserIndex] = updatedMessage;
   return result;
 }
 

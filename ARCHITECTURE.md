@@ -350,12 +350,14 @@ params, and truncated result at `info` level.
   `compactions` tables from the table scan.
 - Subagents skip the generic table scan entirely and search only their own messages,
   memories, and scratchpad entries.
-- Searches `messages` separately with a JSONB-aware text extraction query.
+- Searches `messages` separately with a JSON-aware text extraction query.
 - If `config.embeddings` is present (OpenAI API key), also runs a semantic vector
   search on `message_embeddings` and merges results via Reciprocal Rank Fusion (RRF,
   k=60).
 - The automatic pre-turn search in `src/agent/index.ts` calls `runSearch` with the
-  main agent id, so it only returns main-agent knowledge rows.
+  main agent id, so it only returns main-agent knowledge rows. Its result block is
+  appended to the user message text before that message is saved, so the reloaded
+  history matches what the model saw and the prompt cache prefix stays valid.
 - Default limit: 10 rows per table; max: 20.
 
 ---
@@ -1072,7 +1074,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
 
 | Table | Purpose |
 |---|---|
-| `messages` | Per-agent conversation history (role, content JSONB, sender_identity_id, sender_agent_id) |
+| `messages` | Per-agent conversation history (role, content JSON, sender_identity_id, sender_agent_id) |
 | `memories` | Per-agent always-injected knowledge (agent_id FK; short facts, full text in system prompt every turn) |
 | `compactions` | Summarised history snapshots (up_to_message_id boundary); only the latest row per agent is retained |
 | `scratchpad` | Per-agent on-demand knowledge (agent_id FK; title injected, body fetched on read via manage_knowledge) |

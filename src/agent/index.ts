@@ -34,10 +34,8 @@ import {
   AUTO_SEARCH_MIN_LENGTH,
   AUTO_SEARCH_LIMIT,
   buildAutoSearchBlock,
-  pendingAutoSearchBlocks,
   estimateTokens,
   truncateContext,
-  injectAutoSearchBlock,
   serializeMessagesForSummary,
   escalatingSummarize,
   selectCompactionCutIndex,
@@ -65,13 +63,11 @@ export {
   AUTO_SEARCH_LIMIT,
   AUTO_SEARCH_SNIPPET_LENGTH,
   buildAutoSearchBlock,
-  pendingAutoSearchBlocks,
   CHARS_PER_TOKEN,
   estimateTokens,
   isTurnBoundary,
   selectCompactionCutIndex,
   truncateContext,
-  injectAutoSearchBlock,
   serializeMessagesForSummary,
   escalatingSummarize,
   TRUNCATION_BUDGET_FRACTION,
@@ -545,13 +541,6 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   const streamFn: StreamFn = (requestModel, context, options) =>
     streamSimple(requestModel, context, { ...options, cacheRetention });
 
-  // Declare agent as Agent | undefined so the transformContext closure can
-  // safely guard against the (theoretical) case where it fires before the
-  // assignment completes. In practice the callback is only invoked during
-  // agent.prompt(), which happens after createAgent returns, but the guard
-  // makes the invariant explicit and prevents WeakMap.get(undefined) from
-  // throwing if the timing assumption ever changes.
-  let agentRef: Agent | undefined;
   const agent = new Agent({
     initialState: {
       systemPrompt: effectiveBasePrompt,
@@ -562,13 +551,8 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
     },
     streamFn,
     getApiKey: () => getApiKey(config),
-    transformContext: async (messages) => {
-      const truncated = truncateContext(messages, tokenBudget);
-      const searchBlock = agentRef !== undefined ? pendingAutoSearchBlocks.get(agentRef) : undefined;
-      return injectAutoSearchBlock(truncated, searchBlock);
-    },
+    transformContext: async (messages) => truncateContext(messages, tokenBudget),
   });
-  agentRef = agent;
   agentCompactionThresholds.set(agent, compactionThreshold);
 
   return agent;
@@ -853,8 +837,6 @@ async function runHandlePrompt(
   onSteeredMessageDelivered?: () => void,
   extraTools?: AgentTool[],
 ): Promise<string> {
-  pendingAutoSearchBlocks.delete(agent);
-
   const { agentId, senderIdentityId, senderAgentId, senderLabel, isMainAgent } = routing;
 
   // Track the current agent ID so the send_agent_message tool can identify the
@@ -923,6 +905,7 @@ async function runHandlePrompt(
   }
 
   let autoSearchEmbedding: number[] | undefined;
+  let autoSearchBlock: string | undefined;
 
   if (
     isMainAgent &&
@@ -933,6 +916,9 @@ async function runHandlePrompt(
   ) {
     const searchStart = Date.now();
     try {
+      // The search runs on the user's own text. Appending the block to the
+      // message afterwards is fine, but embedding the block as well would feed
+      // the search results back into the index they came from.
       const searchResults = await runSearch(pool, resolvedMessage, AUTO_SEARCH_LIMIT, getMainAgentId(), config.embeddings);
       const searchDuration = Date.now() - searchStart;
       log.debug(`[stavrobot] auto-search completed in ${searchDuration}ms (${searchResults.tableResults.length} table results, ${searchResults.messages.length} messages)`);
@@ -941,7 +927,7 @@ async function runHandlePrompt(
 
       const hasResults = searchResults.tableResults.length > 0 || searchResults.messages.length > 0;
       if (hasResults) {
-        pendingAutoSearchBlocks.set(agent, buildAutoSearchBlock(searchResults, resolvedMessage));
+        autoSearchBlock = buildAutoSearchBlock(searchResults, resolvedMessage);
       }
     } catch (error) {
       log.warn("[stavrobot] auto-search failed, continuing without results:", error instanceof Error ? error.message : String(error));
@@ -959,11 +945,15 @@ async function runHandlePrompt(
 
   // This try/catch/finally wraps the entire turn body so that ANY error
   // escaping after the subscribe callback persisted progress is wrapped in
-  // TurnProgressPersistedError (see the catch block). The finally deletes the
-  // pending auto-search block on every exit path, including exceptions thrown
-  // by getApiKey, setTools, or subscribe before agent.prompt is reached.
+  // TurnProgressPersistedError (see the catch block).
   try {
-    const messageToSend = formatUserMessage(resolvedMessage ?? "", source, senderLabel, participant);
+    // The auto-search block is part of the stored message, not injected at send
+    // time. The history reloaded on the next turn then matches what the model
+    // saw on this one, so the prompt cache prefix stays valid.
+    const userMessageText = formatUserMessage(resolvedMessage ?? "", source, senderLabel, participant);
+    const messageToSend = autoSearchBlock !== undefined
+      ? `${userMessageText}\n\n${autoSearchBlock}`
+      : userMessageText;
 
     // Filter tools for subagents based on their allowed_tools list. The main
     // agent always gets the full tool set. For subagents, we temporarily swap
@@ -994,19 +984,15 @@ async function runHandlePrompt(
     // not cover the rare case where a token expires mid-conversation between tool calls.
     await getApiKey(config);
 
-    // Build the user message in the same shape the agent will use so the DB row
-    // matches what the agent sends to the LLM (text + any image blocks).
-    const userAgentMessage = imageContents.length > 0
-      ? {
-          role: "user" as const,
-          content: [{ type: "text" as const, text: messageToSend }, ...imageContents],
-          timestamp: Date.now(),
-        }
-      : {
-          role: "user" as const,
-          content: messageToSend,
-          timestamp: Date.now(),
-        };
+    // agent.prompt accepts only text plus images, so Pi builds the user message
+    // itself: a single text block followed by any image blocks. Store the row in
+    // that same shape, because a string row reloads as a string and would be
+    // sent in a different shape on the next turn, missing the cached prefix.
+    const userAgentMessage = {
+      role: "user" as const,
+      content: [{ type: "text" as const, text: messageToSend }, ...imageContents],
+      timestamp: Date.now(),
+    };
 
     // Save the user message before calling agent.prompt() so it is persisted
     // even if the model is unreachable and all retries fail. On retries we skip
@@ -1104,11 +1090,7 @@ async function runHandlePrompt(
     });
 
     try {
-      if (imageContents.length > 0) {
-        await agent.prompt(messageToSend, imageContents);
-      } else {
-        await agent.prompt(messageToSend);
-      }
+      await agent.prompt(messageToSend, imageContents);
 
       if (
         !isMainAgent &&
@@ -1196,6 +1178,5 @@ async function runHandlePrompt(
     if (toolsWereSwapped) {
       agent.state.tools = fullTools;
     }
-    pendingAutoSearchBlocks.delete(agent);
   }
 }

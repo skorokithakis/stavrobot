@@ -293,6 +293,23 @@ const migrations: Migration[] = [
     await client.query("ALTER TABLE stored_files ALTER COLUMN id TYPE TEXT");
     await client.query("DROP SEQUENCE stored_files_id_seq");
   },
+
+  // Migration 3: jsonb reorders object keys, so tool-call arguments read back by
+  // loadMessages come out in a different order than the model wrote them. That
+  // makes the request text differ between turns, which defeats the Anthropic
+  // prompt cache. json stores the text exactly as written, and node-pg parses it
+  // with JSON.parse, so key order survives the round trip.
+  //
+  // Rows written before this migration keep the order jsonb already gave them.
+  // That order is stable, and rewriting those rows is out of scope.
+  async (client) => {
+    await client.query("ALTER TABLE messages ALTER COLUMN content TYPE json USING content::json");
+    // jsonb rejected \u0000 escapes at write time, but json stores them, and the
+    // json ->> extraction used by message full-text search raises on them at query
+    // time. One such row would break the search for every message, so the cast in
+    // this check moves the rejection back to write time.
+    await client.query("ALTER TABLE messages ADD CONSTRAINT messages_content_is_jsonb CHECK ((content::jsonb) IS NOT NULL)");
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

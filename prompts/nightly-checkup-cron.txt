@@ -4,11 +4,11 @@ SELECT
   m.created_at::text AS time,
   m.role,
   CASE
-    WHEN jsonb_typeof(m.content->'content') = 'array' THEN (SELECT string_agg(elem->>'text', ' ') FROM jsonb_array_elements(m.content->'content') AS elem WHERE elem->>'type' = 'text')
+    WHEN json_typeof(m.content->'content') = 'array' THEN (SELECT string_agg(elem->>'text', ' ') FROM json_array_elements(m.content->'content') AS elem WHERE elem->>'type' = 'text')
     ELSE m.content->>'content'
   END AS text,
   CASE
-    WHEN m.role = 'assistant' AND jsonb_typeof(m.content->'content') = 'array' THEN (SELECT string_agg(elem->>'name' || '(' || LEFT((elem->'arguments')::text, 100) || ')', ', ') FROM jsonb_array_elements(m.content->'content') AS elem WHERE elem->>'type' = 'toolCall')
+    WHEN m.role = 'assistant' AND json_typeof(m.content->'content') = 'array' THEN (SELECT string_agg(elem->>'name' || '(' || LEFT((elem->'arguments')::text, 100) || ')', ', ') FROM json_array_elements(m.content->'content') AS elem WHERE elem->>'type' = 'toolCall')
     ELSE NULL
   END AS tool_calls
 FROM messages m
