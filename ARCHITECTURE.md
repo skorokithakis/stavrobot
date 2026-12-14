@@ -370,16 +370,42 @@ params, and truncated result at `info` level.
   to build a tsvector for every row.
 - If `config.embeddings` is present (OpenAI API key), also runs a semantic vector
   search on `message_embeddings` and merges results via Reciprocal Rank Fusion (RRF,
-  k=60).
+  k=60). Every returned row's cosine distance is logged at `debug` level, so the
+  cutoff below can be tuned from production logs.
 - The generic table scan, the message full-text search and the semantic search are
   independent, so they run concurrently and a search costs as long as the slowest step.
   Each step logs its duration at `debug` level, with the OpenAI embedding call and the
   vector query timed separately, so production logs can show whether a vector index is
   needed.
 - The automatic pre-turn search in `src/agent/index.ts` calls `runSearch` with the
-  main agent id, so it only returns main-agent knowledge rows. Its result block is
-  appended to the user message text before that message is saved, so the reloaded
-  history matches what the model saw and the prompt cache prefix stays valid.
+  main agent id, so it only returns main-agent knowledge rows. It runs only when the
+  user's own text (not the text with attachment notices appended) has at least four
+  whitespace-separated words. It searches with that text, and the embedding stored for
+  the message covers it. Its result block is appended to the user message text before
+  that message is saved, so the reloaded history matches what the model saw and the
+  prompt cache prefix stays valid.
+- The automatic search passes `runSearch` three options that `db_search` does not:
+  `maximumSemanticDistance` (0.65, a starting guess that has not been measured on real
+  data) drops semantic message rows farther than that before the limit applies,
+  `excludedTableNames` drops `memories` from the table scan because every memory is
+  already in the system prompt in full, and `excludePreviouslyShownMessages` keeps the
+  search from returning a message that an earlier block already showed.
+- The row whose text carries a block also records the ids of the messages the block
+  showed in `messages.auto_search_message_ids`. Only blocks still in context can repeat
+  themselves, so the exclusion reads the ids of rows above the compaction boundary
+  only (or of every row of the agent when no compaction exists). Rows that got a block
+  before migration 5 have an empty id array, so repeat suppression covers only blocks
+  recorded after that migration. `db_search` leaves the option off, so an explicit
+  search can still return a message that a 200-character snippet already showed.
+- A stored block is not searchable and not part of a message's text for display or
+  embedding. The cut at `AUTO_SEARCH_BLOCK_HEADER` (`src/embeddings.ts`) applies to
+  `message_search_text` (migration 6) and so to the full-text index, to the
+  `buildAutoSearchBlock` snippets and the `db_search` output, and to embeddings the
+  worker makes after migration 6; existing `message_embeddings` rows are not rebuilt,
+  so a word that only an old block contained can still match semantically. A block
+  never matches a full-text query and an old block is never quoted inside a new one.
+  The cut is at the first occurrence of that literal, which means a message that
+  contains it for another reason loses everything after it from search.
 - Default limit: 10 rows per table; max: 20.
 
 ---
@@ -1096,7 +1122,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
 
 | Table | Purpose |
 |---|---|
-| `messages` | Per-agent conversation history (role, content JSON, sender_identity_id, sender_agent_id) |
+| `messages` | Per-agent conversation history (role, content JSON, sender_identity_id, sender_agent_id, auto_search_message_ids INTEGER[] — the ids an auto-search block on that row showed) |
 | `memories` | Per-agent always-injected knowledge (agent_id FK; short facts, full text in system prompt every turn) |
 | `compactions` | Summarised history snapshots (up_to_message_id boundary); only the latest row per agent is retained |
 | `scratchpad` | Per-agent on-demand knowledge (agent_id FK; title injected, body fetched on read via manage_knowledge) |
@@ -1119,8 +1145,9 @@ Migration 4 adds the message full-text search index. `message_search_text(conten
 is an `IMMUTABLE` SQL function in the public schema that returns the searchable text of a
 message: the inner `content` value when it is a string, the concatenated `text` parts when
 it is an array, and `''` otherwise. It lives in a function because Postgres does not allow
-a subquery inside an index expression. The function keeps only the first 100,000 characters
-of a message, because Postgres rejects a tsvector over 1 MB and, with the expression
+a subquery inside an index expression. Migration 6 changes it to cut that text at the
+auto-search block header. The function then keeps only the first 100,000 characters of the
+remaining text, because Postgres rejects a tsvector over 1 MB and, with the expression
 indexed, that rejection would fail the message INSERT instead of the search; text past that
 point is not searchable. The partial GIN index
 `messages_full_text_search` covers `to_tsvector('english', message_search_text(content))`
@@ -1128,6 +1155,22 @@ point is not searchable. The partial GIN index
 partial so that tool results, which can be very large, are neither indexed nor searched. A
 change to the expression or that predicate in the query without a matching index change
 drops the search back to a sequential scan.
+
+Migration 5 adds `messages.auto_search_message_ids INTEGER[] NOT NULL DEFAULT '{}'`, which
+records the message ids an auto-search block on that row displayed. The default keeps every
+row, old or new, with an empty array when it carried no block, so blocks stored before this
+migration do not suppress repeats.
+
+Migration 6 cuts the indexed text at the auto-search block header and rebuilds
+`messages_full_text_search`. The index is dropped before the function is replaced and
+recreated afterwards, because an expression index keeps the entries the old function
+computed, and replacing the function alone would leave block text searchable. The function
+now also joins the text parts with a newline, matching `extractText` in `src/embeddings.ts`,
+so both cuts are made on the same text; the tsvector does not depend on the kind of
+whitespace, so search results do not change. The header literal is duplicated in the
+migration because migrations must keep working unchanged; a header change therefore needs
+a new migration. A message that contains the literal for another reason loses everything
+after it from search.
 
 ---
 

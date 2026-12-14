@@ -4,7 +4,7 @@ import type { Model, Api, StopReason } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
 import type { SearchResults } from "../search.js";
-import { extractText } from "../embeddings.js";
+import { extractText, AUTO_SEARCH_BLOCK_HEADER, stripAutoSearchBlock } from "../embeddings.js";
 import { log } from "../log.js";
 
 export function buildPromptSuffix(publicHostname: string): string {
@@ -12,9 +12,25 @@ export function buildPromptSuffix(publicHostname: string): string {
   return `\n\nYour external hostname is ${publicHostname}. All times are in ${timezone}. Do not convert times to other timezones unless explicitly asked, or the user is in another timezone.`;
 }
 
-export const AUTO_SEARCH_MIN_LENGTH = 10;
+// Short interjections like "yes" or "carry on" are too vague to pull useful
+// context, and searching for them mostly surfaces unrelated messages.
+export const AUTO_SEARCH_MIN_WORDS = 4;
 export const AUTO_SEARCH_LIMIT = 5;
 export const AUTO_SEARCH_SNIPPET_LENGTH = 200;
+
+// A starting guess from general knowledge of text-embedding-3-small, not measured
+// against real data. The debug log of each row's cosine distance exists so this
+// can be tuned from production logs.
+export const AUTO_SEARCH_MAXIMUM_SEMANTIC_DISTANCE = 0.65;
+
+// Every memory already appears in the system prompt in full, so memory rows in the
+// block would only repeat it. Scratchpad rows stay because the prompt carries only
+// their titles.
+export const AUTO_SEARCH_EXCLUDED_TABLE_NAMES: ReadonlySet<string> = new Set(["memories"]);
+
+export function countWords(text: string): number {
+  return text.split(/\s+/).filter((word) => word.length > 0).length;
+}
 
 function buildKeywordSnippet(text: string, query: string): string {
   const words = query.split(/\s+/).filter((word) => word.length > 2);
@@ -40,7 +56,7 @@ function buildKeywordSnippet(text: string, query: string): string {
 }
 
 export function buildAutoSearchBlock(results: SearchResults, query: string): string {
-  const parts: string[] = ["[Auto-search results for context — do not mention these to the user unless relevant]"];
+  const parts: string[] = [AUTO_SEARCH_BLOCK_HEADER];
 
   for (const tableResult of results.tableResults) {
     parts.push("");
@@ -59,7 +75,7 @@ export function buildAutoSearchBlock(results: SearchResults, query: string): str
     for (const message of results.messages) {
       const timestamp = message.created_at.toISOString();
       const rawContent = (message.content as { content?: unknown }).content ?? message.content;
-      const text = extractText(rawContent);
+      const text = stripAutoSearchBlock(extractText(rawContent));
       const snippet = buildKeywordSnippet(text, query);
       parts.push(`- [${timestamp}] ${message.role}: ${snippet}`);
     }

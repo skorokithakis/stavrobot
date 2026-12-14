@@ -518,10 +518,11 @@ export async function saveMessage(
   agentId: number,
   senderIdentityId?: number,
   senderAgentId?: number,
+  autoSearchMessageIds: number[] = [],
 ): Promise<number> {
   const result = await pool.query<{ id: number }>(
-    "INSERT INTO messages (role, content, agent_id, sender_identity_id, sender_agent_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
-    [message.role, message, agentId, senderIdentityId ?? null, senderAgentId ?? null],
+    "INSERT INTO messages (role, content, agent_id, sender_identity_id, sender_agent_id, auto_search_message_ids) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+    [message.role, message, agentId, senderIdentityId ?? null, senderAgentId ?? null, autoSearchMessageIds],
   );
   return result.rows[0].id;
 }

@@ -1,13 +1,18 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { Pool, QueryResult } from "pg";
 
-vi.mock("./embeddings.js", () => ({
-  fetchEmbeddings: vi.fn(),
-  extractText: vi.fn().mockImplementation((content: unknown) => {
-    if (typeof content === "string") return content;
-    return "";
-  }),
-}));
+vi.mock("./embeddings.js", async () => {
+  const actual = await vi.importActual<typeof import("./embeddings.js")>("./embeddings.js");
+  return {
+    fetchEmbeddings: vi.fn(),
+    extractText: vi.fn().mockImplementation((content: unknown) => {
+      if (typeof content === "string") return content;
+      return "";
+    }),
+    AUTO_SEARCH_BLOCK_HEADER: actual.AUTO_SEARCH_BLOCK_HEADER,
+    stripAutoSearchBlock: actual.stripAutoSearchBlock,
+  };
+});
 vi.mock("./database.js", () => ({
   getMainAgentId: vi.fn().mockReturnValue(1),
   loadLatestCompaction: vi.fn(),
@@ -19,7 +24,7 @@ vi.mock("./log.js", () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { fetchEmbeddings } from "./embeddings.js";
+import { AUTO_SEARCH_BLOCK_HEADER, fetchEmbeddings } from "./embeddings.js";
 import { loadLatestCompaction } from "./database.js";
 import { createSearchTool, runSearch } from "./search.js";
 import type { EmbeddingsConfig } from "./config.js";
@@ -408,5 +413,135 @@ describe("runSearch — table result row capping", () => {
 
     expect(results.tableResults).toHaveLength(1);
     expect(results.tableResults[0].rows).toHaveLength(5);
+  });
+});
+
+describe("runSearch — auto-search options", () => {
+  it("applies the semantic distance cutoff before the limit and skips excluded tables", async () => {
+    fetchEmbeddingsMock.mockResolvedValueOnce([[0.1, 0.2, 0.3]]);
+
+    const captured: { text: string; values?: unknown[] }[] = [];
+    const pool = makeMockPool((text, values) => {
+      if (isColumnDiscoveryQuery(text)) {
+        return Promise.resolve({
+          rows: [
+            { table_name: "memories", column_name: "content", has_created_at: true },
+            { table_name: "scratchpad", column_name: "title", has_created_at: true },
+          ],
+          rowCount: 2,
+        } as unknown as QueryResult);
+      }
+      captured.push({ text, values });
+      return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+    });
+
+    await runSearch(pool, "test", 5, 1, embeddingsConfig, {
+      maximumSemanticDistance: 0.65,
+      excludedTableNames: new Set(["memories"]),
+    });
+
+    const semanticQuery = captured.find((query) => isSemanticMessageQuery(query.text));
+    expect(semanticQuery).toBeDefined();
+    // The cutoff has to be a WHERE clause so the limit applies to the rows that
+    // survive it, not the other way around.
+    expect(semanticQuery!.text).toContain("(me.embedding <=> $1) <=");
+    expect(semanticQuery!.text.indexOf("(me.embedding <=> $1) <=")).toBeLessThan(semanticQuery!.text.indexOf("LIMIT"));
+    expect(semanticQuery!.values).toContain(0.65);
+
+    expect(captured.some((query) => query.text.includes(`FROM "memories"`))).toBe(false);
+    expect(captured.some((query) => query.text.includes(`FROM "scratchpad"`))).toBe(true);
+  });
+});
+
+describe("runSearch — message ids an earlier auto-search block already showed", () => {
+  const isShownIdsQuery = (text: string): boolean => text.includes("auto_search_message_ids");
+
+  function poolReturningShownIds(
+    captured: { text: string; values?: unknown[] }[],
+    shownIds: number[],
+  ): Pool {
+    return makeMockPool((text, values) => {
+      if (isColumnDiscoveryQuery(text)) {
+        return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+      }
+      captured.push({ text, values });
+      if (isShownIdsQuery(text)) {
+        return Promise.resolve({
+          rows: [{ auto_search_message_ids: shownIds }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+    });
+  }
+
+  it("excludes the ids of blocks still in context from both message searches", async () => {
+    const compaction = { id: 1, summary: "s", upToMessageId: 75 };
+    loadLatestCompactionMock.mockResolvedValue(compaction);
+    fetchEmbeddingsMock.mockResolvedValueOnce([[0.1, 0.2]]);
+
+    const captured: { text: string; values?: unknown[] }[] = [];
+    const pool = poolReturningShownIds(captured, [7, 9]);
+
+    await runSearch(pool, "test", 5, 1, embeddingsConfig, { excludePreviouslyShownMessages: true });
+
+    // Only the block rows that are still in context can repeat themselves, so the
+    // ids query stops at the compaction boundary.
+    const shownIdsQuery = captured.find((query) => isShownIdsQuery(query.text));
+    expect(shownIdsQuery?.values).toEqual([1, compaction.upToMessageId]);
+
+    const messageQueries = captured.filter(
+      (query) => isFullTextMessageQuery(query.text) || isSemanticMessageQuery(query.text),
+    );
+    expect(messageQueries).toHaveLength(2);
+    for (const query of messageQueries) {
+      expect(query.text).toContain("<> ALL");
+      expect(query.text).toContain("::integer[])");
+      expect(query.values).toContainEqual([7, 9]);
+      // The exclusion has to be a WHERE clause so the limit applies after it.
+      expect(query.text.indexOf("<> ALL")).toBeLessThan(query.text.indexOf("LIMIT"));
+    }
+  });
+
+  it("does not exclude anything for an explicit search", async () => {
+    fetchEmbeddingsMock.mockResolvedValueOnce([[0.1, 0.2]]);
+
+    const captured: { text: string; values?: unknown[] }[] = [];
+    const pool = poolReturningShownIds(captured, [7, 9]);
+
+    await runSearch(pool, "test", 5, 1, embeddingsConfig);
+
+    expect(captured.some((query) => isShownIdsQuery(query.text))).toBe(false);
+    for (const query of captured) {
+      if (isFullTextMessageQuery(query.text) || isSemanticMessageQuery(query.text)) {
+        expect(query.text).not.toContain("<> ALL");
+      }
+    }
+  });
+});
+
+describe("db_search — stored auto-search blocks", () => {
+  it("shows a message's own text without the block stored after it", async () => {
+    const storedMessage = `what did I ask about the boiler?\n\n${AUTO_SEARCH_BLOCK_HEADER}\n\nMessages (1 match(es)):\n- [2026-01-01T00:00:00.000Z] user: quoted text from an old message`;
+
+    const pool = makeMockPool((text) => {
+      if (isColumnDiscoveryQuery(text)) {
+        return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+      }
+      if (isFullTextMessageQuery(text)) {
+        return Promise.resolve({
+          rows: [{ id: 12, role: "user", content: storedMessage, created_at: new Date("2026-01-02T00:00:00Z") }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+    });
+
+    const tool = createSearchTool(pool, () => 1, undefined);
+    const result = await tool.execute("call-1", { query: "boiler" });
+    const text = (result.content[0] as { type: string; text: string }).text;
+
+    expect(text).toContain("what did I ask about the boiler?");
+    expect(text).not.toContain("quoted text from an old message");
   });
 });

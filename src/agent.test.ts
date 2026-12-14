@@ -8,6 +8,7 @@ import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessM
 import { getApiKey } from "./auth.js";
 import { loadMessages, loadAllMemories, loadAllScratchpadTitles, getMainAgentId, saveMessage, loadAgent, loadLatestCompaction, saveCompaction, isOwnerIdentity } from "./database.js";
 import { runSearch } from "./search.js";
+import { AUTO_SEARCH_BLOCK_HEADER } from "./embeddings.js";
 import { internalFetch } from "./internal-fetch.js";
 import { AbortError, TurnProgressPersistedError } from "./errors.js";
 import { NOTHING_TO_REPORT } from "./subagent-report.js";
@@ -1136,10 +1137,10 @@ describe("auto-search block persistence", () => {
     const agent = await createAgent(minimalConfig, makePool());
     const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
 
-    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
+    await handlePrompt(agent, makePool(), "please find my notes", minimalConfig, mainAgentRouting, "signal");
 
     const storedText = savedUserMessageText();
-    expect(storedText).toContain("Text: find my notes");
+    expect(storedText).toContain("Text: please find my notes");
     expect(storedText).toContain("[Auto-search results for context");
     expect(storedText).toContain("relevant note");
 
@@ -1148,16 +1149,71 @@ describe("auto-search block persistence", () => {
     expect(fakeAgent.promptMessages[0]).toBe(savedUserMessage());
   });
 
-  it("searches with the user's own text, not the text with the block appended", async () => {
+  it("records the ids of the messages the block showed on the saved row", async () => {
+    vi.mocked(runSearch).mockResolvedValueOnce({
+      tableResults: [],
+      messages: [
+        { id: 7, role: "user", content: "older message", created_at: new Date(), score: 0.1 },
+        { id: 9, role: "assistant", content: "older reply", created_at: new Date(), score: 0.05 },
+      ],
+    });
+
+    const agent = await createAgent(minimalConfig, makePool());
+    await handlePrompt(agent, makePool(), "please find my notes", minimalConfig, mainAgentRouting, "signal");
+
+    expect(vi.mocked(saveMessage).mock.calls.at(-1)![5]).toEqual([7, 9]);
+  });
+
+  it("quotes an older message only up to a block it already carries", async () => {
+    const olderMessage = `an older question\n\n${AUTO_SEARCH_BLOCK_HEADER}\n\nMessages (1 match(es)):\n- [2026-01-01T00:00:00.000Z] user: text only an old block showed`;
+    vi.mocked(runSearch).mockResolvedValueOnce({
+      tableResults: [],
+      messages: [{ id: 7, role: "user", content: olderMessage, created_at: new Date(), score: 0.1 }],
+    });
+
+    const agent = await createAgent(minimalConfig, makePool());
+    await handlePrompt(agent, makePool(), "please find my notes", minimalConfig, mainAgentRouting, "signal");
+
+    const storedText = savedUserMessageText();
+    expect(storedText).toContain("an older question");
+    expect(storedText).not.toContain("text only an old block showed");
+  });
+
+  it("searches with the user's own text, not the text with the attachment notices or the block appended", async () => {
     vi.mocked(runSearch).mockResolvedValueOnce({
       tableResults: [{ tableName: "notes", matchCount: 1, rows: [{ body: "relevant note" }] }],
       messages: [],
     });
 
-    const agent = await createAgent(minimalConfig, makePool());
-    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
+    // A non-image attachment only adds the notice text to resolvedMessage; the file
+    // itself is never read.
+    const attachment = {
+      storedPath: "/tmp/attachments/upload-notes.txt",
+      originalFilename: "notes.txt",
+      mimeType: "text/plain",
+      size: 12,
+    };
 
-    expect(vi.mocked(runSearch).mock.calls[0][1]).toBe("find my notes");
+    const agent = await createAgent(minimalConfig, makePool());
+    await handlePrompt(agent, makePool(), "please find my notes", minimalConfig, mainAgentRouting, "signal", [attachment]);
+
+    expect(vi.mocked(runSearch).mock.calls[0][1]).toBe("please find my notes");
+  });
+
+  it("skips auto-search when the user's message is under the word minimum even with an attachment", async () => {
+    // The attachment notices alone are longer than the word minimum, so a gate that
+    // counted resolvedMessage would search here.
+    const attachment = {
+      storedPath: "/tmp/attachments/upload-notes.txt",
+      originalFilename: "notes.txt",
+      mimeType: "text/plain",
+      size: 12,
+    };
+
+    const agent = await createAgent(minimalConfig, makePool());
+    await handlePrompt(agent, makePool(), "three word message", minimalConfig, mainAgentRouting, "signal", [attachment]);
+
+    expect(vi.mocked(runSearch)).not.toHaveBeenCalled();
   });
 
   it("does not append a block when the search returns nothing", async () => {
@@ -1166,10 +1222,10 @@ describe("auto-search block persistence", () => {
     const agent = await createAgent(minimalConfig, makePool());
     const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
 
-    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
+    await handlePrompt(agent, makePool(), "please find my notes", minimalConfig, mainAgentRouting, "signal");
 
     const storedText = savedUserMessageText();
-    expect(storedText).toContain("Text: find my notes");
+    expect(storedText).toContain("Text: please find my notes");
     expect(storedText).not.toContain("[Auto-search results");
     expect(fakeAgent.promptMessages[0]).toBe(savedUserMessage());
   });
@@ -1183,7 +1239,7 @@ describe("auto-search block persistence", () => {
     const agent = await createAgent(minimalConfig, makePool());
     const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
 
-    await handlePrompt(agent, makePool(), "find my notes", minimalConfig, mainAgentRouting, "signal");
+    await handlePrompt(agent, makePool(), "please find my notes", minimalConfig, mainAgentRouting, "signal");
 
     const savedTurnOneMessage = savedUserMessage();
     // The message Pi builds from the text prompt and the stored row must have
@@ -1698,7 +1754,7 @@ describe("handlePrompt — user message persistence", () => {
     const pool = makePool();
     const agent = await createAgent(minimalConfig, pool);
 
-    await handlePrompt(agent, pool, "find something", minimalConfig, mainAgentRouting, "signal");
+    await handlePrompt(agent, pool, "please find something useful", minimalConfig, mainAgentRouting, "signal");
 
     const mockQuery = vi.mocked(pool.query as (...args: unknown[]) => unknown);
     const embeddingInsert = mockQuery.mock.calls.find(
@@ -1720,7 +1776,7 @@ describe("handlePrompt — user message persistence", () => {
     const pool = makePool();
     const agent = await createAgent(minimalConfig, pool);
 
-    await handlePrompt(agent, pool, "find something", minimalConfig, mainAgentRouting, "signal", undefined, savedRow);
+    await handlePrompt(agent, pool, "please find something useful", minimalConfig, mainAgentRouting, "signal", undefined, savedRow);
 
     // The stored message already carries whatever block the first attempt
     // found, and its embedding was indexed then too.

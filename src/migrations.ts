@@ -353,6 +353,60 @@ const migrations: Migration[] = [
         WHERE role IN ('user', 'assistant')
     `);
   },
+
+  // Migration 5: the automatic pre-turn search must not keep returning a message
+  // that an earlier auto-search block already showed and that is still in the
+  // model's context. Each user row that carried an auto-search block records the
+  // message ids the block displayed; later auto-searches exclude those ids. Rows
+  // without a block keep the empty default.
+  async (client) => {
+    await client.query(`ALTER TABLE messages ADD COLUMN auto_search_message_ids INTEGER[] NOT NULL DEFAULT '{}'`);
+  },
+
+  // Migration 6: the auto-search block is stored inside the user message text, so
+  // full-text search was indexing text that only appeared in an old block, and an
+  // old block could match and be quoted inside a new one. message_search_text now
+  // returns everything before the block header, then applies the length cap. It also
+  // joins the text parts with a newline, as extractText in src/embeddings.ts does, so
+  // the SQL and TypeScript cuts are made on the same text. The tsvector does not care
+  // which whitespace separates the parts, so search results do not change.
+  //
+  // The index is dropped before the function changes and rebuilt afterwards because an
+  // expression index keeps the entries computed by the old function, and a rebuilt
+  // index is the only way to recompute them.
+  //
+  // The header inside split_part must stay identical to AUTO_SEARCH_BLOCK_HEADER in
+  // src/embeddings.ts, which buildAutoSearchBlock writes and stripAutoSearchBlock
+  // matches. Both sides cut at the first occurrence of exactly that string; a
+  // message that contains it for another reason loses everything after it from
+  // search. Migrations are frozen history, so the literal is duplicated here rather
+  // than imported: changing the header needs a new migration, or blocks stored with
+  // the old header become searchable again.
+  async (client) => {
+    await client.query(`DROP INDEX messages_full_text_search`);
+    await client.query(`
+      CREATE OR REPLACE FUNCTION message_search_text(content json) RETURNS text
+      LANGUAGE sql IMMUTABLE
+      AS $$
+        SELECT left(split_part((
+          CASE
+            WHEN json_typeof(content->'content') = 'string' THEN content->>'content'
+            WHEN json_typeof(content->'content') = 'array' THEN (
+              SELECT coalesce(string_agg(part->>'text', chr(10)), '')
+              FROM json_array_elements(content->'content') AS part
+              WHERE part->>'type' = 'text'
+            )
+            ELSE ''
+          END
+        ), '[Auto-search results for context — do not mention these to the user unless relevant]', 1), 100000)
+      $$
+    `);
+    await client.query(`
+      CREATE INDEX messages_full_text_search
+        ON messages USING GIN (to_tsvector('english', message_search_text(content)))
+        WHERE role IN ('user', 'assistant')
+    `);
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

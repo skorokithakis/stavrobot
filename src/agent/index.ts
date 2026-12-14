@@ -32,8 +32,11 @@ export { currentAgentId } from "../agent-context.js";
 import { shouldForwardSubagentFinalText } from "../subagent-report.js";
 import {
   buildPromptSuffix,
-  AUTO_SEARCH_MIN_LENGTH,
+  AUTO_SEARCH_MIN_WORDS,
+  AUTO_SEARCH_MAXIMUM_SEMANTIC_DISTANCE,
+  AUTO_SEARCH_EXCLUDED_TABLE_NAMES,
   AUTO_SEARCH_LIMIT,
+  countWords,
   buildAutoSearchBlock,
   estimateTokens,
   truncateContext,
@@ -60,9 +63,12 @@ export { createSendSignalMessageTool, createSendTelegramMessageTool, createSendW
 // import from "./agent.js" continue to work without changes.
 export {
   buildPromptSuffix,
-  AUTO_SEARCH_MIN_LENGTH,
+  AUTO_SEARCH_MIN_WORDS,
+  AUTO_SEARCH_MAXIMUM_SEMANTIC_DISTANCE,
+  AUTO_SEARCH_EXCLUDED_TABLE_NAMES,
   AUTO_SEARCH_LIMIT,
   AUTO_SEARCH_SNIPPET_LENGTH,
+  countWords,
   buildAutoSearchBlock,
   CHARS_PER_TOKEN,
   estimateTokens,
@@ -929,6 +935,14 @@ async function runHandlePrompt(
 
   let autoSearchEmbedding: number[] | undefined;
   let autoSearchBlock: string | undefined;
+  let autoSearchMessageIds: number[] = [];
+
+  // Only the user's own text can decide whether the message is worth a search.
+  // resolvedMessage also carries the attachment notices from processAttachments,
+  // whose fixed wording alone clears any word minimum.
+  const searchQuery = userMessage !== undefined && countWords(userMessage) >= AUTO_SEARCH_MIN_WORDS
+    ? userMessage
+    : undefined;
 
   // The search block and its embedding belong to the fresh message only: the
   // stored one already carries whatever block the first attempt found.
@@ -937,15 +951,18 @@ async function runHandlePrompt(
     isMainAgent &&
     source !== undefined &&
     getChannel(source)?.autoSearch === true &&
-    resolvedMessage !== undefined &&
-    resolvedMessage.length >= AUTO_SEARCH_MIN_LENGTH
+    searchQuery !== undefined
   ) {
     const searchStart = Date.now();
     try {
       // The search runs on the user's own text. Appending the block to the
       // message afterwards is fine, but embedding the block as well would feed
       // the search results back into the index they came from.
-      const searchResults = await runSearch(pool, resolvedMessage, AUTO_SEARCH_LIMIT, getMainAgentId(), config.embeddings);
+      const searchResults = await runSearch(pool, searchQuery, AUTO_SEARCH_LIMIT, getMainAgentId(), config.embeddings, {
+        maximumSemanticDistance: AUTO_SEARCH_MAXIMUM_SEMANTIC_DISTANCE,
+        excludedTableNames: AUTO_SEARCH_EXCLUDED_TABLE_NAMES,
+        excludePreviouslyShownMessages: true,
+      });
       const searchDuration = Date.now() - searchStart;
       log.debug(`[stavrobot] auto-search completed in ${searchDuration}ms (${searchResults.tableResults.length} table results, ${searchResults.messages.length} messages)`);
 
@@ -953,7 +970,8 @@ async function runHandlePrompt(
 
       const hasResults = searchResults.tableResults.length > 0 || searchResults.messages.length > 0;
       if (hasResults) {
-        autoSearchBlock = buildAutoSearchBlock(searchResults, resolvedMessage);
+        autoSearchBlock = buildAutoSearchBlock(searchResults, searchQuery);
+        autoSearchMessageIds = searchResults.messages.map((message) => message.id);
       }
     } catch (error) {
       log.warn("[stavrobot] auto-search failed, continuing without results:", error instanceof Error ? error.message : String(error));
@@ -1030,7 +1048,7 @@ async function runHandlePrompt(
         content: [{ type: "text", text: messageToSend }, ...imageContents],
         timestamp: Date.now(),
       };
-      const savedUserMessageId = await saveMessage(pool, promptMessage, agentId, senderIdentityId, senderAgentId);
+      const savedUserMessageId = await saveMessage(pool, promptMessage, agentId, senderIdentityId, senderAgentId, autoSearchMessageIds);
       onUserMessageSaved?.(promptMessage);
       if (autoSearchEmbedding !== undefined) {
         const vectorLiteral = `[${autoSearchEmbedding.join(",")}]`;

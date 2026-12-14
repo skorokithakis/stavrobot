@@ -74,6 +74,22 @@ export function extractText(content: unknown): string {
     .join("\n");
 }
 
+// A stored user message ends with the auto-search block, whose quoted rows are not
+// the user's own words. Migration 6's message_search_text cuts the indexed text at
+// exactly this string before its length cap, and searchMessagesFullText compares
+// against message_search_text, so this literal and the one in the migration must
+// stay identical; changing it needs a new migration, or blocks stored with the old
+// header become searchable again. The trade-off is that a message which contains this
+// text for another reason loses everything after it from search.
+export const AUTO_SEARCH_BLOCK_HEADER = "[Auto-search results for context — do not mention these to the user unless relevant]";
+
+// The TypeScript side of the migration's split_part(text, header, 1): everything
+// before the first occurrence of the header, and the whole text when it is absent.
+export function stripAutoSearchBlock(text: string): string {
+  const headerIndex = text.indexOf(AUTO_SEARCH_BLOCK_HEADER);
+  return headerIndex === -1 ? text : text.slice(0, headerIndex);
+}
+
 async function tick(pool: pg.Pool, apiKey: string, mainAgentId: number, onSuccess: () => void, onError: () => void): Promise<void> {
   // Pre-pass: scan the next PRE_PASS_LIMIT un-embedded messages and zero-vector
   // any that have no text content (e.g. pure tool_use assistant messages). This
@@ -97,7 +113,7 @@ async function tick(pool: pg.Pool, apiKey: string, mainAgentId: number, onSucces
   let zeroVectorCount = 0;
   for (const row of prePassResult.rows) {
     const raw = (row.content as { content?: unknown }).content ?? row.content;
-    const text = extractText(raw);
+    const text = stripAutoSearchBlock(extractText(raw));
     if (text.length === 0) {
       await pool.query(
         "INSERT INTO message_embeddings (message_id, embedding) VALUES ($1, $2) ON CONFLICT DO NOTHING",
@@ -135,7 +151,9 @@ async function tick(pool: pg.Pool, apiKey: string, mainAgentId: number, onSucces
   const withText: Array<{ messageId: number; text: string }> = [];
   for (const row of result.rows) {
     const raw = (row.content as { content?: unknown }).content ?? row.content;
-    const text = extractText(raw).slice(0, TEXT_TRUNCATION_LIMIT);
+    // The block is appended to the user's text, so embedding the whole message would
+    // index rows the search found for the user's message rather than the message.
+    const text = stripAutoSearchBlock(extractText(raw)).slice(0, TEXT_TRUNCATION_LIMIT);
     // Defensive: the pre-pass should have cleared all empties, but skip any
     // that slip through rather than sending an empty string to OpenAI.
     if (text.length === 0) {
