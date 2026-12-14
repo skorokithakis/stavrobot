@@ -134,6 +134,7 @@ body {
   color: rgba(255,255,255,0.45);
   line-height: 1.7;
 }
+.blurb p + p { margin-top: 14px; }
 
 /* Section labels */
 .section-label {
