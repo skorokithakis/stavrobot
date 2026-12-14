@@ -8,7 +8,7 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 
 ## Features
 
-- **Secure.** Everything runs in a container, your host OS is completely invisible to the AI. The AI doesn't see any secrets unless you want it to.
+- **Secure by default.** Everything runs in containers, and your host OS is completely invisible to the AI. Any code the AI writes or installs runs in containers separate from the app, with no connection to the database. The AI has no tool that can read the app's config or your API keys, its messaging tools refuse anyone you haven't allowlisted, and plugin tools can require your approval before they run.
 - **Light.** Doesn't run one container per component. Plugins all run in a single container, separated by Unix permissions.
 - **Use any model you want.** Local, OpenRouter, Anthropic/OpenAI. Whatever [Pi](https://pi.dev) supports, the bot can use.
 - **Signal/Telegram/WhatsApp/Email integration.** Two-way messaging, with formatting, attachments, etc.
