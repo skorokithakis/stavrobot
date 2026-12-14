@@ -74,7 +74,6 @@ export {
   TRUNCATION_BUDGET_FRACTION,
   COMPACTION_THRESHOLD_FRACTION,
   COMPACTION_KEEP_FRACTION,
-  LEVEL3_MAX_OUTPUT_FRACTION,
 } from "./compaction.js";
 export {
   filterToolsForSubagent,
@@ -747,7 +746,7 @@ export function triggerCompactionIfNeeded(agent: Agent, pool: pg.Pool, agentId: 
       const snapshotMaxId = maxIdResult.rows[0].max_id;
 
       const apiKey = await getApiKey(config);
-      const summaryText = await escalatingSummarize(serializedMessages, config, agent.state.model, apiKey, compactionThreshold);
+      const summaryText = await escalatingSummarize(serializedMessages, config, agent.state.model, apiKey);
 
       const previousCompaction = await loadLatestCompaction(pool, agentId);
       const previousBoundary = previousCompaction ? previousCompaction.upToMessageId : 0;

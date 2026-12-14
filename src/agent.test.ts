@@ -4,7 +4,7 @@ import type { Agent, AgentMessage, AgentTool, AgentToolResult } from "@earendil-
 import type { JsonObject } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { Pool } from "pg";
-import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN, COMPACTION_THRESHOLD_FRACTION, LEVEL3_MAX_OUTPUT_FRACTION } from "./agent/index.js";
+import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN } from "./agent/index.js";
 import { getApiKey } from "./auth.js";
 import { loadMessages, loadAllMemories, loadAllScratchpadTitles, getMainAgentId, saveMessage, loadAgent, loadLatestCompaction, saveCompaction, isOwnerIdentity } from "./database.js";
 import { runSearch } from "./search.js";
@@ -1219,9 +1219,6 @@ describe("escalatingSummarize", () => {
     compactionBulletPrompt: "Bullet points. Target: {target} tokens maximum.",
   } as Parameters<typeof escalatingSummarize>[1];
   const fakeApiKey = "test-api-key";
-  // Compaction threshold in tokens. Large enough that the level 3 output cap
-  // (10% of effective context) does not change the existing assertions.
-  const fakeCompactionThreshold = 3000;
 
   function makeCompleteResponse(text: string): ReturnType<typeof complete> {
     return Promise.resolve({
@@ -1238,7 +1235,7 @@ describe("escalatingSummarize", () => {
     const shortSummary = "Short summary.";
     mockComplete.mockReturnValueOnce(makeCompleteResponse(shortSummary));
 
-    const result = await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey, fakeCompactionThreshold);
+    const result = await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey);
 
     expect(result).toBe(shortSummary);
     expect(mockComplete).toHaveBeenCalledTimes(1);
@@ -1254,7 +1251,7 @@ describe("escalatingSummarize", () => {
       .mockReturnValueOnce(makeCompleteResponse(bloatedSummary))
       .mockReturnValueOnce(makeCompleteResponse(bulletSummary));
 
-    const result = await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey, fakeCompactionThreshold);
+    const result = await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey);
 
     expect(result).toBe(bulletSummary);
     expect(mockComplete).toHaveBeenCalledTimes(2);
@@ -1264,48 +1261,15 @@ describe("escalatingSummarize", () => {
     expect(level2Prompt).toContain("tokens maximum");
   });
 
-  it.each([
-    { inputLength: 200 },
-    { inputLength: 3000 },
-    { inputLength: 50 },
-  ])("falls back to level 3 truncation strictly shorter than a $inputLength-char input", async ({ inputLength }) => {
-    const input = "A".repeat(inputLength);
-    const bloated = "B".repeat(input.length + 10);
+  it("throws with both levels' failure details when neither level produces a usable summary", async () => {
+    const input = "A".repeat(300);
     mockComplete
-      .mockReturnValueOnce(makeCompleteResponse(bloated))
-      .mockReturnValueOnce(makeCompleteResponse(bloated));
+      .mockReturnValueOnce(makeCompleteResponse("B".repeat(input.length + 10)))
+      .mockReturnValueOnce(makeCompleteResponse(""));
 
-    const result = await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey, fakeCompactionThreshold);
-
-    expect(mockComplete).toHaveBeenCalledTimes(2);
-    expect(result).toContain("[truncated due to compaction failure]");
-    // Level 3 must produce a result strictly shorter than the input.
-    expect(result.length).toBeLessThan(input.length);
-  });
-
-  it("caps level 3 output at a fraction of the effective context and keeps the tail", async () => {
-    // compactionThreshold = 600 tokens → effective context = 1000 tokens →
-    // cap = 1000 * 0.1 = 100 tokens = 300 chars (CHARS_PER_TOKEN = 3).
-    const compactionThreshold = 600;
-    const expectedCapChars = Math.floor(
-      (compactionThreshold / COMPACTION_THRESHOLD_FRACTION) * LEVEL3_MAX_OUTPUT_FRACTION * CHARS_PER_TOKEN,
+    await expect(escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey)).rejects.toThrow(
+      /Level 1: textLength=310, input=300.*Level 2: textLength=0, input=300/,
     );
-    const marker = "[truncated due to compaction failure]\n";
-    const input = "A".repeat(4990) + "KEEPME";
-    const bloated = "B".repeat(input.length + 10);
-    mockComplete
-      .mockReturnValueOnce(makeCompleteResponse(bloated))
-      .mockReturnValueOnce(makeCompleteResponse(bloated));
-
-    const result = await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey, compactionThreshold);
-
-    // The marker is at the start because the start is what was cut.
-    expect(result.startsWith("[truncated due to compaction failure]")).toBe(true);
-    // The end of the input (the newest material) is preserved, capped at the budget.
-    expect(result.endsWith(input.slice(-expectedCapChars))).toBe(true);
-    expect(result.includes("KEEPME")).toBe(true);
-    expect(result.length).toBeLessThan(input.length);
-    expect(result.length).toBeLessThanOrEqual(expectedCapChars + marker.length);
   });
 
   it("replaces {target} placeholder in bullet prompt with computed token count", async () => {
@@ -1317,7 +1281,7 @@ describe("escalatingSummarize", () => {
       .mockReturnValueOnce(makeCompleteResponse(bloated))
       .mockReturnValueOnce(makeCompleteResponse(bulletSummary));
 
-    await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey, fakeCompactionThreshold);
+    await escalatingSummarize(input, fakeConfig, fakeModel, fakeApiKey);
 
     const level2Prompt = mockComplete.mock.calls[1][1].systemPrompt as string;
     // 300 chars / 3 / 2 = 50 tokens target.
@@ -1511,6 +1475,73 @@ describe("triggerCompactionIfNeeded — summarizer input cap", () => {
     // small allowance for the serializer prefix and truncation marker.
     expect(level1Input.length).toBeLessThanOrEqual(3000 * CHARS_PER_TOKEN + 500);
     expect(saveCompaction).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("triggerCompactionIfNeeded — summarizer failure", () => {
+  const mockComplete = vi.mocked(complete);
+
+  const fakeConfig = {
+    compactionPrompt: "Summarize this.",
+    compactionBulletPrompt: "Bullet points. Target: {target} tokens maximum.",
+  } as Parameters<typeof escalatingSummarize>[1];
+
+  function makeCompactionPool(): Pool {
+    return {
+      query: vi.fn().mockImplementation((sql: string) => {
+        if (typeof sql === "string" && sql.includes("MAX(id)")) {
+          return Promise.resolve({ rows: [{ max_id: 100 }] });
+        }
+        if (typeof sql === "string" && sql.includes("OFFSET")) {
+          return Promise.resolve({ rows: [{ id: 50 }] });
+        }
+        return Promise.resolve({ rows: [] });
+      }),
+    } as unknown as Pool;
+  }
+
+  it("saves no compaction and logs the error when both summary levels fail", async () => {
+    vi.clearAllMocks();
+    vi.mocked(getApiKey).mockResolvedValue("test-key");
+    vi.mocked(saveCompaction).mockResolvedValue(undefined);
+    mockComplete.mockResolvedValue({
+      content: [],
+      stopReason: "error",
+      errorMessage: "temperature is deprecated for this model",
+    } as unknown as Awaited<ReturnType<typeof complete>>);
+
+    const messages = [userMsg(60000), userMsg(100)];
+    const agent = { state: { messages, model: {} } } as unknown as Agent;
+
+    await triggerCompactionIfNeeded(agent, makeCompactionPool(), 1, fakeConfig, 3000);
+
+    expect(mockComplete).toHaveBeenCalledTimes(2);
+    // The compaction row and its boundary must survive a failed summarization.
+    expect(saveCompaction).not.toHaveBeenCalled();
+    const loggedError = vi.mocked(log.error).mock.calls.map((call) => String(call[1])).join("\n");
+    expect(loggedError).toContain("temperature is deprecated for this model");
+    expect(loggedError).toContain("Level 2:");
+  });
+
+  it("saves no compaction when both levels return partial text from an errored stream", async () => {
+    vi.clearAllMocks();
+    vi.mocked(getApiKey).mockResolvedValue("test-key");
+    vi.mocked(saveCompaction).mockResolvedValue(undefined);
+    // The partial text is shorter than the input, so only the stopReason marks
+    // the response as unusable.
+    mockComplete.mockResolvedValue({
+      content: [{ type: "text", text: "partial" }],
+      stopReason: "error",
+      errorMessage: "upstream connection reset",
+    } as unknown as Awaited<ReturnType<typeof complete>>);
+
+    const messages = [userMsg(60000), userMsg(100)];
+    const agent = { state: { messages, model: {} } } as unknown as Agent;
+
+    await triggerCompactionIfNeeded(agent, makeCompactionPool(), 1, fakeConfig, 3000);
+
+    expect(mockComplete).toHaveBeenCalledTimes(2);
+    expect(saveCompaction).not.toHaveBeenCalled();
   });
 });
 

@@ -1,6 +1,6 @@
 import { complete } from "@earendil-works/pi-ai/compat";
 import { type TextContent, type ImageContent, type ThinkingContent, type ToolCall } from "@earendil-works/pi-ai";
-import type { Model, Api } from "@earendil-works/pi-ai";
+import type { Model, Api, StopReason } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
 import type { SearchResults } from "../search.js";
@@ -151,10 +151,6 @@ export const TRUNCATION_BUDGET_FRACTION = 0.8;
 export const COMPACTION_THRESHOLD_FRACTION = 0.6;
 // Fraction of the compaction threshold to keep after compaction.
 export const COMPACTION_KEEP_FRACTION = 0.5;
-// Fraction of the effective context used as the maximum level 3 (deterministic
-// truncation) output budget. Keeps a failed summarization from storing a
-// near-copy of its input and growing the compaction row on every run.
-export const LEVEL3_MAX_OUTPUT_FRACTION = 0.1;
 
 // Selects the index of the first message to keep after compaction, or null if
 // no safe cut point exists. The cut always lands on a turn-boundary user message
@@ -378,12 +374,20 @@ export function serializeMessagesForSummary(messages: AgentMessage[]): string {
   return lines.join("\n");
 }
 
+// A stream that ended in an error or was aborted can still carry partial text,
+// so its length alone does not make it a usable summary.
+function isUsableSummaryText(text: string, inputLength: number, stopReason: StopReason): boolean {
+  if (stopReason === "error" || stopReason === "aborted") {
+    return false;
+  }
+  return text.trim().length > 0 && text.length < inputLength;
+}
+
 export async function escalatingSummarize(
   inputText: string,
   config: Config,
   model: Model<Api>,
   apiKey: string,
-  compactionThreshold: number,
 ): Promise<string> {
   const inputLength = inputText.length;
 
@@ -391,6 +395,10 @@ export async function escalatingSummarize(
   // only text output, not thinking blocks that waste the output budget.
   const summaryModel: Model<Api> = { ...model, reasoning: false };
 
+  // No temperature is passed to either summarizer call: newer Claude models
+  // reject the parameter with a 400 ("temperature is deprecated for this
+  // model"), and Pi only omits it for models its catalogue flags, so passing it
+  // made every compaction fail in production.
   // Level 1: use the existing compaction prompt.
   const level1Response = await complete(
     summaryModel,
@@ -410,7 +418,7 @@ export async function escalatingSummarize(
         },
       ],
     },
-    { apiKey, temperature: 0.1 },
+    { apiKey },
   );
 
   const level1Text = level1Response.content
@@ -418,7 +426,7 @@ export async function escalatingSummarize(
     .map((block) => block.text)
     .join("");
 
-  if (level1Text.trim().length > 0 && level1Text.length < inputLength) {
+  if (isUsableSummaryText(level1Text, inputLength, level1Response.stopReason)) {
     return level1Text;
   }
 
@@ -447,7 +455,7 @@ export async function escalatingSummarize(
         },
       ],
     },
-    { apiKey, temperature: 0.1 },
+    { apiKey },
   );
 
   const level2Text = level2Response.content
@@ -455,25 +463,16 @@ export async function escalatingSummarize(
     .map((block) => block.text)
     .join("");
 
-  if (level2Text.trim().length > 0 && level2Text.length < inputLength) {
+  if (isUsableSummaryText(level2Text, inputLength, level2Response.stopReason)) {
     return level2Text;
   }
 
-  // Level 3: deterministic truncation — no LLM call. Cap the result at a small
-  // fraction of the effective context and keep the end of the input (the newest
-  // material, which connects to the kept context). The marker goes at the start
-  // because the start is what gets cut.
+  // Throwing leaves the stored compaction row and boundary untouched, so the
+  // next turn retries instead of overwriting a good summary with raw text.
   const level2NonTextBlocks = level2Response.content.filter((block) => block.type !== "text").length;
-  log.info(`[stavrobot] Compaction level 2 failed (textLength=${level2Text.length}, input=${inputLength}, stopReason=${level2Response.stopReason}, errorMessage=${level2Response.errorMessage}, nonTextBlocks=${level2NonTextBlocks}), falling back to level 3 truncation.`);
-
-  const marker = "[truncated due to compaction failure]\n";
-  const effectiveContext = compactionThreshold / COMPACTION_THRESHOLD_FRACTION;
-  const level3MaxChars = Math.floor(effectiveContext * LEVEL3_MAX_OUTPUT_FRACTION * CHARS_PER_TOKEN);
-  // Guarantee the result is strictly shorter than the input by leaving room for
-  // the marker plus at least one dropped character.
-  const maxTailLength = Math.max(0, Math.min(level3MaxChars, inputLength - marker.length - 1));
-  if (maxTailLength === 0) {
-    return marker.slice(0, Math.max(0, inputLength - 1));
-  }
-  return marker + inputText.slice(inputLength - maxTailLength);
+  throw new Error(
+    `Compaction summarization failed. ` +
+    `Level 1: textLength=${level1Text.length}, input=${inputLength}, stopReason=${level1Response.stopReason}, errorMessage=${level1Response.errorMessage}, nonTextBlocks=${level1NonTextBlocks}. ` +
+    `Level 2: textLength=${level2Text.length}, input=${inputLength}, stopReason=${level2Response.stopReason}, errorMessage=${level2Response.errorMessage}, nonTextBlocks=${level2NonTextBlocks}.`,
+  );
 }
