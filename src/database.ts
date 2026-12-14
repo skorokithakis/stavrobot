@@ -473,9 +473,11 @@ export async function saveCompaction(pool: pg.Pool, summary: string, upToMessage
   }
 }
 
-export async function loadMessages(pool: pg.Pool, agentId: number): Promise<AgentMessage[]> {
-  const compaction = await loadLatestCompaction(pool, agentId);
-
+export async function loadMessages(
+  pool: pg.Pool,
+  agentId: number,
+  compaction: Compaction | null,
+): Promise<AgentMessage[]> {
   if (compaction === null) {
     const result = await pool.query(
       "SELECT content FROM messages WHERE agent_id = $1 ORDER BY id",

@@ -51,7 +51,6 @@ const isSemanticMessageQuery = (text: string): boolean =>
   text.includes("JOIN message_embeddings");
 
 // Returns a pool where message queries return empty results.
-// Used when a compaction is configured via loadLatestCompactionMock.
 function poolWithEmptyMessages(): Pool {
   return makeMockPool(() =>
     Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult),
@@ -64,10 +63,9 @@ describe("runSearch — queryEmbedding in SearchResults", () => {
   it("populates queryEmbedding when embeddings are configured and the API call succeeds", async () => {
     const embedding = [0.1, 0.2, 0.3];
     fetchEmbeddingsMock.mockResolvedValueOnce([embedding]);
-    loadLatestCompactionMock.mockResolvedValue({ id: 1, summary: "s", upToMessageId: 100 });
 
     const pool = poolWithEmptyMessages();
-    const results = await runSearch(pool, "hello world", 5, 1, embeddingsConfig);
+    const results = await runSearch(pool, "hello world", 5, 1, null, embeddingsConfig);
 
     expect(results.queryEmbedding).toEqual(embedding);
   });
@@ -87,10 +85,8 @@ describe("runSearch — queryEmbedding in SearchResults", () => {
     if (apiFails) {
       fetchEmbeddingsMock.mockRejectedValueOnce(new Error("API error"));
     }
-    loadLatestCompactionMock.mockResolvedValue({ id: 1, summary: "s", upToMessageId: 100 });
-
     const pool = poolWithEmptyMessages();
-    const results = await runSearch(pool, "hello world", 5, 1, config);
+    const results = await runSearch(pool, "hello world", 5, 1, null, config);
 
     expect(results.queryEmbedding).toBeUndefined();
   });
@@ -145,7 +141,6 @@ describe("runSearch — recent-message exclusion", () => {
   ];
 
   it.each(cases)("$label", async (testCase) => {
-    loadLatestCompactionMock.mockResolvedValue(testCase.compaction);
     if (testCase.embeddingsConfig !== undefined) {
       fetchEmbeddingsMock.mockResolvedValueOnce([embedding]);
     }
@@ -159,7 +154,7 @@ describe("runSearch — recent-message exclusion", () => {
       return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
     });
 
-    await runSearch(pool, "test", 5, 1, testCase.embeddingsConfig);
+    await runSearch(pool, "test", 5, 1, testCase.compaction, testCase.embeddingsConfig);
 
     expect(messageQuery).toBeDefined();
     // The compaction rows must carry the $4 bound specifically, so a clause that
@@ -198,7 +193,7 @@ describe("runSearch — agent scoping", () => {
 
   it("filters memories and scratchpad to the main agent", async () => {
     const captured: CapturedQuery[] = [];
-    await runSearch(scopingPool(captured), "test", 10, 1, undefined);
+    await runSearch(scopingPool(captured), "test", 10, 1, null, undefined);
 
     const memoriesQuery = captured.find((query) => query.text.includes(`FROM "memories"`));
     expect(memoriesQuery).toBeDefined();
@@ -221,7 +216,7 @@ describe("runSearch — agent scoping", () => {
     const captured: CapturedQuery[] = [];
     const pool = scopingPool(captured);
 
-    await runSearch(pool, "test", 10, 2, undefined);
+    await runSearch(pool, "test", 10, 2, null, undefined);
 
     expect(captured.some((query) => query.text.includes(`FROM "notes"`))).toBe(false);
 
@@ -233,11 +228,9 @@ describe("runSearch — agent scoping", () => {
 
     const fullTextQuery = captured.find((query) => isFullTextMessageQuery(query.text));
     expect(fullTextQuery?.values?.[2]).toBe(2);
-
-    expect(loadLatestCompactionMock).toHaveBeenCalledWith(pool, 2);
   });
 
-  it("db_search searches as the currently running agent", async () => {
+  it("db_search searches as the currently running agent and reads the boundary itself", async () => {
     const captured: CapturedQuery[] = [];
     const pool = scopingPool(captured);
     const tool = createSearchTool(pool, () => 2, undefined);
@@ -246,6 +239,7 @@ describe("runSearch — agent scoping", () => {
 
     const fullTextQuery = captured.find((query) => isFullTextMessageQuery(query.text));
     expect(fullTextQuery?.values?.[2]).toBe(2);
+    expect(loadLatestCompactionMock).toHaveBeenCalledWith(pool, 2);
   });
 });
 
@@ -288,7 +282,7 @@ describe("runSearch — step concurrency", () => {
       return embeddingGate.then(() => [[0.1, 0.2]]);
     });
 
-    const search = runSearch(pool, "test", 5, 1, embeddingsConfig);
+    const search = runSearch(pool, "test", 5, 1, null, embeddingsConfig);
     try {
       await vi.waitFor(() => {
         expect(started).toEqual(expect.arrayContaining(["table", "full-text", "embedding"]));
@@ -323,7 +317,7 @@ describe("runSearch — step failure", () => {
       return Promise.reject(new Error("table scan failed"));
     });
 
-    await expect(runSearch(pool, "test", 5, 1, undefined)).rejects.toThrow("table scan failed");
+    await expect(runSearch(pool, "test", 5, 1, null, undefined)).rejects.toThrow("table scan failed");
     // Any rejection from the still-running step that nobody handles fails the test
     // run here, which is what the Promise.all in runSearch has to prevent.
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -380,7 +374,7 @@ describe("runSearch — table result row capping", () => {
 
   it("returns all rows when total is within the 5-row cap", async () => {
     const pool = poolWithTableRows(3);
-    const results = await runSearch(pool, "test", 10, 1, undefined);
+    const results = await runSearch(pool, "test", 10, 1, null, undefined);
 
     const totalRows = results.tableResults.reduce((sum, t) => sum + t.rows.length, 0);
     expect(totalRows).toBe(3);
@@ -388,7 +382,7 @@ describe("runSearch — table result row capping", () => {
 
   it("caps total table rows at 5 when a single table returns more", async () => {
     const pool = poolWithTableRows(10);
-    const results = await runSearch(pool, "test", 10, 1, undefined);
+    const results = await runSearch(pool, "test", 10, 1, null, undefined);
 
     const totalRows = results.tableResults.reduce((sum, t) => sum + t.rows.length, 0);
     expect(totalRows).toBe(5);
@@ -397,7 +391,7 @@ describe("runSearch — table result row capping", () => {
   it("caps total rows at 5 across two tables", async () => {
     // First table: 4 rows, second table: 4 rows — total should be capped at 5.
     const pool = poolWithTwoTableResults(4, 4);
-    const results = await runSearch(pool, "test", 10, 1, undefined);
+    const results = await runSearch(pool, "test", 10, 1, null, undefined);
 
     const totalRows = results.tableResults.reduce((sum, t) => sum + t.rows.length, 0);
     expect(totalRows).toBe(5);
@@ -409,7 +403,7 @@ describe("runSearch — table result row capping", () => {
   it("excludes tables entirely when the cap is already reached by earlier tables", async () => {
     // First table: 5 rows, second table: 3 rows — second table should be excluded.
     const pool = poolWithTwoTableResults(5, 3);
-    const results = await runSearch(pool, "test", 10, 1, undefined);
+    const results = await runSearch(pool, "test", 10, 1, null, undefined);
 
     expect(results.tableResults).toHaveLength(1);
     expect(results.tableResults[0].rows).toHaveLength(5);
@@ -435,7 +429,7 @@ describe("runSearch — auto-search options", () => {
       return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
     });
 
-    await runSearch(pool, "test", 5, 1, embeddingsConfig, {
+    await runSearch(pool, "test", 5, 1, null, embeddingsConfig, {
       maximumSemanticDistance: 0.65,
       excludedTableNames: new Set(["memories"]),
     });
@@ -477,13 +471,12 @@ describe("runSearch — message ids an earlier auto-search block already showed"
 
   it("excludes the ids of blocks still in context from both message searches", async () => {
     const compaction = { id: 1, summary: "s", upToMessageId: 75 };
-    loadLatestCompactionMock.mockResolvedValue(compaction);
     fetchEmbeddingsMock.mockResolvedValueOnce([[0.1, 0.2]]);
 
     const captured: { text: string; values?: unknown[] }[] = [];
     const pool = poolReturningShownIds(captured, [7, 9]);
 
-    await runSearch(pool, "test", 5, 1, embeddingsConfig, { excludePreviouslyShownMessages: true });
+    await runSearch(pool, "test", 5, 1, compaction, embeddingsConfig, { excludePreviouslyShownMessages: true });
 
     // Only the block rows that are still in context can repeat themselves, so the
     // ids query stops at the compaction boundary.
@@ -509,7 +502,7 @@ describe("runSearch — message ids an earlier auto-search block already showed"
     const captured: { text: string; values?: unknown[] }[] = [];
     const pool = poolReturningShownIds(captured, [7, 9]);
 
-    await runSearch(pool, "test", 5, 1, embeddingsConfig);
+    await runSearch(pool, "test", 5, 1, null, embeddingsConfig);
 
     expect(captured.some((query) => isShownIdsQuery(query.text))).toBe(false);
     for (const query of captured) {

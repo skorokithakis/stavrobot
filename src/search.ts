@@ -317,17 +317,17 @@ export async function runSearch(
   query: string,
   limit: number,
   agentId: number,
+  compaction: Compaction | null,
   embeddingsConfig?: EmbeddingsConfig,
   options?: SearchOptions,
 ): Promise<SearchResults> {
   const isMainAgent = agentId === getMainAgentId();
 
-  // Load the latest compaction to determine which messages are already in the
-  // agent's active context. Messages with id > compaction.upToMessageId are
-  // still in context and are excluded from search results to avoid redundancy.
-  // When no compaction exists, all messages are in context but search is still
-  // useful, so no exclusion is applied.
-  const compaction = await loadLatestCompaction(pool, agentId);
+  // The caller passes the boundary so a turn's history and its auto-search use the
+  // same one; compaction runs in the background and can commit between two reads.
+  // Messages with id > compaction.upToMessageId are still in context and are excluded
+  // from search results to avoid redundancy. When no compaction exists, all messages
+  // are in context but search is still useful, so no exclusion is applied.
   if (compaction !== null) {
     log.debug(`[stavrobot] search: excluding messages with id > ${compaction.upToMessageId} (still in active context)`);
   } else {
@@ -413,7 +413,8 @@ export function createSearchTool(pool: pg.Pool, getCurrentAgentId: () => number,
       const limit = Math.min(LIMIT_MAX, Math.max(1, rawLimit ?? LIMIT_DEFAULT));
 
       const agentId = getCurrentAgentId();
-      const { tableResults, messages: topMessages } = await runSearch(pool, query, limit, agentId, embeddingsConfig);
+      const compaction = await loadLatestCompaction(pool, agentId);
+      const { tableResults, messages: topMessages } = await runSearch(pool, query, limit, agentId, compaction, embeddingsConfig);
 
       const parts: string[] = [];
 

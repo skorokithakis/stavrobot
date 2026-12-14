@@ -314,7 +314,11 @@ retries rather than replacing a good summary with raw transcript text. The summa
 stored in `compactions` and prepended as a synthetic user message on the next load.
 Each save inserts the new row and deletes that agent's older rows in the same
 transaction, so only the latest compaction per agent is kept. A
-`compactionInProgress` boolean prevents concurrent compaction runs.
+`compactionInProgress` boolean prevents concurrent compaction runs. A turn reads the
+latest boundary once, at the start, and passes that same value to `loadMessages` and to
+its auto-search (`runSearch` takes it as a required parameter), so a compaction that
+commits in between cannot leave messages in the context and in the search at once.
+`db_search` reads the boundary itself on each call.
 
 ### Context truncation
 `truncateContext()` trims the largest text blocks first (by character count) to fit

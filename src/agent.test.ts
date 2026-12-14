@@ -1216,6 +1216,23 @@ describe("auto-search block persistence", () => {
     expect(vi.mocked(runSearch)).not.toHaveBeenCalled();
   });
 
+  it("reads the compaction once and passes the same boundary to the history and the auto-search", async () => {
+    const turnCompaction = { id: 1, summary: "older summary", upToMessageId: 40 };
+    vi.mocked(loadLatestCompaction).mockClear();
+    vi.mocked(loadMessages).mockClear();
+    // Only one response is queued: a second queued response would stay in the
+    // mock when the turn reads once, and the next test would consume it.
+    vi.mocked(loadLatestCompaction).mockResolvedValueOnce(turnCompaction);
+    vi.mocked(runSearch).mockResolvedValueOnce({ tableResults: [], messages: [] });
+
+    const agent = await createAgent(minimalConfig, makePool());
+    await handlePrompt(agent, makePool(), "please find my notes", minimalConfig, mainAgentRouting, "signal");
+
+    expect(vi.mocked(loadLatestCompaction)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(loadMessages).mock.calls[0][2]).toBe(turnCompaction);
+    expect(vi.mocked(runSearch).mock.calls[0][4]).toBe(turnCompaction);
+  });
+
   it("does not append a block when the search returns nothing", async () => {
     vi.mocked(runSearch).mockResolvedValueOnce({ tableResults: [], messages: [] });
 

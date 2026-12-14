@@ -853,8 +853,12 @@ async function runHandlePrompt(
 
   // Always load and swap in the correct conversation's messages. replaceMessages()
   // is a cheap array swap, and this ensures the agent always has the right history
-  // regardless of which agent received the previous message.
-  const conversationMessages = await loadMessages(pool, agentId);
+  // regardless of which agent received the previous message. The boundary is read
+  // once here and reused by this turn's auto-search, so a background compaction that
+  // commits in between cannot leave messages in the context and in the search at
+  // once.
+  const compaction = await loadLatestCompaction(pool, agentId);
+  const conversationMessages = await loadMessages(pool, agentId, compaction);
 
   // Set only when the previous attempt saved this turn's user row. The prompt
   // then reuses that exact object, so the model and the stored history agree.
@@ -958,7 +962,7 @@ async function runHandlePrompt(
       // The search runs on the user's own text. Appending the block to the
       // message afterwards is fine, but embedding the block as well would feed
       // the search results back into the index they came from.
-      const searchResults = await runSearch(pool, searchQuery, AUTO_SEARCH_LIMIT, getMainAgentId(), config.embeddings, {
+      const searchResults = await runSearch(pool, searchQuery, AUTO_SEARCH_LIMIT, getMainAgentId(), compaction, config.embeddings, {
         maximumSemanticDistance: AUTO_SEARCH_MAXIMUM_SEMANTIC_DISTANCE,
         excludedTableNames: AUTO_SEARCH_EXCLUDED_TABLE_NAMES,
         excludePreviouslyShownMessages: true,
