@@ -11,6 +11,7 @@ import { runSearch } from "./search.js";
 import { internalFetch } from "./internal-fetch.js";
 import { AbortError, TurnProgressPersistedError } from "./errors.js";
 import { NOTHING_TO_REPORT } from "./subagent-report.js";
+import { log } from "./log.js";
 
 // Mock all heavy dependencies so the module loads without real infrastructure.
 vi.mock("./database.js", () => ({
@@ -1142,9 +1143,9 @@ describe("auto-search block persistence", () => {
     expect(storedText).toContain("[Auto-search results for context");
     expect(storedText).toContain("relevant note");
 
-    // The stored text and the text handed to the agent must be identical, or
-    // the history reloaded next turn would differ from what the model saw.
-    expect(fakeAgent.promptMessages[0]).toBe(storedText);
+    // The stored row and the one handed to the agent must be identical, or the
+    // history reloaded next turn would differ from what the model saw.
+    expect(fakeAgent.promptMessages[0]).toBe(savedUserMessage());
   });
 
   it("searches with the user's own text, not the text with the block appended", async () => {
@@ -1170,7 +1171,7 @@ describe("auto-search block persistence", () => {
     const storedText = savedUserMessageText();
     expect(storedText).toContain("Text: find my notes");
     expect(storedText).not.toContain("[Auto-search results");
-    expect(fakeAgent.promptMessages[0]).toBe(storedText);
+    expect(fakeAgent.promptMessages[0]).toBe(savedUserMessage());
   });
 
   it("prompts with the same message shape it stores, and reloads it unchanged", async () => {
@@ -1553,25 +1554,100 @@ describe("handlePrompt — user message persistence", () => {
     expect(userSave).toBeDefined();
   });
 
-  it("does not save the user message again on a retry (isRetry: true)", async () => {
+  // The row a first attempt wrote before failing, in the shape Pi and
+  // saveMessage agree on.
+  function savedUserRow(): AgentMessage {
+    return {
+      role: "user",
+      content: [{ type: "text", text: "Text: hello" }],
+      timestamp: 1_700_000_000_000,
+    } as AgentMessage;
+  }
+
+  it("reuses the saved user message on a retry instead of saving or prompting it twice", async () => {
     setupCommonMocks();
+    const savedRow = savedUserRow();
+    // The reloaded row is a different object with the same contents, the way a
+    // JSON round trip through Postgres returns it, so recognising it as the
+    // saved message has to compare deeply rather than by reference.
+    const reloadedRow = JSON.parse(JSON.stringify(savedRow)) as AgentMessage;
+    vi.mocked(loadMessages).mockResolvedValue([assistantMessage([{ type: "text", text: "previous answer" }]), reloadedRow]);
+    const onUserMessageSaved = vi.fn();
 
     const agent = await createAgent(minimalConfig, makePool());
+    const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
 
-    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, undefined, undefined, true);
+    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, undefined, undefined, savedRow, undefined, undefined, undefined, onUserMessageSaved);
 
     const userSaves = mockSaveMessage.mock.calls.filter(
       (call) => (call[1] as { role: string }).role === "user",
     );
     expect(userSaves).toHaveLength(0);
+    expect(onUserMessageSaved).not.toHaveBeenCalled();
+    // The model must see the stored row exactly once: it is the prompt, and it
+    // must not also stay in the history that precedes the prompt.
+    expect(fakeAgent.promptMessages[0]).toBe(savedRow);
+    const capturedUserMessages = (fakeAgent.capturedContextMessages as Array<{ role: string }>)
+      .filter((message) => message.role === "user");
+    expect(capturedUserMessages).toHaveLength(1);
   });
 
-  it("saves the user message exactly once on a non-retry (isRetry: false)", async () => {
+  it("prompts the saved user message again when a newer turn ran before the retry", async () => {
+    setupCommonMocks();
+    const savedRow = savedUserRow();
+    // The retry slept for 30 s, during which another message for this agent ran
+    // and moved the stored row off the end of the history.
+    vi.mocked(loadMessages).mockResolvedValue([
+      savedRow,
+      assistantMessage([{ type: "text", text: "reply to the first attempt" }]),
+      { role: "user", content: [{ type: "text", text: "newer message" }], timestamp: 1_700_000_001_000 } as AgentMessage,
+      assistantMessage([{ type: "text", text: "reply to the newer message" }]),
+    ]);
+    const onUserMessageSaved = vi.fn();
+
+    const agent = await createAgent(minimalConfig, makePool());
+    const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
+
+    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, undefined, undefined, savedRow, undefined, undefined, undefined, onUserMessageSaved);
+
+    // The row is already stored, so nothing new is saved.
+    const userSaves = mockSaveMessage.mock.calls.filter(
+      (call) => (call[1] as { role: string }).role === "user",
+    );
+    expect(userSaves).toHaveLength(0);
+    // The real conversation stays as loaded and the stored message is prompted
+    // after it. It repeats the message once, which is better than dropping the
+    // user's turn.
+    const capturedRoles = (fakeAgent.capturedContextMessages as Array<{ role: string }>).map((message) => message.role);
+    expect(capturedRoles).toEqual(["system", "user", "assistant", "user", "assistant", "user"]);
+    expect((fakeAgent.capturedContextMessages as AgentMessage[]).at(-1)).toBe(savedRow);
+    expect(vi.mocked(log.warn)).toHaveBeenCalledWith(expect.stringContaining("is not the latest row"));
+  });
+
+  it("saves the user message on a retry whose first attempt failed before saving it", async () => {
+    setupCommonMocks();
+    // The history holds no row for this turn, because the first attempt failed
+    // before saveMessage ran.
+    vi.mocked(loadMessages).mockResolvedValue([assistantMessage([{ type: "text", text: "previous answer" }])]);
+    const onUserMessageSaved = vi.fn();
+
+    const agent = await createAgent(minimalConfig, makePool());
+
+    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, undefined, undefined, undefined, undefined, undefined, undefined, onUserMessageSaved);
+
+    const userSaves = mockSaveMessage.mock.calls.filter(
+      (call) => (call[1] as { role: string }).role === "user",
+    );
+    expect(userSaves).toHaveLength(1);
+    expect(onUserMessageSaved).toHaveBeenCalledOnce();
+  });
+
+  it("saves the user message exactly once when no earlier attempt saved it", async () => {
     setupCommonMocks();
 
     const agent = await createAgent(minimalConfig, makePool());
 
-    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, undefined, undefined, false);
+    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting);
 
     const userSaves = mockSaveMessage.mock.calls.filter(
       (call) => (call[1] as { role: string }).role === "user",
@@ -1600,19 +1676,24 @@ describe("handlePrompt — user message persistence", () => {
     expect(embeddingInsert).toBeDefined();
   });
 
-  it("does not insert an embedding on retry even when auto-search returns one", async () => {
+  it("skips auto-search and the embedding insert on a retry whose message is already saved", async () => {
     setupCommonMocks();
     vi.mocked(runSearch).mockResolvedValue({
       tableResults: [],
       messages: [],
       queryEmbedding: [0.1, 0.2, 0.3],
     });
+    const savedRow = savedUserRow();
+    vi.mocked(loadMessages).mockResolvedValue([savedRow]);
 
     const pool = makePool();
     const agent = await createAgent(minimalConfig, pool);
 
-    await handlePrompt(agent, pool, "find something", minimalConfig, mainAgentRouting, "signal", undefined, true);
+    await handlePrompt(agent, pool, "find something", minimalConfig, mainAgentRouting, "signal", undefined, savedRow);
 
+    // The stored message already carries whatever block the first attempt
+    // found, and its embedding was indexed then too.
+    expect(vi.mocked(runSearch)).not.toHaveBeenCalled();
     const mockQuery = vi.mocked(pool.query as (...args: unknown[]) => unknown);
     const embeddingInsert = mockQuery.mock.calls.find(
       (call) => typeof call[0] === "string" && (call[0] as string).includes("message_embeddings"),

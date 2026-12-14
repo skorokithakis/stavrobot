@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import pg from "pg";
 import { Type, type Model, type Api, type TextContent, type ImageContent, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
@@ -805,10 +806,11 @@ export function handlePrompt(
   routing: RoutingResult,
   source?: string,
   attachments?: FileAttachment[],
-  isRetry: boolean = false,
+  savedUserMessage?: AgentMessage,
   participant?: Participant,
   onSteeredMessageDelivered?: () => void,
   extraTools?: AgentTool[],
+  onUserMessageSaved?: (savedUserMessage: AgentMessage) => void,
 ): Promise<string> {
   // The single shared Agent instance is only safe to drive one turn at a time.
   // The queue serialises turns so this re-entrancy check should never fire; if
@@ -818,7 +820,7 @@ export function handlePrompt(
     throw new Error("handlePrompt re-entered while another turn is still in progress; this is a queue bug.");
   }
   handlePromptInProgress = true;
-  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, isRetry, participant, onSteeredMessageDelivered, extraTools)
+  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, savedUserMessage, participant, onSteeredMessageDelivered, extraTools, onUserMessageSaved)
     .finally(() => {
       handlePromptInProgress = false;
     });
@@ -832,10 +834,11 @@ async function runHandlePrompt(
   routing: RoutingResult,
   source?: string,
   attachments?: FileAttachment[],
-  isRetry: boolean = false,
+  savedUserMessage?: AgentMessage,
   participant?: Participant,
   onSteeredMessageDelivered?: () => void,
   extraTools?: AgentTool[],
+  onUserMessageSaved?: (savedUserMessage: AgentMessage) => void,
 ): Promise<string> {
   const { agentId, senderIdentityId, senderAgentId, senderLabel, isMainAgent } = routing;
 
@@ -847,6 +850,23 @@ async function runHandlePrompt(
   // is a cheap array swap, and this ensures the agent always has the right history
   // regardless of which agent received the previous message.
   const conversationMessages = await loadMessages(pool, agentId);
+
+  // Set only when the previous attempt saved this turn's user row. The prompt
+  // then reuses that exact object, so the model and the stored history agree.
+  // The row is taken out of the loaded history when it is still the latest one,
+  // because Pi appends the prompt message to the transcript itself and leaving
+  // it in as well would show the model the same message twice. Another turn for
+  // this agent can have run during the retry delay, though, and then the row is
+  // somewhere in the middle: the history stays as loaded (it is the real
+  // conversation) and the message is prompted again, which repeats it once in
+  // this turn's request instead of dropping the user's message.
+  const savedUserMessageIsLatest =
+    savedUserMessage !== undefined &&
+    isDeepStrictEqual(conversationMessages[conversationMessages.length - 1], savedUserMessage);
+  if (savedUserMessage !== undefined && !savedUserMessageIsLatest) {
+    log.warn(`[stavrobot] Retried user message is not the latest row for agent ${agentId}; prompting it again after the newer messages, so the model will see it twice.`);
+  }
+  const historyMessages = savedUserMessageIsLatest ? conversationMessages.slice(0, -1) : conversationMessages;
 
   // If a background compaction just finished for this agent, the reload above
   // already picks up the compacted state. Clear the flag only when it matches
@@ -880,7 +900,7 @@ async function runHandlePrompt(
   // along with the conversation history loaded from the database.
   agent.state.messages = [
     { role: "system", content: systemPrompt, timestamp: Date.now() },
-    ...conversationMessages,
+    ...historyMessages,
   ];
   log.debug(`[stavrobot] Loaded ${conversationMessages.length} messages for agent ${agentId}.`);
 
@@ -896,7 +916,11 @@ async function runHandlePrompt(
 
   let imageContents: ImageContent[] = [];
 
-  if (attachments !== undefined && attachments.length > 0) {
+  // A retry with the row already saved prompts the stored message, which
+  // already contains the attachment notices and images, so re-reading the
+  // files would only add a way for the retry to fail (a file removed between
+  // attempts) without changing what the model sees.
+  if (savedUserMessage === undefined && attachments !== undefined && attachments.length > 0) {
     const processed = await processAttachments(attachments);
     resolvedMessage = processed.resolvedMessage !== undefined
       ? (resolvedMessage !== undefined ? `${resolvedMessage}\n\n${processed.resolvedMessage}` : processed.resolvedMessage)
@@ -907,7 +931,10 @@ async function runHandlePrompt(
   let autoSearchEmbedding: number[] | undefined;
   let autoSearchBlock: string | undefined;
 
+  // The search block and its embedding belong to the fresh message only: the
+  // stored one already carries whatever block the first attempt found.
   if (
+    savedUserMessage === undefined &&
     isMainAgent &&
     source !== undefined &&
     getChannel(source)?.autoSearch === true &&
@@ -984,21 +1011,28 @@ async function runHandlePrompt(
     // not cover the rare case where a token expires mid-conversation between tool calls.
     await getApiKey(config);
 
-    // agent.prompt accepts only text plus images, so Pi builds the user message
-    // itself: a single text block followed by any image blocks. Store the row in
-    // that same shape, because a string row reloads as a string and would be
-    // sent in a different shape on the next turn, missing the cached prefix.
-    const userAgentMessage = {
-      role: "user" as const,
-      content: [{ type: "text" as const, text: messageToSend }, ...imageContents],
-      timestamp: Date.now(),
-    };
-
-    // Save the user message before calling agent.prompt() so it is persisted
-    // even if the model is unreachable and all retries fail. On retries we skip
-    // the save to avoid duplicate rows — the first attempt already wrote the row.
-    if (!isRetry) {
-      const savedUserMessageId = await saveMessage(pool, userAgentMessage, agentId, senderIdentityId, senderAgentId);
+    // The user message is saved before agent.prompt() so it is persisted even
+    // if the model is unreachable and all retries fail. On a retry whose first
+    // attempt never reached the save, this is the only chance to store it; when
+    // it did, the stored row is prompted again instead of writing a second copy.
+    // onUserMessageSaved tells the queue which of the two happened, so the next
+    // attempt does not have to guess.
+    let promptMessage: AgentMessage;
+    if (savedUserMessage !== undefined) {
+      promptMessage = savedUserMessage;
+    } else {
+      // Pi accepts a message object, so build the row in the shape it would
+      // make from a text prompt (a single text block followed by any image
+      // blocks) and save that same object. A string row would reload as a
+      // string and be sent in a different shape on the next turn, missing the
+      // cached prefix.
+      promptMessage = {
+        role: "user",
+        content: [{ type: "text", text: messageToSend }, ...imageContents],
+        timestamp: Date.now(),
+      };
+      const savedUserMessageId = await saveMessage(pool, promptMessage, agentId, senderIdentityId, senderAgentId);
+      onUserMessageSaved?.(promptMessage);
       if (autoSearchEmbedding !== undefined) {
         const vectorLiteral = `[${autoSearchEmbedding.join(",")}]`;
         await pool.query(
@@ -1009,8 +1043,10 @@ async function runHandlePrompt(
       }
     }
 
-    // The initial user message is pre-saved above. The agent-loop still fires a
-    // message_end event for it, which must be skipped to avoid a duplicate row.
+    // The initial user message is stored before the prompt (saved above, or
+    // reloaded from the previous attempt on a retry). The agent-loop still
+    // fires a message_end event for it, which must be skipped to avoid a
+    // duplicate row.
     // Steered messages injected mid-run also arrive as user message_end events
     // and must be persisted. This flag starts false; the first user event sets
     // it to true (skipping the save) and all subsequent user events are steered
@@ -1059,7 +1095,7 @@ async function runHandlePrompt(
           message.role === "toolResult"
         ) {
           if (message.role === "user" && !initialPromptEventConsumed) {
-            // The initial prompt message_end event: already pre-saved above, skip it.
+            // The initial prompt message_end event: already stored, skip it.
             initialPromptEventConsumed = true;
           } else {
             if (message.role === "user") {
@@ -1090,7 +1126,7 @@ async function runHandlePrompt(
     });
 
     try {
-      await agent.prompt(messageToSend, imageContents);
+      await agent.prompt(promptMessage);
 
       if (
         !isMainAgent &&

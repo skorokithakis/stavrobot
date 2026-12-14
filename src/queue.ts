@@ -74,6 +74,13 @@ interface QueueEntry {
   senderLabel: string | undefined;
   addressedToBot: boolean | undefined;
   retries: number;
+  // The user message this turn saved, reported by handlePrompt through
+  // onUserMessageSaved, with the agent it was saved for. A retry spreads the
+  // entry, so it carries the message forward and can prompt that exact object
+  // instead of saving a duplicate or skipping a save that never happened. The
+  // agent ID is stored because routing runs again on the retry and an
+  // interlocutor may have been reassigned in the meantime.
+  savedUserMessage: { agentId: number; message: AgentMessage } | undefined;
   resolve: (value: string) => void;
   reject: (reason: unknown) => void;
 }
@@ -151,6 +158,7 @@ function reclaimUndeliveredSteeredMessages(): void {
     senderLabel: undefined,
     addressedToBot: undefined,
     retries: 0,
+    savedUserMessage: undefined,
     resolve: () => undefined,
     reject: () => undefined,
   }));
@@ -433,9 +441,20 @@ async function processQueue(): Promise<void> {
       // the outer catch, so it is cleared before the 30 s retry sleep instead of
       // staying on for the whole backoff.
       const stopTyping = startTypingIndicator(entry.source, entry.sender, queueConfig!, entry.participant, entry.addressedToBot);
+      // handlePrompt reports the stored user message back here once it is
+      // committed, so a retry can prompt that exact object instead of saving a
+      // duplicate or, when the first attempt never got that far, skipping the
+      // save altogether. A row saved for a different agent is unusable, because
+      // a reassigned interlocutor can route the retry elsewhere.
+      const recordSavedUserMessage = (savedMessage: AgentMessage): void => {
+        entry.savedUserMessage = { agentId: routing.agentId, message: savedMessage };
+      };
+      const savedUserMessage = entry.savedUserMessage !== undefined && entry.savedUserMessage.agentId === routing.agentId
+        ? entry.savedUserMessage.message
+        : undefined;
       let response: string;
       try {
-        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, entry.retries > 0, entry.participant, recordSteeredMessageDelivered, entry.extraTools);
+        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, savedUserMessage, entry.participant, recordSteeredMessageDelivered, entry.extraTools, recordSavedUserMessage);
       } finally {
         stopTyping();
         // The re-queue lives here, not after the outer catch, so it runs on
@@ -572,7 +591,7 @@ export function enqueueMessage(
   }
 
   return new Promise<string>((resolve, reject) => {
-    queue.push({ message, source, sender, attachments, extraTools, targetAgentId, participant, senderLabel, addressedToBot, retries: 0, resolve, reject });
+    queue.push({ message, source, sender, attachments, extraTools, targetAgentId, participant, senderLabel, addressedToBot, retries: 0, savedUserMessage: undefined, resolve, reject });
     if (!processing) {
       void processQueue();
     }

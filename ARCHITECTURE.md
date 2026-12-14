@@ -166,6 +166,17 @@ fails *after* the subscribe callback has persisted an assistant or toolResult me
 throws `TurnProgressPersistedError` from `handlePrompt`; the queue treats this as
 terminal (no retry) because reloading the persisted messages would replay every tool
 side effect that already ran (duplicate outbound messages, duplicate external calls).
+A retry must neither duplicate nor lose the user message. `handlePrompt` reports the
+stored user message through an `onUserMessageSaved` callback once the turn's user row is
+committed, and the queue records it on the `QueueEntry`. A retry then prompts with that
+exact object and skips the save, auto-search and embedding insert, but only when routing
+still resolves to the agent the row was saved for: an interlocutor reassigned during the
+backoff makes the retry behave like a first attempt for the new agent. When the stored row is
+still the last row of the reloaded history it is dropped from that history first, since
+Pi appends the prompt itself; when another turn for the agent ran during the retry delay,
+the history is kept as loaded and the message is prompted after it, repeating it once in
+that request (logged at warn) rather than dropping the user's turn. A retry whose first
+attempt died before the save runs like a first attempt.
 The same applies to other non-retryable failures: `AbortError`, `AuthError`, and
 HTTP 400/401 provider errors bypass the retry loop and resolve with a user-facing
 message. Only 400 and 401 are special-cased; other 4xx errors (e.g. 429 rate

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type pg from "pg";
-import type { Agent, AgentTool } from "@earendil-works/pi-agent-core";
+import type { Agent, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Config } from "./config.js";
 import { AuthError, invalidateCredentials } from "./auth.js";
 import { AbortError, TurnProgressPersistedError } from "./errors.js";
@@ -162,6 +162,86 @@ describe("processQueue non-retryable 400 error handling", () => {
 
     expect(sendMock).toHaveBeenCalledOnce();
     expect(sendMock).toHaveBeenCalledWith(...expectedArgs);
+  });
+
+  it("does not pass a saved user message to a retry that failed before saving it", async () => {
+    // The first attempt dies before handlePrompt reports a save, so every retry
+    // must run like a first attempt and store the user message itself.
+    mockHandlePrompt
+      .mockRejectedValueOnce(new Error("network timeout"))
+      .mockRejectedValueOnce(new Error("network timeout"))
+      .mockResolvedValueOnce("ok");
+
+    vi.useFakeTimers();
+    const resultPromise = enqueueMessage("hello");
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+
+    expect(await resultPromise).toBe("ok");
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(3);
+    for (const call of mockHandlePrompt.mock.calls) {
+      expect(call[7]).toBeUndefined();
+    }
+  });
+
+  it("passes the saved user message to a retry once handlePrompt reports it", async () => {
+    // The first attempt saved the row and then failed. The retry must get that
+    // exact object so it reuses it rather than saving a duplicate or losing the
+    // message.
+    const savedMessage: AgentMessage = {
+      role: "user",
+      content: [{ type: "text", text: "hello" }],
+      timestamp: 1_700_000_000_000,
+    };
+    mockHandlePrompt.mockImplementationOnce(async (...args: Parameters<typeof handlePrompt>) => {
+      args[11]?.(savedMessage);
+      throw new Error("network timeout");
+    });
+    mockHandlePrompt.mockResolvedValueOnce("ok");
+
+    vi.useFakeTimers();
+    const resultPromise = enqueueMessage("hello");
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+
+    expect(await resultPromise).toBe("ok");
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[0][7]).toBeUndefined();
+    expect(mockHandlePrompt.mock.calls[1][7]).toBe(savedMessage);
+  });
+
+  it("does not reuse a saved user message when the retry routes to a different agent", async () => {
+    // An interlocutor can be reassigned to another agent during the backoff. The
+    // stored message (which may carry the previous agent's auto-search results)
+    // must not be prompted into the new one, so the retry runs like a first
+    // attempt.
+    mockIsInAllowlist.mockReturnValue(true);
+    mockResolveInterlocutor
+      .mockResolvedValueOnce({ interlocutorId: 42, identityId: 10, agentId: 5, isOwner: false, displayName: "Alice", mentionsOnly: false })
+      .mockResolvedValueOnce({ interlocutorId: 42, identityId: 10, agentId: 6, isOwner: false, displayName: "Alice", mentionsOnly: false });
+    const savedMessage: AgentMessage = {
+      role: "user",
+      content: [{ type: "text", text: "hello" }],
+      timestamp: 1_700_000_000_000,
+    };
+    mockHandlePrompt.mockImplementationOnce(async (...args: Parameters<typeof handlePrompt>) => {
+      args[11]?.(savedMessage);
+      throw new Error("network timeout");
+    });
+    // Nothing to report, so the subagent's reply is not forwarded to the main
+    // agent and this stays a two-attempt test.
+    mockHandlePrompt.mockResolvedValueOnce(NOTHING_TO_REPORT);
+
+    vi.useFakeTimers();
+    const resultPromise = enqueueMessage("hello", "signal", "+1234567890");
+    await vi.runAllTimersAsync();
+    vi.useRealTimers();
+
+    expect(await resultPromise).toBe(NOTHING_TO_REPORT);
+    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect((mockHandlePrompt.mock.calls[0][4] as RoutingResult).agentId).toBe(5);
+    expect((mockHandlePrompt.mock.calls[1][4] as RoutingResult).agentId).toBe(6);
+    expect(mockHandlePrompt.mock.calls[1][7]).toBeUndefined();
   });
 
   it("retries when the error does not contain '400 {'", async () => {
@@ -493,7 +573,7 @@ describe("message routing", () => {
     await enqueueMessage("hi", "telegram", "-100", undefined, undefined, { id: "42", name: "Alice" }, "Platform label");
 
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    // Arguments: agent, pool, message, config, routing, source, attachments, isRetry, participant, steered-message callback, extra tools.
+    // Arguments: agent, pool, message, config, routing, source, attachments, saved user message, participant, steered-message callback, extra tools, saved-message callback.
     expect(mockHandlePrompt.mock.calls[0][8]).toEqual({ id: "42", name: "Alice" });
     expect(mockHandlePrompt).toHaveBeenCalledWith(
       stubAgent,
@@ -503,12 +583,13 @@ describe("message routing", () => {
       expect.anything(),
       "telegram",
       undefined,
-      false,
+      undefined,
       { id: "42", name: "Alice" },
       expect.any(Function),
       undefined,
+      expect.any(Function),
     );
-    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(11);
+    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(12);
   });
 
   it("drops a non-internal message that has a source but no sender", async () => {
@@ -1131,7 +1212,7 @@ describe("steering", () => {
     expect(requeuedCall[2]).toBe("steer me");
     expect(requeuedCall[5]).toBe("signal");
     expect((requeuedCall[4] as RoutingResult).isMainAgent).toBe(true);
-    expect(requeuedCall[7]).toBe(false);
+    expect(requeuedCall[7]).toBeUndefined();
   });
 });
 
