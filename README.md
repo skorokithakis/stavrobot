@@ -22,6 +22,7 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Self-programming.** The agent can program and extend itself.
 - **Sandboxed Python execution.** Arbitrary Python with pip dependencies via `uv`, isolated from the host environment.
 - **Scheduling.** The agent can schedule its own recurring or one-shot tasks.
+- **Scripts.** The agent can write small standalone scripts (for example checks using `uv`) that run on a schedule without waking the model unless they print something or fail. Scripts have a persistent data directory and run with a timeout (30 seconds by default, up to 5 minutes).
 - **Permanent file storage.** Files that arrive by upload or that the agent produces are temporary and deleted after 3 days. The agent can save the ones worth keeping in a permanent file store (`./data/app/files` on the host) with a description, and find, send or delete them later. The hourly `pg-backup` job only dumps the database, not this directory, so back up `./data/app/files` yourself.
 
 ## Quickstart
@@ -658,6 +659,26 @@ YAML front matter with `title`, `description`, `version`, and an optional `autho
 followed by the plain-language instructions in the body. See
 [SKILL-AUTHORING.md](misc/SKILL-AUTHORING.md) for the full authoring guide. Submit a PR
 against the `pages` branch.
+
+## Scripts
+
+The bot can write standalone scripts and run them on a schedule. A script is one
+executable file, for example a Python script run with `uv` that declares its
+dependencies in the file header. Each script runs as its own Unix user with a persistent
+data directory for state, and runs are limited by a timeout (30 seconds by default, up
+to 5 minutes).
+
+A scheduled script that exits successfully with empty stdout is silent. If it prints
+output, that output is delivered to the agent as a message, and a non-zero exit or
+timeout is reported to the agent as a failure. You can also ask the bot to run a script
+immediately, or to list and delete scripts.
+
+A script can also call plugin tools through the app, with the same permissions and
+approval checks as the agent whose run it belongs to. Each run gets a token that works
+only for that run and only for that agent's allowed plugins, and the app forgets it
+when the run ends. Async tools and tools with file parameters cannot be called from a
+script. Only the main agent can choose which script a cron entry runs; it can assign a
+script entry to a subagent.
 
 ## Approvals
 

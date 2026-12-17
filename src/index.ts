@@ -10,6 +10,7 @@ import type { Config } from "./config.js";
 import { loadConfig } from "./config.js";
 import { loadAllowlist } from "./allowlist.js";
 import { initInternalFetch } from "./internal-fetch.js";
+import { handleScriptToolCallRequest } from "./scripts.js";
 import { startBackgroundTokenRefresh } from "./auth.js";
 import { connectDatabase, seedCronEntries, seedOwner, getPageByPath, getPageQueryByPath, getPageMutationByPath } from "./database.js";
 import { runMigrations } from "./migrations.js";
@@ -85,6 +86,14 @@ export function isPublicRoute(method: string, pathname: string): boolean {
   // and proves the sender by a call-back before it acts on anything the sender
   // supplied; the verify route answers only for a token this app issued itself.
   if (method === "POST" && (pathname === "/bot/message" || pathname === "/bot/verify")) {
+    return true;
+  }
+  // Scripts cannot send the app password, so they authenticate with a per-run
+  // bearer token instead. This route is therefore public and skipped by the
+  // cross-site write check, which is safe because the bearer token is not
+  // ambient browser authority: a cross-site page cannot know a live token, and
+  // the handler refuses anything without one.
+  if (method === "POST" && pathname === "/api/scripts/tool-call") {
     return true;
   }
   // Pages have per-row auth: the route handler checks is_public and enforces auth itself.
@@ -822,6 +831,8 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handleBotMessageRequest(request, response, config, pool);
     } else if (request.method === "POST" && pathname === "/bot/verify") {
       void handleBotVerifyRequest(request, response);
+    } else if (request.method === "POST" && pathname === "/api/scripts/tool-call") {
+      void handleScriptToolCallRequest(request, response, pool);
     } else if (request.method === "GET" && pathname === "/login") {
       serveLoginPage(response, config);
     } else if (request.method === "GET" && pathname === "/login/events") {

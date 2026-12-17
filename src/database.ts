@@ -600,6 +600,8 @@ export interface CronEntry {
   cronExpression: string | null;
   fireAt: Date | null;
   note: string;
+  script: string;
+  timeoutSeconds: number;
 }
 
 function rowToCronEntry(row: Record<string, unknown>): CronEntry {
@@ -609,6 +611,8 @@ function rowToCronEntry(row: Record<string, unknown>): CronEntry {
     cronExpression: row.cron_expression as string | null,
     fireAt: row.fire_at as Date | null,
     note: row.note as string,
+    script: row.script as string,
+    timeoutSeconds: row.timeout_seconds as number,
   };
 }
 
@@ -618,10 +622,12 @@ export async function createCronEntry(
   cronExpression: string | null,
   fireAt: Date | null,
   note: string,
+  script: string,
+  timeoutSeconds: number,
 ): Promise<CronEntry> {
   const result = await pool.query(
-    "INSERT INTO cron_entries (agent_id, cron_expression, fire_at, note) VALUES ($1, $2, $3, $4) RETURNING id, agent_id, cron_expression, fire_at, note",
-    [agentId, cronExpression, fireAt, note],
+    "INSERT INTO cron_entries (agent_id, cron_expression, fire_at, note, script, timeout_seconds) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, agent_id, cron_expression, fire_at, note, script, timeout_seconds",
+    [agentId, cronExpression, fireAt, note, script, timeoutSeconds],
   );
   return rowToCronEntry(result.rows[0]);
 }
@@ -631,7 +637,14 @@ export async function createCronEntry(
 export async function updateCronEntry(
   pool: pg.Pool,
   id: number,
-  fields: { agentId?: number; cronExpression?: string | null; fireAt?: Date | null; note?: string },
+  fields: {
+    agentId?: number;
+    cronExpression?: string | null;
+    fireAt?: Date | null;
+    note?: string;
+    script?: string;
+    timeoutSeconds?: number;
+  },
   ownerAgentId?: number,
 ): Promise<CronEntry | null> {
   const setClauses: string[] = [];
@@ -654,6 +667,14 @@ export async function updateCronEntry(
     setClauses.push(`note = $${paramIndex++}`);
     values.push(fields.note);
   }
+  if ("script" in fields) {
+    setClauses.push(`script = $${paramIndex++}`);
+    values.push(fields.script);
+  }
+  if ("timeoutSeconds" in fields) {
+    setClauses.push(`timeout_seconds = $${paramIndex++}`);
+    values.push(fields.timeoutSeconds);
+  }
 
   values.push(id);
   let where = `id = $${paramIndex++}`;
@@ -662,7 +683,7 @@ export async function updateCronEntry(
     values.push(ownerAgentId);
   }
   const result = await pool.query(
-    `UPDATE cron_entries SET ${setClauses.join(", ")} WHERE ${where} RETURNING id, agent_id, cron_expression, fire_at, note`,
+    `UPDATE cron_entries SET ${setClauses.join(", ")} WHERE ${where} RETURNING id, agent_id, cron_expression, fire_at, note, script, timeout_seconds`,
     values,
   );
   if (result.rows.length === 0) {
@@ -683,13 +704,21 @@ export async function deleteCronEntry(pool: pg.Pool, id: number, ownerAgentId?: 
 export async function listCronEntries(pool: pg.Pool, agentId?: number): Promise<CronEntry[]> {
   const result = agentId === undefined
     ? await pool.query(
-      "SELECT id, agent_id, cron_expression, fire_at, note FROM cron_entries ORDER BY id",
+      "SELECT id, agent_id, cron_expression, fire_at, note, script, timeout_seconds FROM cron_entries ORDER BY id",
     )
     : await pool.query(
-      "SELECT id, agent_id, cron_expression, fire_at, note FROM cron_entries WHERE agent_id = $1 ORDER BY id",
+      "SELECT id, agent_id, cron_expression, fire_at, note, script, timeout_seconds FROM cron_entries WHERE agent_id = $1 ORDER BY id",
       [agentId],
     );
   return result.rows.map(rowToCronEntry);
+}
+
+export async function listCronEntryIdsByScript(pool: pg.Pool, scriptName: string): Promise<number[]> {
+  const result = await pool.query<{ id: number }>(
+    "SELECT id FROM cron_entries WHERE script = $1 ORDER BY id",
+    [scriptName],
+  );
+  return result.rows.map((row) => row.id);
 }
 
 export interface Page {

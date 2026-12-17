@@ -5,6 +5,7 @@ import type { JsonObject } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { Pool } from "pg";
 import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN } from "./agent/index.js";
+import { listScriptNames } from "./scripts.js";
 import { getApiKey } from "./auth.js";
 import { loadMessages, loadAllMemories, loadAllScratchpadTitles, getMainAgentId, saveMessage, loadAgent, loadLatestCompaction, saveCompaction, isOwnerIdentity } from "./database.js";
 import { runSearch } from "./search.js";
@@ -70,6 +71,16 @@ vi.mock("./agents.js", () => ({ createManageAgentsTool: vi.fn().mockReturnValue(
 vi.mock("./send-agent-message.js", () => ({ createSendAgentMessageTool: vi.fn().mockReturnValue(makeMinimalTool("send_agent_message")) }));
 vi.mock("./search.js", () => ({ createSearchTool: vi.fn().mockReturnValue(makeMinimalTool("search")), runSearch: vi.fn() }));
 vi.mock("./upload-tools.js", () => ({ createManageUploadsTool: vi.fn().mockReturnValue(makeMinimalTool("manage_uploads")) }));
+vi.mock("./scripts.js", () => ({
+  createManageScriptsTool: vi.fn().mockReturnValue(makeMinimalTool("manage_scripts")),
+  runScriptForAgent: vi.fn(),
+  listScriptNames: vi.fn(),
+  isValidScriptTimeoutSeconds: (value: unknown): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 300,
+  DEFAULT_SCRIPT_TIMEOUT_SECONDS: 30,
+  MIN_SCRIPT_TIMEOUT_SECONDS: 1,
+  MAX_SCRIPT_TIMEOUT_SECONDS: 300,
+}));
 vi.mock("./telegram.js", () => ({ convertMarkdownToTelegramHtml: vi.fn() }));
 vi.mock("./toon.js", () => ({ encodeToToon: vi.fn() }));
 vi.mock("./signal.js", () => ({ sendSignalMessage: vi.fn(), sendSignalTyping: vi.fn() }));
@@ -448,6 +459,16 @@ describe("filterToolsForSubagent", () => {
     expect(result.map((t) => t.name)).toEqual(expected);
   });
 
+  it.each([
+    { label: "allowedTools lists it", allowedTools: ["execute_sql", "manage_scripts"], expected: ["execute_sql"] },
+    { label: "a dotted entry names it", allowedTools: ["manage_scripts.run"], expected: [] },
+    { label: "allowedTools is empty", allowedTools: [], expected: [] },
+  ])("excludes manage_scripts when $label", ({ allowedTools, expected }) => {
+    const tools = [makeTool("execute_sql"), makeTool("manage_scripts")];
+    const result = filterToolsForSubagent(tools, allowedTools, []);
+    expect(result.map((t) => t.name)).toEqual(expected);
+  });
+
   it("includes a tool as-is when a bare name is given", async () => {
     const tool = makeTool("manage_interlocutors");
     const result = filterToolsForSubagent([tool], ["manage_interlocutors"], []);
@@ -557,85 +578,10 @@ describe("filterToolsForSubagent", () => {
     expect(included).toBe(tool);
   });
 
-  it("includes run_plugin_tool (wrapped) when allowedPlugins has specific entries", () => {
+  it("includes run_plugin_tool as-is when allowedPlugins has specific entries", () => {
     const tool = makeTool("run_plugin_tool");
     const result = filterToolsForSubagent([tool], [], ["weather"]);
-    const included = result.find((t) => t.name === "run_plugin_tool");
-    expect(included).toBeDefined();
-    expect(included).not.toBe(tool);
-  });
-
-  it("wrapped run_plugin_tool allows access to a fully-allowed plugin", async () => {
-    const tool = makeTool("run_plugin_tool");
-    const result = filterToolsForSubagent([tool], [], ["weather"]);
-    const wrapped = result.find((t) => t.name === "run_plugin_tool")!;
-    await wrapped.execute("id1", { plugin: "weather", tool: "get_forecast" });
-    expect(tool.execute).toHaveBeenCalled();
-  });
-
-  it("wrapped run_plugin_tool allows access to a specific tool in a plugin", async () => {
-    const tool = makeTool("run_plugin_tool");
-    const result = filterToolsForSubagent([tool], [], ["weather.get_forecast"]);
-    const wrapped = result.find((t) => t.name === "run_plugin_tool")!;
-    await wrapped.execute("id1", { plugin: "weather", tool: "get_forecast" });
-    expect(tool.execute).toHaveBeenCalled();
-  });
-
-  it("wrapped run_plugin_tool rejects a disallowed plugin", async () => {
-    const tool = makeTool("run_plugin_tool");
-    const result = filterToolsForSubagent([tool], [], ["weather"]);
-    const wrapped = result.find((t) => t.name === "run_plugin_tool")!;
-    const response = await wrapped.execute("id1", { plugin: "calendar", tool: "list_events" }) as AgentToolResult<{ message: string }>;
-    const text = (response.content[0] as { type: string; text: string }).text;
-    expect(text).toContain("calendar");
-    expect(text).toContain("list_events");
-    expect(text).toContain("not in this agent's allowed plugins");
-    expect(tool.execute).not.toHaveBeenCalled();
-  });
-
-  it("wrapped run_plugin_tool rejects a disallowed tool within an allowed plugin", async () => {
-    const tool = makeTool("run_plugin_tool");
-    const result = filterToolsForSubagent([tool], [], ["weather.get_forecast"]);
-    const wrapped = result.find((t) => t.name === "run_plugin_tool")!;
-    const response = await wrapped.execute("id1", { plugin: "weather", tool: "set_location" }) as AgentToolResult<{ message: string }>;
-    const text = (response.content[0] as { type: string; text: string }).text;
-    expect(text).toContain("weather");
-    expect(text).toContain("set_location");
-    expect(text).toContain("not in this agent's allowed plugins");
-    expect(tool.execute).not.toHaveBeenCalled();
-  });
-
-  it("wrapped run_plugin_tool allows multiple specific tools in the same plugin", async () => {
-    const tool = makeTool("run_plugin_tool");
-    const result = filterToolsForSubagent([tool], [], ["weather.get_forecast", "weather.get_current"]);
-    const wrapped = result.find((t) => t.name === "run_plugin_tool")!;
-    await wrapped.execute("id1", { plugin: "weather", tool: "get_forecast" });
-    await wrapped.execute("id2", { plugin: "weather", tool: "get_current" });
-    expect(tool.execute).toHaveBeenCalledTimes(2);
-    const response = await wrapped.execute("id3", { plugin: "weather", tool: "set_location" }) as AgentToolResult<{ message: string }>;
-    const text = (response.content[0] as { type: string; text: string }).text;
-    expect(text).toContain("not in this agent's allowed plugins");
-  });
-
-  it("bare plugin name takes precedence over dotted entries for the same plugin", async () => {
-    const tool = makeTool("run_plugin_tool");
-    // "weather" (bare) should allow all tools, even though "weather.get_forecast" is also listed.
-    const result = filterToolsForSubagent([tool], [], ["weather", "weather.get_forecast"]);
-    const wrapped = result.find((t) => t.name === "run_plugin_tool")!;
-    await wrapped.execute("id1", { plugin: "weather", tool: "any_tool" });
-    expect(tool.execute).toHaveBeenCalled();
-  });
-
-  it.each([
-    { label: "tool is missing", params: { plugin: "weather" } },
-    { label: "tool is not a string", params: { plugin: "weather", tool: null } },
-    { label: "params is null", params: null },
-  ])("wrapped run_plugin_tool denies the call when $label", async ({ params }) => {
-    const tool = makeTool("run_plugin_tool");
-    const wrapped = filterToolsForSubagent([tool], [], ["weather"]).find((entry) => entry.name === "run_plugin_tool")!;
-    const response = await wrapped.execute("id1", params as never) as AgentToolResult<{ message: string }>;
-    expect(resultText(response)).toContain("requires string");
-    expect(tool.execute).not.toHaveBeenCalled();
+    expect(result.find((entry) => entry.name === "run_plugin_tool")).toBe(tool);
   });
 
   // The permission rules below are restated as plain data checks, so each
@@ -645,32 +591,20 @@ describe("filterToolsForSubagent", () => {
     fc.constantFrom("alpha", "beta", "gamma", "one", "two", "list", "create", "any_tool"),
     fc.constant(undefined), fc.constant(null), fc.integer(), fc.boolean(),
   );
-  const callParams: fc.Arbitrary<Record<string, unknown>> = fc.oneof(
-    fc.constant({}),
-    fc.record({ plugin: callValue, tool: callValue }),
-    fc.record({ plugin: callValue, tool: callValue, action: callValue }),
-  );
-
-  it("prop: run_plugin_tool reaches its execute only when the plugin allow-list permits the call", async () => {
-    await fc.assert(
-      fc.asyncProperty(
+  it("prop: run_plugin_tool is visible iff allowedPlugins is non-empty and is never wrapped", () => {
+    fc.assert(
+      fc.property(
         fc.array(fc.oneof(fc.constant("*"), pluginEntryArbitrary), { maxLength: 4 }),
-        fc.array(fc.constantFrom("execute_sql", "manage_interlocutors.list"), { maxLength: 3 }),
-        callParams,
-        async (allowedPlugins, allowedTools, params) => {
+        (allowedPlugins) => {
           const tool = makeTool("run_plugin_tool");
-          const wrapped = filterToolsForSubagent([tool], allowedTools, allowedPlugins).find((entry) => entry.name === "run_plugin_tool");
+          const included = filterToolsForSubagent([tool], [], allowedPlugins).find(
+            (entry) => entry.name === "run_plugin_tool",
+          );
           if (allowedPlugins.length === 0) {
-            expect(wrapped).toBeUndefined();
-            return;
+            expect(included).toBeUndefined();
+          } else {
+            expect(included).toBe(tool);
           }
-          const pluginName = params["plugin"];
-          const toolName = params["tool"];
-          // A "*" entry leaves run_plugin_tool unwrapped, so every call reaches it.
-          const permitted = allowedPlugins.includes("*") || (typeof pluginName === "string" && typeof toolName === "string" &&
-            allowedPlugins.some((entry) => entry === pluginName || entry === `${pluginName}.${toolName}`));
-          await wrapped!.execute("call", params);
-          expect(tool.execute).toHaveBeenCalledTimes(permitted ? 1 : 0);
         },
       ),
     );
@@ -1010,8 +944,13 @@ describe("createManageCronTool — agent scoping", () => {
     return db[name] as unknown as MockedFunction<(...args: never[]) => Promise<unknown>>;
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.mocked(getMainAgentId).mockReturnValue(MAIN_AGENT_ID);
+    vi.mocked(listScriptNames).mockReset();
+    (await getMock("createCronEntry")).mockReset();
+    (await getMock("updateCronEntry")).mockReset();
+    (await getMock("deleteCronEntry")).mockReset();
+    (await getMock("listCronEntries")).mockReset();
   });
 
   it("rejects agent_id from a subagent instead of silently ignoring it", async () => {
@@ -1034,7 +973,99 @@ describe("createManageCronTool — agent scoping", () => {
 
     await makeCronTool().execute("tc1", { action: "create", note: "Reminder.", schedule: "0 9 * * *" });
 
-    expect(createCronEntry).toHaveBeenCalledWith(pool, SUBAGENT_ID, "0 9 * * *", null, "Reminder.");
+    expect(createCronEntry).toHaveBeenCalledWith(pool, SUBAGENT_ID, "0 9 * * *", null, "Reminder.", "", 30);
+  });
+
+  it("lets the main agent save a script entry owned by a subagent after checking the script exists", async () => {
+    const createCronEntry = await getMock("createCronEntry");
+    createCronEntry.mockResolvedValueOnce({ id: 5, agentId: SUBAGENT_ID });
+    vi.mocked(listScriptNames).mockResolvedValueOnce(["check"]);
+
+    await makeCronTool(MAIN_AGENT_ID).execute("tc1", {
+      action: "create",
+      note: "Check site.",
+      schedule: "0 9 * * *",
+      agent_id: SUBAGENT_ID,
+      script: "check",
+      timeout_seconds: 60,
+    });
+
+    expect(listScriptNames).toHaveBeenCalled();
+    expect(createCronEntry).toHaveBeenCalledWith(pool, SUBAGENT_ID, "0 9 * * *", null, "Check site.", "check", 60);
+  });
+
+  it.each([
+    { description: "create", params: { action: "create", note: "Check site.", schedule: "0 9 * * *", script: "check" } },
+    { description: "create with an empty script", params: { action: "create", note: "Check site.", schedule: "0 9 * * *", script: "" } },
+    { description: "update", params: { action: "update", id: 4, script: "check" } },
+    { description: "update with an empty script", params: { action: "update", id: 4, script: "" } },
+  ])("refuses a script from a subagent on $description", async ({ params }) => {
+    const createCronEntry = await getMock("createCronEntry");
+    const updateCronEntry = await getMock("updateCronEntry");
+
+    const result = await makeCronTool().execute("tc1", params);
+
+    expect(resultText(result)).toContain("script is only available to the main agent");
+    expect(createCronEntry).not.toHaveBeenCalled();
+    expect(updateCronEntry).not.toHaveBeenCalled();
+  });
+
+  it("lets a subagent update timeout_seconds on its own entry", async () => {
+    const updateCronEntry = await getMock("updateCronEntry");
+    updateCronEntry.mockResolvedValueOnce({ id: 4, agentId: SUBAGENT_ID });
+
+    await makeCronTool().execute("tc1", { action: "update", id: 4, timeout_seconds: 45 });
+
+    expect(updateCronEntry).toHaveBeenCalledWith(pool, 4, { timeoutSeconds: 45 }, SUBAGENT_ID);
+  });
+
+  it("refuses to save a cron entry for a missing script", async () => {
+    const createCronEntry = await getMock("createCronEntry");
+    vi.mocked(listScriptNames).mockResolvedValueOnce(["other"]);
+
+    const result = await makeCronTool(MAIN_AGENT_ID).execute("tc1", {
+      action: "create",
+      note: "Check site.",
+      schedule: "0 9 * * *",
+      script: "check",
+    });
+
+    expect(resultText(result)).toContain("Script 'check' not found");
+    expect(createCronEntry).not.toHaveBeenCalled();
+  });
+
+  it("rejects timeout_seconds outside 1..300", async () => {
+    const createCronEntry = await getMock("createCronEntry");
+
+    const result = await makeCronTool(MAIN_AGENT_ID).execute("tc1", {
+      action: "create",
+      note: "Check site.",
+      schedule: "0 9 * * *",
+      script: "check",
+      timeout_seconds: 301,
+    });
+
+    expect(resultText(result)).toContain("timeout_seconds");
+    expect(createCronEntry).not.toHaveBeenCalled();
+  });
+
+  it("removes the script on update when script is an empty string", async () => {
+    const updateCronEntry = await getMock("updateCronEntry");
+    updateCronEntry.mockResolvedValueOnce({ id: 4, agentId: SUBAGENT_ID });
+
+    await makeCronTool(MAIN_AGENT_ID).execute("tc1", { action: "update", id: 4, script: "" });
+
+    expect(updateCronEntry).toHaveBeenCalledWith(pool, 4, { script: "" }, undefined);
+  });
+
+  it("validates a non-empty script on update and saves timeout_seconds", async () => {
+    const updateCronEntry = await getMock("updateCronEntry");
+    updateCronEntry.mockResolvedValueOnce({ id: 4, agentId: SUBAGENT_ID });
+    vi.mocked(listScriptNames).mockResolvedValueOnce(["check"]);
+
+    await makeCronTool(MAIN_AGENT_ID).execute("tc1", { action: "update", id: 4, script: "check", timeout_seconds: 300 });
+
+    expect(updateCronEntry).toHaveBeenCalledWith(pool, 4, { script: "check", timeoutSeconds: 300 }, undefined);
   });
 
   it("returns an error when a subagent updates another agent's entry", async () => {

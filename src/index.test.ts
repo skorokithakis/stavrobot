@@ -375,6 +375,12 @@ describe("isPublicRoute — page mutations", () => {
     expect(isPublicRoute("POST", "/bot")).toBe(false);
     expect(isPublicRoute("POST", "/bot/message/extra")).toBe(false);
   });
+
+  it("treats only POST /api/scripts/tool-call as the public script tool route", () => {
+    expect(isPublicRoute("POST", "/api/scripts/tool-call")).toBe(true);
+    expect(isPublicRoute("GET", "/api/scripts/tool-call")).toBe(false);
+    expect(isPublicRoute("POST", "/api/scripts/tool-call/extra")).toBe(false);
+  });
 });
 
 describe("checkBasicAuth", () => {

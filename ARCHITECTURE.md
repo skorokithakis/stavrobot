@@ -13,7 +13,7 @@ arbitrary scripts in isolated Unix user accounts.
 |---|---|---|---|---|
 | `postgres` | `pgvector/pgvector:pg17` | internal | `database` | Primary database (with pgvector extension) |
 | `app` | `./Dockerfile` | 10567→3000 | `default`, `database` | Main HTTP server + LLM agent |
-| `plugin-runner` | `./plugin-runner` | internal:3003 | `default` | Executes plugin scripts |
+| `plugin-runner` | `./plugin-runner` | internal:3003 | `default` | Executes plugin tools and standalone scripts |
 | `coder` | `./coder` | internal:3002 | `default` | Runs `claude -p` for plugin authoring (optional, `coder` profile) |
 | `python-runner` | `./python-runner` | internal | `default` | Executes Python snippets |
 | `pg-backup` | `pgvector/pgvector:pg17` | — | `database` | Hourly pg_dump to `./data/db-backups` |
@@ -29,7 +29,8 @@ neither `postgres` nor `pg-backup` needs one.
 The app mounts `./data/main` read-write at `/app/config` so its configuration editor can
 update `config.toml`. `plugin-runner`, `coder`, `signal-bridge`, and `python-runner`
 mount it read-only and load it only when they start. The `plugin-runner` and `coder`
-containers share `./data/plugins` and `./cache/plugins`.
+containers share `./data/plugins` and `./cache/plugins`. `plugin-runner` also mounts
+`./data/scripts` at `/scripts` for standalone scripts; the coder does not mount it.
 
 ---
 
@@ -257,16 +258,22 @@ first (`ON CONFLICT (id) DO NOTHING`) so the backfill satisfies the foreign key;
 Subagents have `allowed_tools TEXT[]` and `allowed_plugins TEXT[]` in the DB.
 `filterToolsForSubagent()` wraps tool `execute` functions to enforce action-level
 restrictions (e.g. `"manage_interlocutors.list"` allows only the `list` action).
-`run_plugin_tool` is controlled exclusively by `allowed_plugins`, not `allowed_tools`.
+`run_plugin_tool` visibility is controlled by `allowed_plugins`, not `allowed_tools`: the
+tool is hidden when `allowed_plugins` is empty. The actual plugin and tool allow-list
+is enforced at call time by the shared `preparePluginToolCall` and
+`runPreparedPluginTool` functions, the same way for the main agent and subagents.
 The main agent (id=1) always has `allowed_tools = '{*}'` and `allowed_plugins = '{*}'`.
-Subagents never get `send_agent_message`, even if `allowed_tools` lists it. They report
-to the main agent through their final text response (see "Subagent reports" below).
+Subagents never get `send_agent_message` or `manage_scripts`, even if `allowed_tools`
+lists them. They report to the main agent through their final text response (see
+"Subagent reports" below).
 `manage_knowledge` is always granted to every subagent in full, regardless of
 `allowed_tools`, so each agent can keep private memories and a scratchpad.
 `manage_cron` can be granted through `allowed_tools`; a subagent can then only create,
 list, update, and delete its own cron entries. Ownership is taken from the turn context,
-so passing `agent_id` is rejected for subagents. Only the main agent sees all entries and
-can create or reassign an entry for any agent.
+so passing `agent_id` is rejected for subagents, and `script` is also main-agent-only:
+a subagent passing it gets an error. The main agent can create or update a script entry
+owned by a subagent with `agent_id`, and the run uses the entry's owning agent id. Only
+the main agent sees all entries and can create or reassign an entry for any agent.
 
 ### Per-turn extra tools
 A caller of `enqueueMessage` can pass `extraTools` to give the agent additional tools for
@@ -343,6 +350,7 @@ every `Agent.prompt()` call.
 | `manage_interlocutors` | ✓ | |
 | `manage_agents` | ✓ | |
 | `send_agent_message` | ✓ (main agent only) | |
+| `manage_scripts` | ✓ (main agent only) | |
 | `manage_plugins` | ✓ | |
 | `run_plugin_tool` | ✓ | |
 | `request_coding_task` | | `config.coder` present |
@@ -1122,6 +1130,187 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
 
 ---
 
+## Scripts
+
+Standalone scripts are single executable files written by the main agent. They are
+not plugins: there is no manifest, tool list, parameters, `config.json`, or
+permissions file. The shebang selects the runtime (for example `uv` with PEP 723
+dependencies). `plugin-runner` owns their storage, sandbox and HTTP endpoints
+(`plugin-runner/src/scripts.ts`).
+
+### Layout and ownership
+```
+/scripts/<name>/
+  entrypoint           # root:<script group>, 0550
+  data/                # <script user>:<script group>, 0700 (working directory, persistent state)
+/scripts/.cache/<name>/
+  home/                # <script user>:<script group>, 0700
+  uv/                  # <script user>:<script group>
+```
+`/scripts` and `/scripts/.cache` are root-owned (owner root and mode 0711), the
+script directory is root-owned with mode 0750, and the entrypoint is root-owned,
+readable and executable only by the script's group. Only `data/` and the cache
+directory belong to the script user, so the script cannot modify or replace its
+own entrypoint and root never writes through a script-controlled path. The
+`./data/scripts` host volume is mounted at `/scripts` in `plugin-runner` only; the
+coder does not mount it. Script names are `[a-z0-9-]` up to 25 characters, so the
+derived Unix username `script_<name with hyphens replaced by underscores>` is at
+most 32 characters and is never truncated; two names cannot map to one user, and
+the `script_` prefix differs from the plugin prefix `plug_`. `/scripts` and its
+cache are separate from plugin storage and from the plugin cache volume.
+
+### Endpoints
+All use the same Basic Auth check as the rest of `plugin-runner`:
+- `GET /scripts` returns `{ scripts: [name, ...] }`, sorted, listing directories
+  with a valid name and an entrypoint.
+- `POST /scripts/write` takes `{ name, content }` and creates or replaces the
+  script. The first write creates the Unix user, script directory, data directory
+  and cache directories. The new entrypoint is written to a root-owned temporary
+  file (0550, root:script group) and renamed into place. It returns `200` with
+  `{ message }`; an invalid name or body is `400`.
+- `POST /scripts/run` takes `{ name, timeoutSeconds, token? }` and waits for the
+  run. `timeoutSeconds` must be a finite number from 1 to 300 (inclusive);
+  anything else is `400`. A missing script is `404`, and a script that already
+  has a run in progress is `409` (only one run per script at a time). The script
+  runs as its Unix user in `cwd = data/`, with stdin ignored. stdout and stderr
+  are each capped at 1 MB: when either exceeds the cap, collection stops, the run
+  is killed and the response has `exitCode: null` with one line appended to
+  `stderr` saying the output limit was exceeded. The environment comes from
+  `buildScriptEnv()` (`PATH`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`,
+  `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HOME`); the run uses the existing cache
+  paths and does not repair their ownership. When `token` is present it is
+  exposed as `STAVROBOT_TOKEN` and the app base URL as `STAVROBOT_API_URL`
+  (`http://app:3000`); the token is never logged. The response is `200` with
+  `{ exitCode, stdout, stderr, timedOut }`; `exitCode` is `null` when the process
+  was killed or failed to spawn. The deadline stays active until the run settles.
+  When the run ends (normal exit, timeout, output limit or spawn error), a short
+  helper started with the script's uid and gid sends `SIGKILL` to every process
+  owned by that uid, so a descendant cannot outlive the run even if it calls
+  `setsid`. After the leader exits, the kill lets the stdio pipes reach end of
+  file, and the response settles on `close` with the leader's exit code and all
+  output read; the deadline timer stays active until settlement as the backstop
+  for a pipe that still does not close.
+- `POST /scripts/delete` takes `{ name }` and removes the script directory and
+  its data, its cache directory and its Unix user. A missing script is `404`; a
+  script with a run in progress is `409`. Before removing anything it kills any
+  leftover processes of the script's uid. The directory and cache are removed
+  before the Unix user, and a partial delete can be retried because existence is
+  checked across the directory, cache and user rather than only the directory.
+
+### Startup and isolation
+`migrateExistingScripts` runs at startup like the plugin migration: it first sets
+the owner and mode of `/scripts` and `/scripts/.cache` to root, then for every
+script directory recreates the system user and restores the ownership and modes
+of the directory, entrypoint, data tree and cache (recursive chown uses `-h` so
+symlinks planted in user-owned trees are not followed). Cache directory hardening
+reuses `prepareCacheDirectories()` (the `O_NOFOLLOW` descriptor `fchmod` on
+`home`), plus a descriptor `fchmod` of the script cache directory to 0700. Cache
+directories are provisioned at write and repaired only by this startup migration;
+runs do not chown them. A failure migrating one script is not caught and logged
+like the plugin migration: startup fails, because a script tree left owned by
+another account after UIDs were reassigned could be read or modified by that
+account. Each script has its own user, data directory, `HOME` and uv cache, so
+one script cannot read another script's or a plugin's code, data or config.
+
+### manage_scripts tool (src/scripts.ts)
+The main agent manages scripts with the `manage_scripts` tool; subagents never get
+it, even if `allowed_tools` lists it. The actions are:
+- `write` calls plugin-runner `POST /scripts/write` with `{ name, content }`;
+  plugin-runner validates the `[a-z0-9-]{1,25}` name rule and rejects a bad name.
+- `run` calls the shared `runScriptForAgent(agentId, scriptName, { timeoutSeconds? })`
+  function (default 30 seconds, maximum 300) and returns the exit code, stdout and
+  stderr. The shared function is also what the scheduler and the script-call token
+  endpoint use. It sends `POST /scripts/run` through `internalHttpRequest`
+  (`src/internal-fetch.ts`), which uses `node:http` rather than built-in fetch:
+  fetch's undici defaults time out waiting for response headers and body chunks at
+  300 seconds, too short for a run at the 300-second script limit, while
+  `http.request` has no default timeout and uses an explicit limit of the run
+  timeout plus 60 seconds here. It also creates and passes the run token described
+  below. A 409 from plugin-runner is returned as a clear tool error; missing scripts
+  and other runner errors are returned as errors too. The result is
+  `{ exitCode, stdout, stderr, timedOut }`, plus `error` (and the HTTP `errorStatus`
+  when plugin-runner refused the run) when the script did not run.
+- `list` calls `GET /scripts`.
+- `delete` first checks `cron_entries` for the script; while any entry references
+  it, the delete is refused with the referencing entry ids, before anything is
+  removed. Otherwise it calls `POST /scripts/delete`.
+- `help` is the authoring guide: one executable file with a shebang (including the
+  uv PEP 723 form), working directory is the persistent data directory, no
+  parameters or secrets, stdout is the message to the agent, print nothing when
+  there is nothing to report (empty stdout means a cron run would not notify the
+  agent), non-zero exit is reported as a failure, stdout and stderr are each
+  limited to 1 MB, and the plugin-tool call interface (`STAVROBOT_API_URL`,
+  `STAVROBOT_TOKEN`, request/response shapes, pending approvals, and a short uv
+  example).
+
+### Cron script entries
+Migration 7 adds `script TEXT NOT NULL DEFAULT ''` and
+`timeout_seconds INTEGER NOT NULL DEFAULT 30` to `cron_entries`. An empty script
+means the entry behaves exactly as before. `manage_cron` accepts optional `script`
+and `timeout_seconds` (1..300) on create and update; an empty script string on
+update removes the script. A non-empty script must currently exist in plugin-runner
+(`listScriptNames`) when saved. Only the main agent may set `script` on create or
+update (a subagent passing any script value is refused); the main agent can create or
+update a script entry owned by a subagent with `agent_id`, and the run uses the entry's
+owning agent id because a script's data directory is shared across its runs.
+`manage_cron` help notes that a recurring script calling an approval-gated plugin tool
+should be approved for a duration longer than "once".
+
+On each tick, an entry with a script is fired without awaiting inside the tick. An
+in-memory set tracks entry ids with a run in progress; a fire while the same entry
+is still running is skipped and logged. The scheduler calls
+`runScriptForAgent(entry.agentId, entry.script, { timeoutSeconds })`:
+- exit 0 with whitespace-only stdout: nothing is enqueued; logged at info level.
+- exit 0 with stdout: one message is enqueued to the owning agent, source `cron`:
+  `[Cron entry <id> ran script <name>] <note>` followed by a blank line and stdout.
+- timeout: one failure message with reason `timed out after <N> seconds`.
+- non-zero exit: one failure message with reason `exited with code <code>` (or
+  `ended without an exit code` when `exitCode` is null); missing script or runner
+  unreachable uses the shared function's error text as the reason. The failure
+  message is `[Cron entry <id> failed running script <name>] <note>\nReason: <reason>\nstderr:\n<stderr>\nstdout:\n<stdout>`, enqueued every time with no suppression.
+- a 409 refusal (`errorStatus === 409`, another entry running the same script) is
+  treated as a skipped fire: logged at info level, no message.
+
+Entries without a script still enqueue the existing `[Cron entry <id> has fired] <note>`
+message.
+
+### Script plugin-tool calls and run tokens
+- `preparePluginToolCall(pool, agentId, plugin, tool, caller, forBatch)` and
+  `runPreparedPluginTool(call, parameters)` in `src/plugin-tools.ts` are the single
+  implementation of plugin-tool checks and execution. `run_plugin_tool` calls
+  `preparePluginToolCall` once per call with `caller: "agent"` and the current agent
+  id, then `runPreparedPluginTool` for each item; the script endpoint calls both with
+  `caller: "script"` and the run token's agent id. Checks run at call time in this
+  order: validate names, load the agent with `loadAgent` (a missing row is refused),
+  enforce the agent's `allowed_plugins` (main agent `{*}` and subagents alike), fetch
+  the manifest and enforce plugin enabled/tool permissions, reject async tools in a
+  batch, refuse script calls to async/MCP tools and tools declaring a file parameter.
+  The prepared call then goes through `checkApproval` and tool execution per item.
+- `checkApproval` takes a required `agentId` in `ApprovalCheck`; owner notification,
+  pending request agentId and approval result delivery use that explicit id, not a
+  global turn context. The wait wording is unchanged.
+- `filterToolsForSubagent` no longer enforces plugin/tool access; it only hides
+  `run_plugin_tool` when `allowed_plugins` is empty (tool visibility).
+- `runScriptForAgent` creates a fresh 32-byte random token (`randomBytes(32)`
+  hex) per run, stores `{ agentId }` in an in-memory map, passes the token in the
+  plugin-runner run request (plugin-runner exposes it as `STAVROBOT_TOKEN` plus
+  `STAVROBOT_API_URL`), and deletes it in a `finally`. It is never logged or put in
+  messages or error text. A restart loses all tokens, so a still-running script's
+  calls receive 401.
+- `POST /api/scripts/tool-call` is public in `isPublicRoute()` and authenticated
+  only by `Authorization: Bearer <run token>` (exact map lookup). Unknown, expired
+  or missing tokens get `401 {"error":"Unauthorized"}` with no detail. It requires
+  `Content-Type: application/json` (else 415) and a JSON body `{ plugin, tool,
+  parameters }` where `parameters` is an object (batch arrays are rejected; max body
+  1 MiB, else 413). It is the only endpoint a token can call; a cross-site page
+  cannot know a live token, so skipping the central cross-site write check is safe.
+  Success returns `200 {"output":"<tool text output>"}`. Refusals/errors return
+  `{"error":"<same text the agent would see>"}`: malformed request or invalid names
+  `400`, refusals and approval errors `403`, pending approval `409`, tool failure
+  `502`. Script callers never write tool output files to disk, and none are returned.
+
+---
+
 ## Database schema (key tables)
 
 | Table | Purpose |
@@ -1130,7 +1319,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
 | `memories` | Per-agent always-injected knowledge (agent_id FK; short facts, full text in system prompt every turn) |
 | `compactions` | Summarised history snapshots (up_to_message_id boundary); only the latest row per agent is retained |
 | `scratchpad` | Per-agent on-demand knowledge (agent_id FK; title injected, body fetched on read via manage_knowledge) |
-| `cron_entries` | Per-agent scheduled entries (agent_id FK; cron expression or one-shot fire_at). Fired entries are routed to their owning agent. |
+| `cron_entries` | Per-agent scheduled entries (agent_id FK; cron expression or one-shot fire_at; script name and timeout_seconds for script entries). Fired entries are routed to their owning agent. |
 | `pages` | LLM-authored pages (path, mimetype, data BYTEA, is_public, queries JSONB, mutations JSONB, headers JSONB, version INTEGER); append-only versioning — each update inserts a new row; empty `data` is a tombstone |
 | `agents` | Subagent definitions (name, system_prompt, allowed_tools TEXT[], allowed_plugins TEXT[]) |
 | `interlocutors` | Contact records (display_name, owner bool, enabled bool, mentions_only bool, agent_id FK) |
@@ -1189,6 +1378,10 @@ after it from search.
     `[openaiApi]` inside the handler; see "OpenAI-compatible API")
   - `POST /bot/message` and `POST /bot/verify` (the peer bot cannot send this app's
     password; see "Bot channel" for how the message route authenticates the sender)
+  - `POST /api/scripts/tool-call` (scripts authenticate with a per-run bearer token
+    instead of the app password; see "Script plugin-tool calls and run tokens"). A
+    browser cannot know a live token, so being skipped by the cross-site write check
+    is safe: the token is not ambient browser authority.
 - `POST /api/pages/*/mutations/*` is deliberately not public. It always requires Basic
   Auth, regardless of the page's `is_public` flag, and also requires a JSON content type
   as CSRF protection.
@@ -1874,7 +2067,8 @@ its notification. The app and the bridge share the work:
 | `src/database.ts` | All SQL queries, schema init, migrations |
 | `src/config.ts` | Config loading and validation; loads prompt files |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
-| `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools |
+| `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools; shared `preparePluginToolCall` checks and `runPreparedPluginTool` run |
+| `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, and `POST /api/scripts/tool-call` handler |
 | `src/stored-files.ts` | Permanent file store: the directory constant, the id check (`isStoredFileId`), the disk path for an id, and the row-by-id lookup used by `GET /files/<id>` (`handleStoredFileRequest` in `src/index.ts`) |
 | `src/stored-files-tool.ts` | `manage_stored_files` tool (save, list, get, delete) |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |
@@ -1893,7 +2087,8 @@ its notification. The app and the bridge share the work:
 | `prompts/system-prompt.txt` | Base system prompt for the main agent |
 | `prompts/agent-prompt.txt` | Base system prompt for subagents |
 | `prompts/compaction-prompt.txt` | Prompt used by the background compaction summariser |
-| `plugin-runner/src/index.ts` | Plugin HTTP server (all logic in one file) |
+| `plugin-runner/src/index.ts` | Plugin and script HTTP server, routing, auth |
+| `plugin-runner/src/scripts.ts` | Standalone scripts: name validation, per-script Unix users, layout, sandboxed runs and endpoints |
 | `plugin-runner/src/mcp-client.ts` | MCP client: spec validation, connections, cached tool list, call translation |
 | `coder/server.py` | Coder HTTP server, `claude -p` subprocess management |
 | `signal-bridge/bridge.py` | Signal bridge: signal-cli event handling, `/send`, `/typing`, `/challenge` |

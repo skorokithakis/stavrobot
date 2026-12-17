@@ -45,6 +45,13 @@ import {
   isEditable,
   getGitRepository,
 } from "./plugin-lifecycle.js";
+import {
+  handleListScripts,
+  handleWriteScript,
+  handleRunStoredScript,
+  handleDeleteScript,
+  migrateExistingScripts,
+} from "./scripts.js";
 import type { TransportedFile, ScriptResult } from "./script-runner.js";
 import type { LoadedBundle } from "./bundle-registry.js";
 
@@ -770,6 +777,26 @@ async function handleRequest(
       return;
     }
 
+    if (method === "GET" && url === "/scripts") {
+      handleListScripts(response);
+      return;
+    }
+
+    if (method === "POST" && url === "/scripts/write") {
+      await handleWriteScript(request, response, readRequestBody);
+      return;
+    }
+
+    if (method === "POST" && url === "/scripts/run") {
+      await handleRunStoredScript(request, response, readRequestBody);
+      return;
+    }
+
+    if (method === "POST" && url === "/scripts/delete") {
+      await handleDeleteScript(request, response, readRequestBody);
+      return;
+    }
+
     response.writeHead(404, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Not found" }));
   } catch (error) {
@@ -784,6 +811,7 @@ async function main(): Promise<void> {
   loadAppPassword();
   removeStaleRunTempDirs();
   migrateExistingPlugins();
+  migrateExistingScripts();
   migrateGitInstalledMarkers();
   backfillGitRepositories();
   loadBundles();

@@ -407,6 +407,14 @@ const migrations: Migration[] = [
         WHERE role IN ('user', 'assistant')
     `);
   },
+
+  // Migration 7: a cron entry may name a script to run instead of waking its
+  // agent. An empty script means the entry behaves as before, and timeout_seconds
+  // is the script run limit in seconds.
+  async (client) => {
+    await client.query(`ALTER TABLE cron_entries ADD COLUMN script TEXT NOT NULL DEFAULT ''`);
+    await client.query(`ALTER TABLE cron_entries ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 30`);
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

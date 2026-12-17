@@ -80,8 +80,7 @@ async function pendingSecret(approvals: typeof import("./approvals.js"), paramet
     notified.push(request);
     return "telegram";
   });
-  (await import("./agent-context.js")).setCurrentAgentId(7);
-  await approvals.checkApproval({ plugin: "myplugin", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["command"], declaresFileParameter: false, parameters });
+  await approvals.checkApproval({ agentId: 7, plugin: "myplugin", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["command"], declaresFileParameter: false, parameters });
   expect(notified).toHaveLength(1);
   return notified[0].secret;
 }
@@ -107,9 +106,8 @@ describe("GET /api/approvals", () => {
     const { approvals, page } = await loadFresh(pool);
 
     approvals.registerApprovalNotifier(async (): Promise<"telegram"> => "telegram");
-    const agentContext = await import("./agent-context.js");
-    agentContext.setCurrentAgentId(7);
     await approvals.checkApproval({
+      agentId: 7,
       plugin: "myplugin",
       tool: "shell",
       approval: { parameter: "command" },
@@ -118,8 +116,7 @@ describe("GET /api/approvals", () => {
       // A line break and a right-to-left override in a value, which would otherwise read as two lines with a hidden reversal.
       parameters: { long: "x".repeat(600), note: 42, command: INJECTED_VALUE, sneaky: "line one\nline two\u202Egnp.exe", ["in\u200Bvisible"]: 1 },
     });
-    agentContext.setCurrentAgentId(8);
-    await approvals.checkApproval({ plugin: "myplugin", tool: "shell_all", approval: {}, declaredParameters: [], declaresFileParameter: false, parameters: ["batch", 1] });
+    await approvals.checkApproval({ agentId: 8, plugin: "myplugin", tool: "shell_all", approval: {}, declaredParameters: [], declaresFileParameter: false, parameters: ["batch", 1] });
 
     const response = makeMockResponse();
     await page.handleGetApprovalsRequest(response as unknown as http.ServerResponse, pool);

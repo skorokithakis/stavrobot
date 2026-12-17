@@ -10,6 +10,7 @@ const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
  * tool list for a subagent. `send_agent_message` is always excluded, even if
  * `allowedTools` lists it: a subagent's final text response is delivered to the
  * main agent automatically, so the tool would only produce duplicate reports.
+ * `manage_scripts` is also always excluded: scripts are main-agent-only.
  * `manage_knowledge` is always included unscoped, because every agent needs
  * private memory and a scratchpad.
  *
@@ -18,10 +19,10 @@ const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
  * action. Multiple dotted entries for the same tool combine. A bare name
  * takes precedence over any dotted entries for the same tool.
  *
- * `run_plugin_tool` is controlled exclusively by `allowedPlugins`, not by
- * `allowedTools`. If `allowedPlugins` is empty, `run_plugin_tool` is excluded.
- * If it contains `"*"`, `run_plugin_tool` is included as-is. Otherwise,
- * `run_plugin_tool` is included with its execute wrapped to enforce access.
+ * `run_plugin_tool` visibility is controlled exclusively by `allowedPlugins`, not
+ * by `allowedTools`: it is hidden when `allowedPlugins` is empty. Access
+ * enforcement for a given agent happens in the shared plugin-tool call function
+ * (and for the main agent alike), not here.
  */
 export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[], allowedPlugins: string[]): AgentTool[] {
   const fullyAllowed = new Set<string>();
@@ -51,6 +52,10 @@ export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[
       // Subagents never get send_agent_message, even if allowedTools lists it.
       continue;
     }
+    if (tool.name === "manage_scripts") {
+      // Scripts are managed by the main agent only, never by subagents.
+      continue;
+    }
 
     if (tool.name === "manage_knowledge") {
       // Every agent needs private memory and a scratchpad, so this tool is
@@ -60,44 +65,12 @@ export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[
     }
 
     if (tool.name === "run_plugin_tool") {
-      // run_plugin_tool is handled separately based on allowedPlugins.
+      // run_plugin_tool is visible when the agent has any plugin access; the
+      // per-plugin and per-tool check runs in the shared call function.
       if (allowedPlugins.length === 0) {
-        // No plugin access: exclude run_plugin_tool entirely.
         continue;
       }
-      if (allowedPlugins.includes("*")) {
-        // Wildcard: include as-is, all plugins allowed.
-        result.push(tool);
-      } else {
-        // Specific plugins: wrap execute to enforce per-plugin/tool access.
-        const pluginAccessMap = buildPluginAccessMap(allowedPlugins);
-        const originalExecute = tool.execute;
-        const wrappedTool: AgentTool = {
-          ...tool,
-          execute: async (toolCallId, params, signal, onUpdate) => {
-            // The permission check resolves the names itself rather than trusting
-            // the caller: Pi validates arguments before a tool runs today, but a
-            // check that guards access must not depend on that, so a non-object
-            // params or a non-string name is refused here like any other denial.
-            const raw: Record<string, unknown> =
-              typeof params === "object" && params !== null ? (params as Record<string, unknown>) : {};
-            const pluginName = typeof raw["plugin"] === "string" ? raw["plugin"] : undefined;
-            const toolName = typeof raw["tool"] === "string" ? raw["tool"] : undefined;
-            if (pluginName === undefined || toolName === undefined) {
-              return toolError('run_plugin_tool requires string "plugin" and "tool" parameters.');
-            }
-            const access = pluginAccessMap.get(pluginName);
-            if (access === undefined) {
-              return toolError(`Plugin '${pluginName}' (tool '${toolName}') is not in this agent's allowed plugins.`);
-            }
-            if (access !== "*" && !access.has(toolName)) {
-              return toolError(`Plugin '${pluginName}' (tool '${toolName}') is not in this agent's allowed plugins.`);
-            }
-            return originalExecute(toolCallId, params, signal, onUpdate);
-          },
-        };
-        result.push(wrappedTool);
-      }
+      result.push(tool);
       continue;
     }
 

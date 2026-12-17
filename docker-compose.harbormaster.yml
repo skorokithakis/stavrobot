@@ -29,6 +29,7 @@ services:
     volumes:
       - {{ HM_DATA_DIR }}/main:/root/config:ro
       - {{ HM_DATA_DIR }}/plugins:/plugins
+      - {{ HM_DATA_DIR }}/scripts:/scripts
       - {{ HM_CACHE_DIR }}/plugins:/cache
   coder:
     profiles: ["coder"]

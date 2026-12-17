@@ -1,6 +1,5 @@
 import crypto, { timingSafeEqual } from "crypto";
 import fs from "fs";
-import { currentAgentId } from "./agent-context.js";
 import type { ChannelName } from "./channels.js";
 import { log } from "./log.js";
 
@@ -388,6 +387,10 @@ function otherCallText(request: ApprovalScope): string {
 }
 
 export interface ApprovalCheck {
+  // The agent the call belongs to. It is passed explicitly because a script can
+  // call a tool from an HTTP handler outside any agent turn, where there is no
+  // current turn context to take it from.
+  agentId: number;
   plugin: string;
   tool: string;
   // The raw "approval" field of the tool manifest.
@@ -471,7 +474,7 @@ export async function checkApproval(check: ApprovalCheck): Promise<ApprovalDecis
     parameter,
     scope,
     parameters: check.parameters,
-    agentId: currentAgentId,
+    agentId: check.agentId,
     createdAt: Date.now(),
     settlement: null,
   };

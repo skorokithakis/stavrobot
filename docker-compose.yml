@@ -71,6 +71,7 @@ services:
     volumes:
       - ./data/main:/root/config:ro
       - ./data/plugins:/plugins
+      - ./data/scripts:/scripts
       - ./cache/plugins:/cache
 
   coder:

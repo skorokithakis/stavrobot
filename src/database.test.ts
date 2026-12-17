@@ -14,7 +14,7 @@ vi.mock("./toon.js", () => ({
 vi.mock("fs");
 
 import fs from "fs";
-import { resolveInterlocutor, seedOwner, seedCronEntries, upsertPage, deletePage, getPageByPath, getPageQueryByPath, getPageMutationByPath, readPage, listPageVersions, restorePageVersion, readScratchpad, loadAllMemories, upsertMemory, deleteMemory, loadAllScratchpadTitles, upsertScratchpad, deleteScratchpad, saveCompaction } from "./database.js";
+import { resolveInterlocutor, seedOwner, seedCronEntries, upsertPage, deletePage, getPageByPath, getPageQueryByPath, getPageMutationByPath, readPage, listPageVersions, restorePageVersion, readScratchpad, loadAllMemories, upsertMemory, deleteMemory, loadAllScratchpadTitles, upsertScratchpad, deleteScratchpad, saveCompaction, createCronEntry, listCronEntryIdsByScript } from "./database.js";
 import type { OwnerConfig } from "./config.js";
 
 // Seed the owner so getOwnerInterlocutorId() doesn't throw. The mock pool
@@ -334,6 +334,56 @@ describe("seedCronEntries", () => {
     const pool = makeMockPool(() => Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult));
 
     await expect(seedCronEntries(pool)).rejects.toThrow("EACCES");
+  });
+});
+
+describe("cron entry scripts", () => {
+  it("stores and maps script and timeout_seconds", async () => {
+    const queries: Array<{ text: string; values: unknown[] }> = [];
+    const pool = makeMockPool((text, values) => {
+      queries.push({ text, values: values ?? [] });
+      return Promise.resolve({
+        rows: [{
+          id: 1,
+          agent_id: 2,
+          cron_expression: "0 9 * * *",
+          fire_at: null,
+          note: "Check site",
+          script: "check",
+          timeout_seconds: 45,
+        }],
+        rowCount: 1,
+      } as unknown as QueryResult);
+    });
+
+    const entry = await createCronEntry(pool, 2, "0 9 * * *", null, "Check site", "check", 45);
+
+    expect(entry).toEqual({
+      id: 1,
+      agentId: 2,
+      cronExpression: "0 9 * * *",
+      fireAt: null,
+      note: "Check site",
+      script: "check",
+      timeoutSeconds: 45,
+    });
+    const insertQuery = queries.find((q) => q.text.includes("INSERT INTO cron_entries"));
+    expect(insertQuery?.values).toEqual([2, "0 9 * * *", null, "Check site", "check", 45]);
+  });
+
+  it("lists the ids of cron entries that reference a script", async () => {
+    const queries: Array<{ text: string; values: unknown[] }> = [];
+    const pool = makeMockPool((text, values) => {
+      queries.push({ text, values: values ?? [] });
+      return Promise.resolve({
+        rows: [{ id: 3 }, { id: 7 }],
+        rowCount: 2,
+      } as unknown as QueryResult);
+    });
+
+    expect(await listCronEntryIdsByScript(pool, "check")).toEqual([3, 7]);
+    expect(queries[0].text).toContain("WHERE script = $1");
+    expect(queries[0].values).toEqual(["check"]);
   });
 });
 

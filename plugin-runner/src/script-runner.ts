@@ -4,7 +4,8 @@ import { execFileSync, spawn } from "child_process";
 
 export const TOOL_TIMEOUT_MS = 30_000;
 export const ASYNC_TIMEOUT_MS = 300_000; // 5 minutes for async scripts.
-const APP_INTERNAL_URL = "http://app:3000/chat";
+export const APP_BASE_URL = "http://app:3000";
+const APP_INTERNAL_URL = `${APP_BASE_URL}/chat`;
 export const MAX_FILE_TRANSPORT_BYTES = 25 * 1024 * 1024; // 25MB
 export const RUN_TEMP_DIR_PREFIX = "stavrobot-run-";
 const RUN_INPUT_DIR_NAME = "input";
@@ -306,6 +307,34 @@ export function buildScriptEnv(
   return env;
 }
 
+export function prepareCacheDirectories(
+  cacheDir: string,
+  uid: number,
+  gid: number,
+): { uvCacheDir: string; homeDir: string } {
+  const uvCacheDir = path.join(cacheDir, "uv");
+  const homeDir = path.join(cacheDir, "home");
+  removeIfSymlink(uvCacheDir);
+  fs.mkdirSync(uvCacheDir, { recursive: true });
+  removeIfSymlink(homeDir);
+  fs.mkdirSync(homeDir, { recursive: true });
+  // The user owns the cache directory, so it can swap the directory for a
+  // symlink between the checks above and here. chmod follows symlinks, which
+  // would let the user change the mode of any directory; changing the mode
+  // of the directory the descriptor points to cannot be redirected that way.
+  const homeDescriptor = fs.openSync(
+    homeDir,
+    fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW,
+  );
+  try {
+    fs.fchmodSync(homeDescriptor, 0o700);
+  } finally {
+    fs.closeSync(homeDescriptor);
+  }
+  execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, cacheDir], { stdio: "pipe" });
+  return { uvCacheDir, homeDir };
+}
+
 // Init scripts (run during install/update) do not get STAVROBOT_INPUT_DIR or
 // STAVROBOT_OUTPUT_DIR because they do not produce transported files and take
 // no file parameters; only tool runs do.
@@ -319,26 +348,7 @@ export async function runScript(
   runTempDir?: string,
 ): Promise<ScriptResult> {
   const pluginName = path.relative(PLUGINS_DIR, cwd).split(path.sep)[0];
-  const uvCacheDir = `/cache/${pluginName}/uv`;
-  const homeDir = `/cache/${pluginName}/home`;
-  removeIfSymlink(uvCacheDir);
-  fs.mkdirSync(uvCacheDir, { recursive: true });
-  removeIfSymlink(homeDir);
-  fs.mkdirSync(homeDir, { recursive: true });
-  // The plugin user owns /cache/<name>, so it can swap the directory for a
-  // symlink between the checks above and here. chmod follows symlinks, which
-  // would let the plugin change the mode of any directory; changing the mode
-  // of the directory the descriptor points to cannot be redirected that way.
-  const homeDescriptor = fs.openSync(
-    homeDir,
-    fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW,
-  );
-  try {
-    fs.fchmodSync(homeDescriptor, 0o700);
-  } finally {
-    fs.closeSync(homeDescriptor);
-  }
-  execFileSync("chown", ["-R", "-h", `${uid}:${gid}`, `/cache/${pluginName}`], { stdio: "pipe" });
+  const { uvCacheDir, homeDir } = prepareCacheDirectories(`/cache/${pluginName}`, uid, gid);
 
   return new Promise<ScriptResult>((resolve) => {
     const child = spawn(entrypoint, [], {

@@ -6,17 +6,21 @@ import { listCronEntries, deleteCronEntry } from "./database.js";
 import { enqueueMessage } from "./queue.js";
 import { TEMP_ATTACHMENTS_DIR, OUTPUT_DIR_PREFIX } from "./temp-dir.js";
 import { log } from "./log.js";
+import { runScriptForAgent, type ScriptRunResult } from "./scripts.js";
 
-interface ScheduledEntry {
+export interface ScheduledEntry {
   id: number;
   agentId: number;
   note: string;
   nextFireAt: Date;
   cronExpression: string | null;
+  script: string;
+  timeoutSeconds: number;
 }
 
 let scheduledEntries: ScheduledEntry[] = [];
 let schedulerPool: pg.Pool | undefined;
+const runningScriptEntryIds = new Set<number>();
 
 function computeNextFireAt(cronExpression: string): Date {
   const interval = CronExpressionParser.parse(cronExpression);
@@ -45,6 +49,8 @@ async function loadEntries(pool: pg.Pool): Promise<void> {
         note: entry.note,
         nextFireAt: computeNextFireAt(entry.cronExpression),
         cronExpression: entry.cronExpression,
+        script: entry.script,
+        timeoutSeconds: entry.timeoutSeconds,
       };
     } else {
       return {
@@ -53,6 +59,8 @@ async function loadEntries(pool: pg.Pool): Promise<void> {
         note: entry.note,
         nextFireAt: entry.fireAt!,
         cronExpression: null,
+        script: entry.script,
+        timeoutSeconds: entry.timeoutSeconds,
       };
     }
   });
@@ -96,6 +104,117 @@ export async function cleanupOldUploads(): Promise<void> {
   }
 }
 
+function enqueueCronMessage(message: string, entry: ScheduledEntry): void {
+  // enqueueMessage resolves only after the agent turn for that message has
+  // finished, so it must not be awaited inside the script-run lock.
+  let enqueuePromise: Promise<unknown>;
+  try {
+    enqueuePromise = Promise.resolve(enqueueMessage(message, "cron", undefined, undefined, entry.agentId));
+  } catch (error) {
+    log.error(`[stavrobot] Cron entry ${entry.id} message enqueue failed:`, error);
+    return;
+  }
+  void enqueuePromise.catch((error: unknown) => {
+    log.error(`[stavrobot] Cron entry ${entry.id} message enqueue failed:`, error);
+  });
+}
+
+function enqueueScriptFailure(
+  entry: ScheduledEntry,
+  reason: string,
+  stderr: string,
+  stdout: string,
+): void {
+  const message =
+    `[Cron entry ${entry.id} failed running script ${entry.script}] ${entry.note}\n` +
+    `Reason: ${reason}\nstderr:\n${stderr}\nstdout:\n${stdout}`;
+  log.warn(`[stavrobot] Cron entry ${entry.id} script '${entry.script}' failed: ${reason}`);
+  enqueueCronMessage(message, entry);
+}
+
+async function runCronScript(entry: ScheduledEntry): Promise<ScriptRunResult> {
+  try {
+    return await runScriptForAgent(entry.agentId, entry.script, {
+      timeoutSeconds: entry.timeoutSeconds,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { exitCode: null, stdout: "", stderr: "", timedOut: false, error: message };
+  }
+}
+
+function dispatchScriptResult(entry: ScheduledEntry, result: ScriptRunResult): void {
+  if (result.error !== undefined) {
+    if (result.errorStatus === 409) {
+      log.info(`[stavrobot] Cron entry ${entry.id} skipped: script '${entry.script}' is already running`);
+      return;
+    }
+    enqueueScriptFailure(entry, result.error, result.stderr, result.stdout);
+    return;
+  }
+
+  if (result.timedOut) {
+    enqueueScriptFailure(
+      entry,
+      `timed out after ${entry.timeoutSeconds} seconds`,
+      result.stderr,
+      result.stdout,
+    );
+    return;
+  }
+
+  if (result.exitCode !== 0) {
+    const reason = result.exitCode === null
+      ? "ended without an exit code"
+      : `exited with code ${result.exitCode}`;
+    enqueueScriptFailure(entry, reason, result.stderr, result.stdout);
+    return;
+  }
+
+  if (result.stdout.trim() === "") {
+    log.info(`[stavrobot] Cron entry ${entry.id} script '${entry.script}' produced no output`);
+    return;
+  }
+
+  const message = `[Cron entry ${entry.id} ran script ${entry.script}] ${entry.note}\n\n${result.stdout}`;
+  log.info(`[stavrobot] Cron entry ${entry.id} script '${entry.script}' reported output to agent ${entry.agentId}`);
+  enqueueCronMessage(message, entry);
+}
+
+export async function runScriptCronEntry(entry: ScheduledEntry): Promise<void> {
+  const result = await runCronScript(entry);
+  dispatchScriptResult(entry, result);
+}
+
+export function fireScriptCronEntry(entry: ScheduledEntry): void {
+  if (runningScriptEntryIds.has(entry.id)) {
+    log.info(`[stavrobot] Cron entry ${entry.id} skipped: previous script run is still in progress`);
+    return;
+  }
+  runningScriptEntryIds.add(entry.id);
+  void (async (): Promise<void> => {
+    let result: ScriptRunResult;
+    try {
+      result = await runCronScript(entry);
+    } catch (error) {
+      runningScriptEntryIds.delete(entry.id);
+      log.error(`[stavrobot] Cron entry ${entry.id} script run failed unexpectedly:`, error);
+      return;
+    }
+    runningScriptEntryIds.delete(entry.id);
+    dispatchScriptResult(entry, result);
+  })();
+}
+
+export function fireCronEntry(entry: ScheduledEntry): void {
+  if (entry.script === "") {
+    const framedNote = `[Cron entry ${entry.id} has fired] ${entry.note}`;
+    void enqueueMessage(framedNote, "cron", undefined, undefined, entry.agentId);
+    return;
+  }
+  fireScriptCronEntry(entry);
+}
+
 function tick(): void {
   const now = new Date();
 
@@ -118,8 +237,7 @@ function tick(): void {
   }
 
   for (const entry of toFire) {
-    const framedNote = `[Cron entry ${entry.id} has fired] ${entry.note}`;
-    void enqueueMessage(framedNote, "cron", undefined, undefined, entry.agentId);
+    fireCronEntry(entry);
   }
 
   void cleanupOldUploads();

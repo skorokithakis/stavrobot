@@ -22,6 +22,14 @@ import { createSendAgentMessageTool } from "../send-agent-message.js";
 import { createSearchTool, runSearch } from "../search.js";
 import { createManageUploadsTool } from "../upload-tools.js";
 import { createManageStoredFilesTool } from "../stored-files-tool.js";
+import {
+  createManageScriptsTool,
+  isValidScriptTimeoutSeconds,
+  listScriptNames,
+  DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+  MAX_SCRIPT_TIMEOUT_SECONDS,
+  MIN_SCRIPT_TIMEOUT_SECONDS,
+} from "../scripts.js";
 import { encodeToToon } from "../toon.js";
 import { log } from "../log.js";
 import { AbortError, TurnProgressPersistedError } from "../errors.js";
@@ -299,8 +307,8 @@ const MANAGE_CRON_HELP_TEXT = `manage_cron: create, update, delete, or list sche
 Every entry belongs to an agent, and when it fires the message goes to that agent. A subagent can only see and manage its own entries. The main agent sees all entries and can assign entries to any agent.
 
 Actions:
-- create: create a new cron entry. Parameters: note (required), schedule or fire_at (exactly one required), agent_id (optional, main agent only; defaults to the main agent).
-- update: update an existing entry. Parameters: id (required), plus at least one of note, schedule, fire_at, or agent_id (main agent only). schedule and fire_at are mutually exclusive. agent_id reassigns the entry to another agent.
+- create: create a new cron entry. Parameters: note (required), schedule or fire_at (exactly one required), agent_id (optional, main agent only; defaults to the main agent), script (optional, main agent only; name of a script to run instead of waking the agent), timeout_seconds (optional; script run limit from 1 to 300, defaults to 30).
+- update: update an existing entry. Parameters: id (required), plus at least one of note, schedule, fire_at, agent_id (main agent only), script (main agent only), or timeout_seconds. schedule and fire_at are mutually exclusive. agent_id reassigns the entry to another agent. An empty script string removes the script.
 - delete: remove an entry. Parameters: id (required).
 - list: list cron entries. The main agent sees all entries and their agent_id; a subagent sees only its own.
 - help: show this help text.
@@ -309,7 +317,23 @@ Constraints:
 - schedule: a cron expression for recurring entries (e.g. '0 9 * * *' for daily at 9am, '*/30 * * * *' for every 30 minutes).
 - fire_at: an ISO 8601 datetime for one-shot entries (e.g. '2026-03-01T09:00:00Z'). The entry is removed after it fires.
 - schedule and fire_at are mutually exclusive.
-- agent_id is only available to the main agent. Subagents always create and manage entries for themselves.`;
+- agent_id is only available to the main agent. Subagents always create and manage entries for themselves.
+- script is only available to the main agent. Subagents cannot set a script on their cron entries; the main agent can create a script entry owned by a subagent with agent_id.
+- A script entry runs the named script without waking the agent. The script's stdout is delivered as the message to the agent, and empty stdout is silent. timeout_seconds defaults to 30 and must be between 1 and 300.
+- For a recurring script that calls an approval-gated plugin tool, the owner should approve with a duration longer than "once".`;
+
+async function validateCronScript(scriptName: string): Promise<string | null> {
+  try {
+    const scripts = await listScriptNames();
+    if (!scripts.includes(scriptName)) {
+      return `Script '${scriptName}' not found.`;
+    }
+    return null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `Could not check script '${scriptName}': ${message}`;
+  }
+}
 
 export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => number): AgentTool {
   return {
@@ -329,6 +353,8 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
       fire_at: Type.Optional(Type.String({ description: "ISO 8601 datetime for one-shot entries (e.g. '2026-03-01T09:00:00Z'). Mutually exclusive with schedule." })),
       note: Type.Optional(Type.String({ description: "The note/message for this cron entry. Required for create." })),
       agent_id: Type.Optional(Type.Number({ description: "The agent that owns this entry. Main agent only; subagents always own their own entries." })),
+      script: Type.Optional(Type.String({ description: "Name of a script to run when this entry fires instead of waking the agent. Optional for create; an empty string removes it on update." })),
+      timeout_seconds: Type.Optional(Type.Number({ description: "Maximum script run time in seconds, 1 to 300. Optional for create and update; defaults to 30." })),
     }),
     execute: async (
       toolCallId: string,
@@ -341,6 +367,8 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
         fire_at?: string;
         note?: string;
         agent_id?: number;
+        script?: string;
+        timeout_seconds?: number;
       };
 
       const action = raw.action;
@@ -358,6 +386,12 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
       if (!isMainAgent && raw.agent_id !== undefined) {
         return toolError("Error: agent_id is only available to the main agent. Subagents always own their cron entries.");
       }
+      // A script's data directory is shared across all its runs and may hold
+      // cached data from runs with the main agent's plugin permissions, so only
+      // the main agent may choose which script an entry runs.
+      if (!isMainAgent && raw.script !== undefined) {
+        return toolError("Error: script is only available to the main agent. Subagents cannot set a script on their cron entries.");
+      }
 
       if (action === "create") {
         if (raw.note === undefined || raw.note.trim() === "") {
@@ -372,10 +406,31 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
         if (raw.schedule !== undefined && !isValidCronExpression(raw.schedule)) {
           return toolError(`Error: invalid cron expression '${raw.schedule}'.`);
         }
+        if (raw.timeout_seconds !== undefined && !isValidScriptTimeoutSeconds(raw.timeout_seconds)) {
+          return toolError(
+            `Error: timeout_seconds must be a number between ${MIN_SCRIPT_TIMEOUT_SECONDS} and ${MAX_SCRIPT_TIMEOUT_SECONDS}.`,
+          );
+        }
+        const script = raw.script ?? "";
+        if (script !== "") {
+          const scriptError = await validateCronScript(script);
+          if (scriptError !== null) {
+            return toolError(`Error: ${scriptError}`);
+          }
+        }
+        const timeoutSeconds = raw.timeout_seconds ?? DEFAULT_SCRIPT_TIMEOUT_SECONDS;
         const cronExpression = raw.schedule ?? null;
         const fireAt = raw.fire_at !== undefined ? new Date(raw.fire_at) : null;
         const ownerAgentId = isMainAgent ? (raw.agent_id ?? getMainAgentId()) : currentAgentId;
-        const entry = await createCronEntry(pool, ownerAgentId, cronExpression, fireAt, raw.note.trim());
+        const entry = await createCronEntry(
+          pool,
+          ownerAgentId,
+          cronExpression,
+          fireAt,
+          raw.note.trim(),
+          script,
+          timeoutSeconds,
+        );
         await reloadScheduler(pool);
         const message = `Cron entry ${entry.id} created.`;
         log.info(`[stavrobot] ${message}`);
@@ -392,10 +447,37 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
         if (raw.schedule !== undefined && !isValidCronExpression(raw.schedule)) {
           return toolError(`Error: invalid cron expression '${raw.schedule}'.`);
         }
-        if (raw.schedule === undefined && raw.fire_at === undefined && raw.note === undefined && raw.agent_id === undefined) {
-          return toolError("Error: provide at least one of note, schedule, fire_at, or agent_id for update.");
+        if (raw.timeout_seconds !== undefined && !isValidScriptTimeoutSeconds(raw.timeout_seconds)) {
+          return toolError(
+            `Error: timeout_seconds must be a number between ${MIN_SCRIPT_TIMEOUT_SECONDS} and ${MAX_SCRIPT_TIMEOUT_SECONDS}.`,
+          );
         }
-        const fields: { agentId?: number; cronExpression?: string | null; fireAt?: Date | null; note?: string } = {};
+        if (raw.script !== undefined && raw.script !== "") {
+          const scriptError = await validateCronScript(raw.script);
+          if (scriptError !== null) {
+            return toolError(`Error: ${scriptError}`);
+          }
+        }
+        if (
+          raw.schedule === undefined &&
+          raw.fire_at === undefined &&
+          raw.note === undefined &&
+          raw.agent_id === undefined &&
+          raw.script === undefined &&
+          raw.timeout_seconds === undefined
+        ) {
+          return toolError(
+            "Error: provide at least one of note, schedule, fire_at, agent_id, script, or timeout_seconds for update.",
+          );
+        }
+        const fields: {
+          agentId?: number;
+          cronExpression?: string | null;
+          fireAt?: Date | null;
+          note?: string;
+          script?: string;
+          timeoutSeconds?: number;
+        } = {};
         if (raw.agent_id !== undefined) {
           fields.agentId = raw.agent_id;
         }
@@ -409,6 +491,12 @@ export function createManageCronTool(pool: pg.Pool, getCurrentAgentId: () => num
         }
         if (raw.note !== undefined) {
           fields.note = raw.note;
+        }
+        if (raw.script !== undefined) {
+          fields.script = raw.script;
+        }
+        if (raw.timeout_seconds !== undefined) {
+          fields.timeoutSeconds = raw.timeout_seconds;
         }
         const updatedEntry = await updateCronEntry(pool, raw.id, fields, isMainAgent ? undefined : currentAgentId);
         if (updatedEntry === null) {
@@ -498,10 +586,10 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   if (knownModel === undefined && config.baseUrl === undefined) {
     log.warn(`[stavrobot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
   }
-  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createManageStoredFilesTool(pool), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
+  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createManageScriptsTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createManageStoredFilesTool(pool), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
   tools.push(
     createManagePluginsTool({ coderEnabled: config.coder !== undefined }),
-    createRunPluginToolTool(),
+    createRunPluginToolTool(pool, () => currentAgentId),
   );
   if (config.coder !== undefined) {
     tools.push(

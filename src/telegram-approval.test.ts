@@ -66,6 +66,7 @@ async function loadFresh(): Promise<FreshModules> {
 // Puts one request in the pending list, the way a tool call does, and returns it.
 async function pendingRequest(modules: FreshModules): Promise<PendingApprovalRequest> {
   await modules.approvals.checkApproval({
+    agentId: 1,
     plugin: "myplugin",
     tool: "shell",
     approval: { parameter: "command" },

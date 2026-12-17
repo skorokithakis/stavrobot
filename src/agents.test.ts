@@ -66,6 +66,12 @@ describe("manage_agents — create", () => {
       entries: ["manage_interlocutors.list"],
     },
     {
+      description: "main-agent-only manage_scripts entries",
+      params: { allowed_tools: ["manage_scripts", "manage_scripts.run"] },
+      error: "invalid allowed_tools entries",
+      entries: ["manage_scripts", "manage_scripts.run"],
+    },
+    {
       description: "malformed allowed_plugins entries",
       params: { allowed_plugins: [".bad", "ok", "also..bad"] },
       error: "invalid allowed_plugins entries",

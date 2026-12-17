@@ -56,7 +56,11 @@ If available, request_coding_task modifies editable plugins (created locally);
 git-installed plugins and MCP plugins cannot be modified.
 
 Use manage_cron to schedule reminders and recurring work: cron expressions for recurring
-entries, an ISO datetime for one-shot entries.
+entries, an ISO datetime for one-shot entries, or a script to run without waking you.
+
+Use manage_scripts for small standalone scripts, such as recurring checks that should
+not wake you unless there is something to report. Write scripts that print nothing when
+there is nothing to report; their output is the message to you.
 
 Structured tool results use TOON, a compact YAML-like notation where arrays of objects
 have a header like `items[3]{id,name,price}:` followed by one row per entry.

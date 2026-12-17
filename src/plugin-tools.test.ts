@@ -1,9 +1,21 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
+import type { Pool } from "pg";
 import { createRunPluginToolTool, createManagePluginsTool, createRequestCodingTaskTool } from "./plugin-tools.js";
 import { initInternalFetch } from "./internal-fetch.js";
 import fs from "fs/promises";
 import path from "path";
 import { TEMP_ATTACHMENTS_DIR } from "./temp-dir.js";
+
+function makeAgentPool(agentId: number = 1, allowedPlugins: string[] = ["*"]): Pool {
+  return {
+    query: (async (_text: string, values: unknown[]) => ({
+      rows: values[0] === agentId
+        ? [{ id: agentId, name: "main", system_prompt: "", allowed_tools: ["*"], allowed_plugins: allowedPlugins, created_at: new Date() }]
+        : [],
+      rowCount: 1,
+    })) as unknown as Pool["query"],
+  } as unknown as Pool;
+}
 
 // Initialize internalFetch with a dummy password so tests can call it without
 // going through main(). The actual password value does not matter here because
@@ -48,7 +60,7 @@ function asText(content: unknown): string {
 }
 
 describe("createRunPluginToolTool", () => {
-  const tool = createRunPluginToolTool();
+  const tool = createRunPluginToolTool(makeAgentPool(), () => 1);
 
   beforeEach(() => {
     vi.mocked(fs.rm).mockClear().mockResolvedValue(undefined);
@@ -77,6 +89,58 @@ describe("createRunPluginToolTool", () => {
     });
     expect(asText(badTool.content[0])).toBe("Error: invalid tool name.");
 
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("enforces the agent's allowed_plugins at call time before fetching the manifest", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const restrictedTool = createRunPluginToolTool(
+      makeAgentPool(1, ["weather.get_forecast"]),
+      () => 1,
+    );
+
+    const result = await restrictedTool.execute("call-1", {
+      plugin: "weather",
+      tool: "set_location",
+      parameters: "{}",
+    });
+
+    expect(asText(result.content[0])).toContain("not in this agent's allowed plugins");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("allows a plugin tool in the agent's allowed_plugins", async () => {
+    mockFetchSequence(
+      { status: 200, body: JSON.stringify({ name: "weather", permissions: ["*"], tools: [{ name: "get_forecast", parameters: {} }] }) },
+      { status: 200, body: JSON.stringify({ success: true, output: "sunny" }) },
+    );
+    const restrictedTool = createRunPluginToolTool(
+      makeAgentPool(1, ["weather.get_forecast"]),
+      () => 1,
+    );
+
+    const result = await restrictedTool.execute("call-1", {
+      plugin: "weather",
+      tool: "get_forecast",
+      parameters: "{}",
+    });
+
+    expect(asText(result.content[0])).toBe('The run of tool "get_forecast" (plugin "weather") returned:\n```\nsunny\n```');
+  });
+
+  it("refuses an agent id with no row rather than treating it as unrestricted", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const missingAgentTool = createRunPluginToolTool(makeAgentPool(1), () => 99);
+
+    const result = await missingAgentTool.execute("call-1", {
+      plugin: "myplugin",
+      tool: "mytool",
+      parameters: "{}",
+    });
+
+    expect(asText(result.content[0])).toBe("Agent 99 not found.");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

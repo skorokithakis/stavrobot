@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import path from "path";
+import type pg from "pg";
 import { Type } from "@earendil-works/pi-ai";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
 import { encodeToToon } from "./toon.js";
@@ -7,7 +8,9 @@ import { TEMP_ATTACHMENTS_DIR, createOutputDirPath } from "./temp-dir.js";
 import { log } from "./log.js";
 import { internalFetch } from "./internal-fetch.js";
 import { toolError, toolSuccess } from "./tool-result.js";
-import { checkApproval, deletePluginApprovals, type ApprovalCheck } from "./approvals.js";
+import { checkApproval, deletePluginApprovals } from "./approvals.js";
+import { loadAgent } from "./database.js";
+import { buildPluginAccessMap } from "./agent/plugins.js";
 
 const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
 const CLAUDE_CODE_BASE_URL = "http://coder:3002";
@@ -29,11 +32,11 @@ function pluginNameIn(pluginRunnerResponseText: string): string {
 const PLUGIN_NAME_PATTERN = /^[a-z0-9-]+$/;
 const TOOL_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 
-function isValidPluginName(name: string): boolean {
+export function isValidPluginName(name: string): boolean {
   return PLUGIN_NAME_PATTERN.test(name);
 }
 
-function isValidToolName(name: string): boolean {
+export function isValidToolName(name: string): boolean {
   return TOOL_NAME_PATTERN.test(name);
 }
 
@@ -126,29 +129,72 @@ function formatPluginRunnerResponse(responseText: string): string {
   }
 }
 
-function formatRunPluginToolResult(pluginName: string, toolName: string, responseText: string, statusCode: number): string {
-  if (statusCode === 202) {
-    return `Tool "${toolName}" (plugin "${pluginName}") is running asynchronously. The result will arrive when it completes.`;
-  }
+export interface PreparedPluginToolCall {
+  agentId: number;
+  plugin: string;
+  tool: string;
+  caller: "agent" | "script";
+  manifest: unknown;
+  approval: {
+    field: unknown;
+    declaredParameters: string[];
+    declaresFileParameter: boolean;
+  } | undefined;
+}
 
-  let parsed: unknown;
+export type PluginToolPrepareResult =
+  | { kind: "invalid_request" | "refusal"; text: string }
+  | { kind: "prepared"; call: PreparedPluginToolCall };
+
+export type PluginToolCallResult =
+  | { kind: "success"; text: string; output: string }
+  | { kind: "pending"; text: string }
+  | { kind: "error"; text: string }
+  | { kind: "failure"; text: string };
+
+interface FormattedPluginRun {
+  kind: "success" | "failure";
+  text: string;
+  output?: string;
+}
+
+function parsePluginRunResponse(responseText: string): { parsed: unknown; failed: boolean } {
   try {
-    parsed = JSON.parse(responseText) as unknown;
+    return { parsed: JSON.parse(responseText) as unknown, failed: false };
   } catch {
-    return responseText;
+    return { parsed: undefined, failed: true };
   }
+}
 
-  if (!isPluginRunResult(parsed)) {
-    return responseText;
+function formatRunPluginToolResult(
+  pluginName: string,
+  toolName: string,
+  responseText: string,
+  statusCode: number,
+  { parsed, failed }: { parsed: unknown; failed: boolean },
+): FormattedPluginRun {
+  if (statusCode === 202) {
+    return {
+      kind: "failure",
+      text: `Tool "${toolName}" (plugin "${pluginName}") is running asynchronously. The result will arrive when it completes.`,
+    };
   }
-
+  if (failed || !isPluginRunResult(parsed)) {
+    return { kind: "failure", text: responseText };
+  }
   if (parsed.success) {
     const output = typeof parsed.output === "string" ? parsed.output : encodeToToon(parsed.output);
-    return `The run of tool "${toolName}" (plugin "${pluginName}") returned:\n\`\`\`\n${output}\n\`\`\``;
-  } else {
-    const error = parsed.error ?? "Unknown error";
-    return `The run of tool "${toolName}" (plugin "${pluginName}") failed:\n\`\`\`\n${error}\n\`\`\``;
+    return {
+      kind: "success",
+      output,
+      text: `The run of tool "${toolName}" (plugin "${pluginName}") returned:\n\`\`\`\n${output}\n\`\`\``,
+    };
   }
+  const error = parsed.error ?? "Unknown error";
+  return {
+    kind: "failure",
+    text: `The run of tool "${toolName}" (plugin "${pluginName}") failed:\n\`\`\`\n${error}\n\`\`\``,
+  };
 }
 
 const MANAGE_PLUGINS_HELP_TEXT = `manage_plugins: install, update, remove, configure, list, show, create, or add MCP servers (add_mcp).
@@ -502,22 +548,18 @@ function declaresFileParameter(toolManifest: ToolManifest | undefined): boolean 
   return parameters !== undefined && Object.values(parameters).some((schema) => schema.type === "file");
 }
 
-interface PluginToolRun {
-  result: string;
-  filesWritten: string[];
-}
-
-// Runs the tool once: resolves file parameters, sends the request to
-// plugin-runner, and saves any returned files into a fresh output directory. Throws only
-// on file-parameter resolution errors; parse failures of the run response are
-// already handled by formatRunPluginToolResult.
 async function runPluginToolOnce(
   plugin: string,
   tool: string,
   manifest: unknown,
   parameters: unknown,
-): Promise<PluginToolRun> {
-  const resolvedParameters = await resolveFileParameters(plugin, tool, manifest, parameters);
+  caller: "agent" | "script",
+): Promise<PluginToolCallResult> {
+  // Script callers never reach here with a tool that declares a file
+  // parameter, so their parameters are sent as provided.
+  const resolvedParameters = caller === "agent"
+    ? await resolveFileParameters(plugin, tool, manifest, parameters)
+    : parameters;
 
   const encodedPlugin = encodeURIComponent(plugin);
   const encodedTool = encodeURIComponent(tool);
@@ -530,41 +572,38 @@ async function runPluginToolOnce(
     },
   );
   const responseText = await response.text();
-  const result = formatRunPluginToolResult(plugin, tool, responseText, response.status);
+  const parsedResponse = parsePluginRunResponse(responseText);
+  const formatted = formatRunPluginToolResult(plugin, tool, responseText, response.status, parsedResponse);
+  let text = formatted.text;
 
-  const filesWritten: string[] = [];
-  try {
-    const parsed = JSON.parse(responseText) as unknown;
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      "files" in parsed &&
-      Array.isArray((parsed as Record<string, unknown>).files)
-    ) {
-      const files = (parsed as Record<string, unknown>).files as unknown[];
-      const validFiles = files.filter(
+  // Output files belong to the agent's run_plugin_tool. A script caller only
+  // receives the text output, and nothing from the run is left on disk for it.
+  if (caller === "agent" && !parsedResponse.failed && typeof parsedResponse.parsed === "object" && parsedResponse.parsed !== null) {
+    const files = (parsedResponse.parsed as Record<string, unknown>)["files"];
+    const validFiles = Array.isArray(files)
+      ? files.filter(
         (f): f is { filename: string; data: string } =>
           typeof f === "object" &&
           f !== null &&
           typeof (f as Record<string, unknown>).filename === "string" &&
-          typeof (f as Record<string, unknown>).data === "string"
-      );
-      if (validFiles.length > 0) {
-        const pluginFilesDir = createOutputDirPath();
-        await fs.mkdir(pluginFilesDir, { recursive: true });
-        for (const file of validFiles) {
-          const filePath = path.join(pluginFilesDir, file.filename);
-          await fs.writeFile(filePath, Buffer.from(file.data, "base64"));
-          filesWritten.push(filePath);
-        }
-        log.debug(`[stavrobot] run_plugin_tool: saved ${validFiles.length} file(s) to ${pluginFilesDir}`);
+          typeof (f as Record<string, unknown>).data === "string",
+      )
+      : [];
+    if (validFiles.length > 0) {
+      const pluginFilesDir = createOutputDirPath();
+      await fs.mkdir(pluginFilesDir, { recursive: true });
+      for (const file of validFiles) {
+        await fs.writeFile(path.join(pluginFilesDir, file.filename), Buffer.from(file.data, "base64"));
       }
+      log.debug(`[stavrobot] run_plugin_tool: saved ${validFiles.length} file(s) to ${pluginFilesDir}`);
+      text += await formatOutputFiles(validFiles.map((file) => path.join(pluginFilesDir, file.filename)));
     }
-  } catch {
-    // If JSON parsing fails here, formatRunPluginToolResult already handled it.
   }
 
-  return { result, filesWritten };
+  if (formatted.kind === "success") {
+    return { kind: "success", text, output: formatted.output ?? "" };
+  }
+  return { kind: "failure", text };
 }
 
 async function formatOutputFiles(filesWritten: string[]): Promise<string> {
@@ -577,7 +616,146 @@ async function formatOutputFiles(filesWritten: string[]): Promise<string> {
   return `\n\nOutput files:\n${lines.join("\n")}`;
 }
 
-export function createRunPluginToolTool(): AgentTool {
+// Performs every check that is the same for all items of a call (and all items
+// of a batch): names, agent row, allowed_plugins, manifest, plugin permissions
+// and the script-caller restrictions. Returns a refusal or the prepared call.
+export async function preparePluginToolCall(
+  pool: pg.Pool,
+  agentId: number,
+  plugin: string,
+  tool: string,
+  caller: "agent" | "script",
+  forBatch = false,
+): Promise<PluginToolPrepareResult> {
+  if (!isValidPluginName(plugin)) {
+    return { kind: "invalid_request", text: "Error: invalid plugin name." };
+  }
+  if (!isValidToolName(tool)) {
+    return { kind: "invalid_request", text: "Error: invalid tool name." };
+  }
+
+  const agent = await loadAgent(pool, agentId);
+  if (agent === null) {
+    log.debug(`[stavrobot] plugin tool: rejected '${plugin}/${tool}' — agent ${agentId} not found`);
+    return { kind: "refusal", text: `Agent ${agentId} not found.` };
+  }
+  const accessMap = buildPluginAccessMap(agent.allowedPlugins);
+  const access = agent.allowedPlugins.includes("*") ? "*" : accessMap.get(plugin);
+  if (access === undefined || (access !== "*" && !access.has(tool))) {
+    log.debug(`[stavrobot] plugin tool: rejected '${plugin}/${tool}' — not in agent ${agentId}'s allowed plugins`);
+    return {
+      kind: "refusal",
+      text: `Plugin '${plugin}' (tool '${tool}') is not in this agent's allowed plugins.`,
+    };
+  }
+
+  const response = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/bundles/${encodeURIComponent(plugin)}`);
+  if (response.status === 404) {
+    return { kind: "refusal", text: `Plugin '${plugin}' not found.` };
+  }
+  const bundleText = await response.text();
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(bundleText) as unknown;
+  } catch {
+    return { kind: "refusal", text: `Failed to parse plugin manifest for '${plugin}'.` };
+  }
+  if (isBundleManifest(manifest) && Array.isArray(manifest.permissions)) {
+    const permissions = manifest.permissions as string[];
+    if (permissions.length === 0) {
+      log.debug(`[stavrobot] plugin tool: rejected '${plugin}/${tool}' — plugin is disabled`);
+      return { kind: "refusal", text: `Plugin '${plugin}' not found.` };
+    }
+    if (!permissions.includes("*") && !permissions.includes(tool)) {
+      const availableTools = Array.isArray(manifest.tools)
+        ? (manifest.tools as ToolManifest[]).filter(
+            (t) => typeof t.name === "string" && permissions.includes(t.name)
+          )
+        : [];
+      const availablePart =
+        availableTools.length > 0
+          ? ` Available tools: ${formatAvailableTools(availableTools)}`
+          : "";
+      log.debug(`[stavrobot] plugin tool: rejected '${plugin}/${tool}' — tool not in permissions list`);
+      return {
+        kind: "refusal",
+        text: `Tool '${tool}' not found on plugin '${plugin}'.${availablePart}`,
+      };
+    }
+  }
+
+  const toolManifest = findToolManifest(manifest, tool);
+  if (forBatch && toolManifest?.async === true) {
+    return {
+      kind: "invalid_request",
+      text: `Error: tool "${tool}" (plugin "${plugin}") is asynchronous and cannot be run in a batch. Run it once per call with a single parameters object.`,
+    };
+  }
+  const declaresFile = declaresFileParameter(toolManifest);
+  if (caller === "script") {
+    if (toolManifest?.async === true || (isBundleManifest(manifest) && manifest.type === "mcp")) {
+      return {
+        kind: "refusal",
+        text: `Tool '${tool}' (plugin '${plugin}') is asynchronous and cannot be called from a script.`,
+      };
+    }
+    if (declaresFile) {
+      return {
+        kind: "refusal",
+        text: `Tool '${tool}' (plugin '${plugin}') has a file parameter and cannot be called from a script.`,
+      };
+    }
+  }
+
+  // MCP tool manifests are built by plugin-runner from the server's tool list and carry no "approval" field. The bundle type is checked as well, so that a later change letting a server's fields through cannot gate MCP tools by accident.
+  const approvalField = isBundleManifest(manifest) && manifest.type === "mcp" ? undefined : toolManifest?.approval;
+  return {
+    kind: "prepared",
+    call: {
+      agentId,
+      plugin,
+      tool,
+      caller,
+      manifest,
+      approval: approvalField === undefined
+        ? undefined
+        : {
+          field: approvalField,
+          declaredParameters: toolManifest?.parameters === undefined ? [] : Object.keys(toolManifest.parameters),
+          declaresFileParameter: declaresFile,
+        },
+    },
+  };
+}
+
+// Takes a prepared call and one parameters object through the approval gate and
+// the plugin-runner run.
+export async function runPreparedPluginTool(
+  call: PreparedPluginToolCall,
+  parameters: unknown,
+): Promise<PluginToolCallResult> {
+  if (call.approval !== undefined) {
+    const decision = await checkApproval({
+      agentId: call.agentId,
+      plugin: call.plugin,
+      tool: call.tool,
+      approval: call.approval.field,
+      declaredParameters: call.approval.declaredParameters,
+      declaresFileParameter: call.approval.declaresFileParameter,
+      parameters,
+    });
+    if (decision.outcome === "error") {
+      return { kind: "error", text: decision.text };
+    }
+    if (decision.outcome !== "run") {
+      return { kind: "pending", text: decision.text };
+    }
+  }
+
+  return runPluginToolOnce(call.plugin, call.tool, call.manifest, parameters, call.caller);
+}
+
+export function createRunPluginToolTool(pool: pg.Pool, getCurrentAgentId: () => number): AgentTool {
   return {
     name: "run_plugin_tool",
     label: "Run plugin tool",
@@ -592,12 +770,6 @@ export function createRunPluginToolTool(): AgentTool {
       params: unknown,
     ): Promise<AgentToolResult<{ message: string }>> => {
       const { plugin, tool, parameters } = params as { plugin: string; tool: string; parameters: string };
-      if (!isValidPluginName(plugin)) {
-        return toolError("Error: invalid plugin name.");
-      }
-      if (!isValidToolName(tool)) {
-        return toolError("Error: invalid tool name.");
-      }
       const parsedParameters = JSON.parse(parameters) as unknown;
 
       const isBatch = Array.isArray(parsedParameters);
@@ -605,75 +777,16 @@ export function createRunPluginToolTool(): AgentTool {
         return toolError("Error: the parameters array is empty; provide at least one set of parameters.");
       }
 
-      const bundleResponse = await internalFetch(
-        `${PLUGIN_RUNNER_BASE_URL}/bundles/${encodeURIComponent(plugin)}`,
-      );
-      if (bundleResponse.status === 404) {
-        return toolSuccess(`Plugin '${plugin}' not found.`);
-      }
-      const bundleText = await bundleResponse.text();
-      let manifest: unknown;
-      try {
-        manifest = JSON.parse(bundleText) as unknown;
-      } catch {
-        return toolSuccess(`Failed to parse plugin manifest for '${plugin}'.`);
-      }
-      if (isBundleManifest(manifest) && Array.isArray(manifest.permissions)) {
-        const permissions = manifest.permissions as string[];
-        if (permissions.length === 0) {
-          log.debug(`[stavrobot] run_plugin_tool: rejected '${plugin}/${tool}' — plugin is disabled`);
-          return toolSuccess(`Plugin '${plugin}' not found.`);
-        }
-        if (!permissions.includes("*") && !permissions.includes(tool)) {
-          const availableTools = Array.isArray(manifest.tools)
-            ? (manifest.tools as ToolManifest[]).filter(
-                (t) => typeof t.name === "string" && permissions.includes(t.name)
-              )
-            : [];
-          const availablePart =
-            availableTools.length > 0
-              ? ` Available tools: ${formatAvailableTools(availableTools)}`
-              : "";
-          const result = `Tool '${tool}' not found on plugin '${plugin}'.${availablePart}`;
-          log.debug(`[stavrobot] run_plugin_tool: rejected '${plugin}/${tool}' — tool not in permissions list`);
-          return toolSuccess(result);
-        }
+      const agentId = getCurrentAgentId();
+      const preparation = await preparePluginToolCall(pool, agentId, plugin, tool, "agent", isBatch);
+      if (preparation.kind !== "prepared") {
+        return preparation.kind === "invalid_request" ? toolError(preparation.text) : toolSuccess(preparation.text);
       }
 
-      const toolManifest = findToolManifest(manifest, tool);
-      if (isBatch && toolManifest?.async === true) {
-        return toolError(`Error: tool "${tool}" (plugin "${plugin}") is asynchronous and cannot be run in a batch. Run it once per call with a single parameters object.`);
-      }
-
-      // MCP tool manifests are built by plugin-runner from the server's tool list and carry no "approval" field. The bundle type is checked as well, so that a later change letting a server's fields through cannot gate MCP tools by accident.
-      const approvalField = isBundleManifest(manifest) && manifest.type === "mcp" ? undefined : toolManifest?.approval;
-      let approvalCheck: Omit<ApprovalCheck, "parameters"> | undefined;
-      if (approvalField !== undefined) {
-        approvalCheck = {
-          plugin,
-          tool,
-          approval: approvalField,
-          declaredParameters: toolManifest?.parameters === undefined ? [] : Object.keys(toolManifest.parameters),
-          declaresFileParameter: declaresFileParameter(toolManifest),
-        };
-      }
-
+      const prepared = preparation.call;
       if (!isBatch) {
-        if (approvalCheck !== undefined) {
-          const decision = await checkApproval({ ...approvalCheck, parameters: parsedParameters });
-          if (decision.outcome === "error") {
-            return toolError(decision.text);
-          }
-          if (decision.outcome !== "run") {
-            return toolSuccess(decision.text);
-          }
-        }
-        const { result, filesWritten } = await runPluginToolOnce(plugin, tool, manifest, parsedParameters);
-        let output = result;
-        if (filesWritten.length > 0) {
-          output += await formatOutputFiles(filesWritten);
-        }
-        return toolSuccess(output);
+        const result = await runPreparedPluginTool(prepared, parsedParameters);
+        return result.kind === "error" ? toolError(result.text) : toolSuccess(result.text);
       }
 
       log.debug(`[stavrobot] run_plugin_tool: running batch of ${parsedParameters.length} call(s) for '${plugin}/${tool}'`);
@@ -686,32 +799,16 @@ export function createRunPluginToolTool(): AgentTool {
         if (typeof itemParameters !== "object" || itemParameters === null || Array.isArray(itemParameters)) {
           callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\nBatch item ${index + 1} is not a JSON object.\n\`\`\``;
         } else {
-          // Each item is checked on its own, so one approved or waiting item neither runs nor blocks the others.
-          let approvalText: string | undefined;
-          let approvalError: string | undefined;
-          if (approvalCheck !== undefined) {
-            const decision = await checkApproval({ ...approvalCheck, parameters: itemParameters });
-            if (decision.outcome === "error") {
-              approvalError = decision.text;
-            } else if (decision.outcome !== "run") {
-              approvalText = decision.text;
+          try {
+            const result = await runPreparedPluginTool(prepared, itemParameters);
+            if (result.kind === "error") {
+              callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\n${result.text}\n\`\`\``;
+            } else {
+              callResult = result.text;
             }
-          }
-          if (approvalText !== undefined) {
-            callResult = approvalText;
-          } else if (approvalError !== undefined) {
-            callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\n${approvalError}\n\`\`\``;
-          } else {
-            try {
-              const { result, filesWritten } = await runPluginToolOnce(plugin, tool, manifest, itemParameters);
-              callResult = result;
-              if (filesWritten.length > 0) {
-                callResult += await formatOutputFiles(filesWritten);
-              }
-            } catch (error) {
-              const message = error instanceof Error ? error.message : String(error);
-              callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\n${message}\n\`\`\``;
-            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            callResult = `The run of tool "${tool}" (plugin "${plugin}") failed:\n\`\`\`\n${message}\n\`\`\``;
           }
         }
         sections.push(`Call ${index + 1}:\n${callResult}`);
