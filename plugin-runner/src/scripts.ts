@@ -1,8 +1,9 @@
 import fs from "fs";
 import path from "path";
 import http from "http";
-import { execFileSync, spawn, spawnSync } from "child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import { randomUUID } from "crypto";
+import { promisify } from "util";
 
 import { MAX_UNIX_USERNAME_LENGTH, ensureUnixUser, removeUnixUser, getUnixUserIds, findUnixUserIds } from "./unix-user.js";
 import { APP_BASE_URL, buildScriptEnv, prepareCacheDirectories, removeIfSymlink } from "./script-runner.js";
@@ -15,6 +16,10 @@ export const MAX_SCRIPT_NAME_LENGTH = MAX_UNIX_USERNAME_LENGTH - SCRIPT_USER_PRE
 const MIN_TIMEOUT_SECONDS = 1;
 const MAX_TIMEOUT_SECONDS = 300;
 export const MAX_OUTPUT_BYTES = 1024 * 1024;
+const SYNTAX_CHECK_TIMEOUT_MS = 5_000;
+const PYTHON_CHECK_INTERPRETER = "/usr/local/bin/python3.14-check";
+const PYTHON_SYNTAX_CHECK_SCRIPT =
+  "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')";
 
 const runningScriptNames = new Set<string>();
 
@@ -215,7 +220,7 @@ export async function handleWriteScript(
   }
   const content = body["content"];
 
-  const { gid } = ensureScriptTree(scriptName, false);
+  const { uid, gid } = ensureScriptTree(scriptName, false);
   const tempEntrypointPath = path.join(scriptPath(scriptName), `.entrypoint-${randomUUID()}`);
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW;
   try {
@@ -233,8 +238,133 @@ export async function handleWriteScript(
     throw error;
   }
 
+  const cacheDir = scriptCacheDirPath(scriptName);
+  const env = buildScriptEnv(path.join(cacheDir, "uv"), path.join(cacheDir, "home"));
+  // The script directory is root-owned and not writable by the script user,
+  // so checkers cannot load files from a writable working directory.
+  const syntaxError = await checkScriptSyntax(scriptPath(scriptName, "entrypoint"), content, {
+    uid,
+    gid,
+    cwd: scriptPath(scriptName),
+    env,
+  });
+
   console.log(`[stavrobot-plugin-runner] Wrote script "${scriptName}" (${Buffer.byteLength(content)} bytes)`);
-  sendJson(response, 200, { message: `Script '${scriptName}' written successfully.` });
+  if (syntaxError !== null) {
+    console.warn(`[stavrobot-plugin-runner] Script "${scriptName}" has a syntax error: ${syntaxError}`);
+  }
+  const responseBody: Record<string, unknown> = { message: `Script '${scriptName}' written successfully.` };
+  if (syntaxError !== null) {
+    responseBody.syntaxError = syntaxError;
+  }
+  sendJson(response, 200, responseBody);
+}
+
+export function syntaxCheckerForContent(content: string): "python" | "node" | "bash" | "sh" | null {
+  const newlineIndex = content.indexOf("\n");
+  const firstLine = (newlineIndex === -1 ? content : content.slice(0, newlineIndex)).replace(/\r$/, "");
+  if (!firstLine.startsWith("#!")) {
+    return null;
+  }
+  const tokens = firstLine.slice(2).trim().split(/\s+/).filter((token) => token.length > 0);
+  let interpreterIndex = 0;
+  if (tokens.length > 0 && path.basename(tokens[0]) === "env") {
+    interpreterIndex = 1;
+    while (interpreterIndex < tokens.length && tokens[interpreterIndex].startsWith("-")) {
+      interpreterIndex++;
+    }
+  }
+  const interpreter = interpreterIndex < tokens.length ? path.basename(tokens[interpreterIndex]) : "";
+  if (/^python[\d.]*$/.test(interpreter) || (interpreter === "uv" && tokens[interpreterIndex + 1] === "run")) {
+    return "python";
+  }
+  if (interpreter === "node") {
+    return "node";
+  }
+  if (interpreter === "bash") {
+    return "bash";
+  }
+  if (interpreter === "sh") {
+    return "sh";
+  }
+  return null;
+}
+
+const execFileAsync = promisify(execFile);
+
+interface SyntaxCheckOptions {
+  uid: number;
+  gid: number;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  pythonInterpreter?: string;
+}
+
+type SyntaxCommandResult = { stdout: string } | { error: string };
+
+async function runSyntaxCommand(
+  label: string,
+  command: string,
+  args: string[],
+  options: SyntaxCheckOptions,
+): Promise<SyntaxCommandResult> {
+  const timeoutMs = options.timeoutMs ?? SYNTAX_CHECK_TIMEOUT_MS;
+  try {
+    const { stdout } = await execFileAsync(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      uid: options.uid,
+      gid: options.gid,
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+    });
+    return { stdout };
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { killed?: boolean; stdout?: string; stderr?: string };
+    if (failure.killed === true) {
+      return { error: `${label} timed out after ${timeoutMs / 1000} seconds.` };
+    }
+    const output = [failure.stderr, failure.stdout]
+      .map((stream) => (stream ?? "").trim())
+      .filter((stream) => stream.length > 0)
+      .join("\n");
+    return { error: output.length > 0 ? output : `${label} failed: ${failure.message}` };
+  }
+}
+
+function failureMessage(result: SyntaxCommandResult): string | null {
+  return "error" in result ? result.error : null;
+}
+
+export async function checkScriptSyntax(
+  entrypointPath: string,
+  content: string,
+  options: SyntaxCheckOptions,
+): Promise<string | null> {
+  switch (syntaxCheckerForContent(content)) {
+    case null:
+      return null;
+    case "python": {
+      // -I -S isolate the interpreter from user environment, site hooks and
+      // writable paths; -B keeps bytecode out of the root-owned directory.
+      const pythonInterpreter = options.pythonInterpreter ?? PYTHON_CHECK_INTERPRETER;
+      return failureMessage(
+        await runSyntaxCommand(
+          "Python syntax check",
+          pythonInterpreter,
+          ["-I", "-S", "-B", "-c", PYTHON_SYNTAX_CHECK_SCRIPT, entrypointPath],
+          options,
+        ),
+      );
+    }
+    case "node":
+      return failureMessage(await runSyntaxCommand("Node syntax check", process.execPath, ["--check", entrypointPath], options));
+    case "bash":
+      return failureMessage(await runSyntaxCommand("Bash syntax check", "/bin/bash", ["-n", entrypointPath], options));
+    case "sh":
+      return failureMessage(await runSyntaxCommand("Shell syntax check", "/bin/sh", ["-n", entrypointPath], options));
+  }
 }
 
 export interface ScriptRunResult {

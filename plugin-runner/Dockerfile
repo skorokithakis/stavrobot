@@ -11,6 +11,7 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client curl build-essential python3 python3-venv ca-certificates && rm -rf /var/lib/apt/lists/*
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 RUN uv python install 3.14
+RUN ln -s "$(uv python find 3.14)" /usr/local/bin/python3.14-check
 # The standalone Python from python-build-standalone has OpenSSL compiled to look for
 # CA certs at /etc/ssl/cert.pem, which doesn't exist on Debian. Symlink to the actual bundle.
 RUN ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem

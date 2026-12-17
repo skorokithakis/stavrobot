@@ -671,7 +671,7 @@ to 5 minutes).
 A scheduled script that exits successfully with empty stdout is silent. If it prints
 output, that output is delivered to the agent as a message, and a non-zero exit or
 timeout is reported to the agent as a failure. You can also ask the bot to run a script
-immediately, or to list and delete scripts.
+immediately, or to edit, list and delete scripts.
 
 A script can also call plugin tools through the app, with the same permissions and
 approval checks as the agent whose run it belongs to. Each run gets a token that works

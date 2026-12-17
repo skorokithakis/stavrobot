@@ -1176,8 +1176,19 @@ All use the same Basic Auth check as the rest of `plugin-runner`:
 - `POST /scripts/write` takes `{ name, content }` and creates or replaces the
   script. The first write creates the Unix user, script directory, data directory
   and cache directories. The new entrypoint is written to a root-owned temporary
-  file (0550, root:script group) and renamed into place. It returns `200` with
-  `{ message }`; an invalid name or body is `400`.
+  file (0550, root:script group) and renamed into place. It then runs a
+  compile-only syntax check chosen by the shebang's interpreter basename (after
+  `env` and its flags; `uv run` selects Python), as the script's Unix user, in
+  the root-owned script directory and with a 5-second timeout: for Python, the
+  image-symlinked `/usr/local/bin/python3.14-check` (pointing at the uv-installed
+  Python 3.14) is invoked directly with `-I -S -B` and a `compile()` snippet (so
+  no `__pycache__`, user site hooks or writable paths are loaded); `node --check`
+  for `node`, `bash -n` for `bash`, and `sh -n` for `sh`; other interpreters are
+  not checked.
+  The check is warn-only: the script is always saved and a failed check is
+  still `200`, with the trimmed checker output in a `syntaxError` field. It
+  returns `200` with `{ message }`, plus `syntaxError` when the check failed;
+  an invalid name or body is `400`.
 - `POST /scripts/run` takes `{ name, timeoutSeconds, token? }` and waits for the
   run. `timeoutSeconds` must be a finite number from 1 to 300 (inclusive);
   anything else is `400`. A missing script is `404`, and a script that already
@@ -1227,6 +1238,16 @@ The main agent manages scripts with the `manage_scripts` tool; subagents never g
 it, even if `allowed_tools` lists it. The actions are:
 - `write` calls plugin-runner `POST /scripts/write` with `{ name, content }`;
   plugin-runner validates the `[a-z0-9-]{1,25}` name rule and rejects a bad name.
+  If the response contains `syntaxError`, it is appended to the success message
+  as a warning; the file is still saved.
+- `edit` reads the script with `POST /scripts/read`, applies `edits` (an array
+  of `{ old_text, new_text }`) in order to the content, and writes the result
+  with `POST /scripts/write`. Each `old_text` must be non-empty and match
+  literally exactly once against the text after earlier edits. A failing edit
+  returns an error naming the edit index and the match count (zero or multiple),
+  and nothing is written. Success returns `"Script '<name>' edited: <N>
+  replacements."`, with any `syntaxError` from the write response appended as a
+  warning.
 - `read` calls plugin-runner `POST /scripts/read` with `{ name }` and returns the
   script's content.
 - `run` calls the shared `runScriptForAgent(agentId, scriptName, { timeoutSeconds? })`

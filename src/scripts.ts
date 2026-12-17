@@ -267,7 +267,7 @@ export async function listScriptNames(): Promise<string[]> {
 async function postScriptAction(
   endpoint: string,
   body: Record<string, unknown>,
-  fallbackMessage: string,
+  successMessage: string,
 ): Promise<AgentToolResult<{ message: string }>> {
   const response = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}${endpoint}`, {
     method: "POST",
@@ -279,9 +279,78 @@ async function postScriptAction(
     return toolError(`Error: ${formatRunnerError(response.status, responseText)}`);
   }
   const parsed = parseJsonObject(responseText);
-  const message = parsed !== null && typeof parsed["message"] === "string" ? parsed["message"] : fallbackMessage;
-  log.info(`[stavrobot] ${message}`);
+  const syntaxError = parsed !== null && typeof parsed["syntaxError"] === "string" ? parsed["syntaxError"].trim() : "";
+  const message = syntaxError === ""
+    ? successMessage
+    : `${successMessage}\n\nWarning: the script was saved, but the syntax check failed:\n${syntaxError}`;
+  if (syntaxError === "") {
+    log.info(`[stavrobot] ${successMessage}`);
+  } else {
+    log.warn(`[stavrobot] ${message}`);
+  }
   return toolSuccess(message);
+}
+
+async function readScriptContent(name: string): Promise<{ content: string } | { error: string }> {
+  const response = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/scripts/read`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  const responseText = await response.text();
+  if (response.status !== 200) {
+    return { error: formatRunnerError(response.status, responseText) };
+  }
+  const parsed = parseJsonObject(responseText);
+  if (parsed === null || typeof parsed["content"] !== "string") {
+    throw new Error("plugin-runner returned an unexpected script read response.");
+  }
+  return { content: parsed["content"] };
+}
+
+export interface ScriptEdit {
+  old_text: string;
+  new_text: string;
+}
+
+function parseScriptEdits(value: unknown): ScriptEdit[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const edits: ScriptEdit[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null) {
+      return null;
+    }
+    const record = entry as Record<string, unknown>;
+    if (typeof record["old_text"] !== "string" || typeof record["new_text"] !== "string") {
+      return null;
+    }
+    edits.push({ old_text: record["old_text"], new_text: record["new_text"] });
+  }
+  return edits;
+}
+
+export function applyScriptEdits(content: string, edits: ScriptEdit[]): { content: string } | { error: string } {
+  if (edits.length === 0) {
+    return { error: "edits must not be empty." };
+  }
+  let updated = content;
+  for (const [index, edit] of edits.entries()) {
+    if (edit.old_text.length === 0) {
+      return { error: `Edit at index ${index}: old_text must not be empty.` };
+    }
+    const first = updated.indexOf(edit.old_text);
+    if (first === -1) {
+      return { error: `Edit at index ${index}: old_text matched zero times; it must occur exactly once.` };
+    }
+    if (updated.indexOf(edit.old_text, first + 1) !== -1) {
+      return { error: `Edit at index ${index}: old_text matched multiple times; it must occur exactly once.` };
+    }
+    // Concatenation replaces literally, unlike String.replace which expands $ patterns.
+    updated = updated.slice(0, first) + edit.new_text + updated.slice(first + edit.old_text.length);
+  }
+  return { content: updated };
 }
 
 function formatScriptRunResult(
@@ -299,12 +368,13 @@ function formatScriptRunResult(
   return `${status}\nstdout:\n\`\`\`\n${result.stdout}\n\`\`\`\nstderr:\n\`\`\`\n${result.stderr}\n\`\`\``;
 }
 
-const MANAGE_SCRIPTS_HELP_TEXT = `manage_scripts: write, read, run, list, delete, help.
+const MANAGE_SCRIPTS_HELP_TEXT = `manage_scripts: write, edit, read, run, list, delete, help.
 - write: name (lowercase letters, digits, hyphens, max 25), content (full file including shebang).
+- edit: name, edits ([{"old_text", "new_text"}, ...]). Applies literal replacements in order; each old_text must be non-empty and occur exactly once. Returns "Script 'x' edited: N replacements."
 - read: name. Returns the script's content.
 - run: name, timeout_seconds? (1-300, default 30). Empty stdout means a cron run of this script would not notify the agent; non-zero exit is reported as a failure.
 - list: names. delete: name and data. help: this help.
-Rules: one executable file; the shebang selects the runtime; the working directory is a persistent data directory for state. Scripts take no parameters and no secrets. stdout is the message to the agent. Print nothing when there is nothing to report. Each stream caps at 1 MB; over it stops the run with no exit code and a stderr limit line.
+Rules: one executable file; the shebang selects the runtime; the working directory is a persistent data directory for state. Scripts take no parameters and no secrets. stdout is the message to the agent. Print nothing when there is nothing to report. Each stream caps at 1 MB; over it stops the run with no exit code and a stderr limit line. write and edit run a syntax check; a failure is returned as a warning and the file is still saved.
 Plugin tools: POST \${STAVROBOT_API_URL}/api/scripts/tool-call with "Authorization: Bearer \${STAVROBOT_TOKEN}" and JSON {"plugin","tool","parameters"}. 200 {"output"}; otherwise {"error"} (pending approval is HTTP 409, retry later). Async/MCP and file-parameter tools are refused; output files are not delivered. Never print or log the token.
 Example:
 \`\`\`python
@@ -324,18 +394,26 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
     name: "manage_scripts",
     label: "Manage scripts",
     description:
-      "Write, read, run, list, or delete standalone scripts. Scripts are single executable files for recurring checks and other work that should not wake the agent unless there is something to report. Use the 'help' action for the authoring guide.",
+      "Write, edit, read, run, list, or delete standalone scripts. Scripts are single executable files for recurring checks and other work that should not wake the agent unless there is something to report. Use the 'help' action for the authoring guide.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("write"),
+        Type.Literal("edit"),
         Type.Literal("read"),
         Type.Literal("run"),
         Type.Literal("list"),
         Type.Literal("delete"),
         Type.Literal("help"),
-      ], { description: "Action to perform: write, read, run, list, delete, or help." }),
-      name: Type.Optional(Type.String({ description: "The script name. Required for write, read, run, and delete." })),
+      ], { description: "Action to perform: write, edit, read, run, list, delete, or help." }),
+      name: Type.Optional(Type.String({ description: "The script name. Required for write, edit, read, run, and delete." })),
       content: Type.Optional(Type.String({ description: "The executable file contents, including the shebang. Required for write." })),
+      edits: Type.Optional(Type.Array(
+        Type.Object({
+          old_text: Type.String({ description: "Exact literal text to replace; must occur exactly once after earlier edits." }),
+          new_text: Type.String({ description: "Replacement text." }),
+        }),
+        { description: "Literal replacements applied in order. Required for edit." },
+      )),
       timeout_seconds: Type.Optional(Type.Number({ description: "Maximum run time in seconds, from 1 to 300. Optional for run; defaults to 30." })),
     }),
     execute: async (
@@ -346,6 +424,7 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
         action: string;
         name?: string;
         content?: string;
+        edits?: unknown;
         timeout_seconds?: number;
       };
 
@@ -354,7 +433,7 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
         return toolSuccess(MANAGE_SCRIPTS_HELP_TEXT);
       }
       if (
-        (action === "write" || action === "read" || action === "run" || action === "delete") &&
+        (action === "write" || action === "edit" || action === "read" || action === "run" || action === "delete") &&
         (raw.name === undefined || raw.name.trim() === "")
       ) {
         return toolError(`Error: name is required for ${action}.`);
@@ -362,21 +441,12 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
 
       if (action === "read") {
         const name = raw.name ?? "";
-        const response = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/scripts/read`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name }),
-        });
-        const responseText = await response.text();
-        if (response.status !== 200) {
-          return toolError(`Error: ${formatRunnerError(response.status, responseText)}`);
-        }
-        const parsed = parseJsonObject(responseText);
-        if (parsed === null || typeof parsed["content"] !== "string") {
-          throw new Error("plugin-runner returned an unexpected script read response.");
+        const readResult = await readScriptContent(name);
+        if ("error" in readResult) {
+          return toolError(`Error: ${readResult.error}`);
         }
         log.info(`[stavrobot] Read script '${name}'`);
-        return toolSuccess(parsed["content"]);
+        return toolSuccess(readResult.content);
       }
 
       if (action === "write") {
@@ -384,7 +454,25 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
           return toolError("Error: content is required for write.");
         }
         const name = raw.name ?? "";
-        return postScriptAction("/scripts/write", { name, content: raw.content }, `Script '${name}' written.`);
+        return postScriptAction("/scripts/write", { name, content: raw.content }, `Script '${name}' written successfully.`);
+      }
+
+      if (action === "edit") {
+        const edits = parseScriptEdits(raw.edits);
+        if (edits === null || edits.length === 0) {
+          return toolError("Error: edits is required for edit and must be a non-empty array of { old_text, new_text } strings.");
+        }
+        const name = raw.name ?? "";
+        const readResult = await readScriptContent(name);
+        if ("error" in readResult) {
+          return toolError(`Error: ${readResult.error}`);
+        }
+        const outcome = applyScriptEdits(readResult.content, edits);
+        if ("error" in outcome) {
+          return toolError(`Error: ${outcome.error}`);
+        }
+        const message = `Script '${name}' edited: ${edits.length} replacements.`;
+        return postScriptAction("/scripts/write", { name, content: outcome.content }, message);
       }
 
       if (action === "run") {
@@ -413,10 +501,10 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
             `Error: Script '${name}' is referenced by cron entries ${referencingEntryIds.join(", ")}. Update or delete those cron entries first.`,
           );
         }
-        return postScriptAction("/scripts/delete", { name }, `Script '${name}' deleted.`);
+        return postScriptAction("/scripts/delete", { name }, `Script '${name}' deleted successfully.`);
       }
 
-      return toolError(`Error: unknown action '${action}'. Valid actions: write, read, run, list, delete, help.`);
+      return toolError(`Error: unknown action '${action}'. Valid actions: write, edit, read, run, list, delete, help.`);
     },
   };
 }

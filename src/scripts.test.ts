@@ -46,6 +46,7 @@ vi.mock("fs/promises", () => ({
 
 import { listPendingApprovalRequests, registerApprovalNotifier } from "./approvals.js";
 import {
+  applyScriptEdits,
   createManageScriptsTool,
   findRunForToken,
   handleScriptToolCallRequest,
@@ -273,9 +274,70 @@ describe("manage_scripts", () => {
     expect(internalFetchMock).not.toHaveBeenCalled();
   });
 
+  it("edits a script by reading, applying literal edits, and writing", async () => {
+    const content = "#!/bin/sh\necho old\n";
+    mockFetchResponse(200, JSON.stringify({ content }));
+    mockFetchResponse(200, JSON.stringify({ message: "Script 'check' written successfully." }));
+
+    const result = await tool.execute("call-1", {
+      action: "edit",
+      name: "check",
+      edits: [{ old_text: "old", new_text: "new" }],
+    });
+
+    expect(asText(result)).toBe("Script 'check' edited: 1 replacements.");
+    expect(internalFetchMock).toHaveBeenNthCalledWith(1, "http://plugin-runner:3003/scripts/read", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "check" }),
+    });
+    expect(internalFetchMock).toHaveBeenNthCalledWith(2, "http://plugin-runner:3003/scripts/write", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "check", content: "#!/bin/sh\necho new\n" }),
+    });
+  });
+
+  it("does not write anything when an edit fails", async () => {
+    mockFetchResponse(200, JSON.stringify({ content: "one two two" }));
+
+    const result = await tool.execute("call-1", {
+      action: "edit",
+      name: "check",
+      edits: [{ old_text: "one", new_text: "1" }, { old_text: "two", new_text: "2" }],
+    });
+
+    expect(asText(result)).toContain("Edit at index 1");
+    expect(asText(result)).toContain("multiple times");
+    expect(internalFetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("appends a syntax warning to write and edit success messages", async () => {
+    const syntaxError = "SyntaxError: invalid syntax";
+    mockFetchResponse(200, JSON.stringify({ message: "Script 'check' written successfully.", syntaxError }));
+
+    const written = await tool.execute("call-1", { action: "write", name: "check", content: "#!/bin/sh\n" });
+    expect(asText(written)).toContain("Script 'check' written successfully.");
+    expect(asText(written)).toContain("Warning");
+    expect(asText(written)).toContain(syntaxError);
+
+    mockFetchResponse(200, JSON.stringify({ content: "old" }));
+    mockFetchResponse(200, JSON.stringify({ message: "Script 'check' written successfully.", syntaxError }));
+
+    const edited = await tool.execute("call-2", {
+      action: "edit",
+      name: "check",
+      edits: [{ old_text: "old", new_text: "new" }],
+    });
+    expect(asText(edited)).toContain("Script 'check' edited: 1 replacements.");
+    expect(asText(edited)).toContain("Warning");
+    expect(asText(edited)).toContain(syntaxError);
+  });
+
   it("includes the required authoring guidance in help", async () => {
     const help = asText(await tool.execute("call-1", { action: "help" }));
 
+    expect(help).toContain("edit: name, edits");
     expect(help).toContain("read: name. Returns the script's content.");
     expect(help).toContain("#!/usr/bin/env -S uv run --script");
     expect(help).toContain("# /// script");
@@ -292,6 +354,42 @@ describe("manage_scripts", () => {
     expect(help).toContain("/api/scripts/tool-call");
     expect(help).toContain("pending");
     expect(help).toContain("HTTP 409");
+  });
+});
+
+describe("applyScriptEdits", () => {
+  it("applies edits in order against earlier results and treats replacement text literally", () => {
+    const outcome = applyScriptEdits("alpha beta\n", [
+      { old_text: "alpha", new_text: "beta" },
+      { old_text: "beta beta", new_text: "$& $1" },
+    ]);
+
+    expect(outcome).toEqual({ content: "$& $1\n" });
+  });
+
+  it("names the zero-match edit index", () => {
+    const outcome = applyScriptEdits("alpha", [
+      { old_text: "alpha", new_text: "beta" },
+      { old_text: "missing", new_text: "x" },
+    ]);
+
+    expect(outcome).toEqual({ error: "Edit at index 1: old_text matched zero times; it must occur exactly once." });
+  });
+
+  it("names the multiple-match edit index", () => {
+    const outcome = applyScriptEdits("a a", [{ old_text: "a", new_text: "b" }]);
+
+    expect(outcome).toEqual({ error: "Edit at index 0: old_text matched multiple times; it must occur exactly once." });
+  });
+
+  it("detects overlapping multiple matches", () => {
+    const outcome = applyScriptEdits("aaa", [{ old_text: "aa", new_text: "b" }]);
+
+    expect(outcome).toEqual({ error: "Edit at index 0: old_text matched multiple times; it must occur exactly once." });
+  });
+
+  it("rejects an empty edits array", () => {
+    expect(applyScriptEdits("alpha", [])).toEqual({ error: "edits must not be empty." });
   });
 });
 
