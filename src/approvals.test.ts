@@ -80,6 +80,7 @@ const runUrl = "http://plugin-runner:3003/bundles/myplugin/tools/shell/run";
 function scopedCheck(approvals: typeof import("./approvals.js"), parameters: unknown): ReturnType<typeof approvals.checkApproval> {
   return approvals.checkApproval({
     agentId: 7,
+    origin: { kind: "agent" },
     plugin: "myplugin",
     tool: "shell",
     approval: { parameter: "command" },
@@ -238,8 +239,8 @@ describe("grants", () => {
     expect(await approvals.approve(request.id, duration)).toMatchObject({ approved: true, grant: { plugin: "myplugin", tool: "shell", scope: "ls", duration, parameters: null } });
 
     expect(await scopedCheck(approvals, { command: "ls", note: "anything" })).toEqual({ outcome: "run" });
-    expect(await approvals.checkApproval({ agentId: 7, plugin: "myplugin", tool: "other", approval: { parameter: "command" }, declaredParameters: ["command"], parameters: { command: "ls" } })).toMatchObject({ outcome: "wait" });
-    expect(await approvals.checkApproval({ agentId: 7, plugin: "other", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["command"], parameters: { command: "ls" } })).toMatchObject({ outcome: "wait" });
+    expect(await approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "myplugin", tool: "other", approval: { parameter: "command" }, declaredParameters: ["command"], parameters: { command: "ls" } })).toMatchObject({ outcome: "wait" });
+    expect(await approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "other", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["command"], parameters: { command: "ls" } })).toMatchObject({ outcome: "wait" });
     expect(await scopedCheck(approvals, { command: "ls -la" })).toMatchObject({ outcome: "wait" });
 
     vi.setSystemTime(new Date(Date.now() + stillValid));
@@ -320,7 +321,7 @@ describe("grants", () => {
     approvals.registerApprovalNotifier(async (): Promise<"signal"> => "signal");
     fs.writeFileSync(approvalsPath, JSON.stringify({ grants: [{ id: "a".repeat(32), plugin: "myplugin", tool: "shell", duration: "always", expiresAt: null, parameters: null, ...grant }] }));
 
-    expect(await approvals.checkApproval({ agentId: 7, plugin: "myplugin", tool: "shell", approval, declaredParameters: Object.keys(parameters), declaresFileParameter: false, parameters })).toMatchObject({
+    expect(await approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "myplugin", tool: "shell", approval, declaredParameters: Object.keys(parameters), declaresFileParameter: false, parameters })).toMatchObject({
       outcome: "wait",
       text: expect.stringContaining("the owner has been asked on Signal"),
     });
@@ -333,7 +334,7 @@ describe("grants", () => {
 
     // A whole-tool approval has no scope, so every call of the tool shares one request.
     const wholeTool = (parameters: unknown): ReturnType<typeof approvals.checkApproval> =>
-      approvals.checkApproval({ agentId: 7, plugin: "myplugin", tool: "shell", approval: {}, declaredParameters: ["command"], parameters });
+      approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "myplugin", tool: "shell", approval: {}, declaredParameters: ["command"], parameters });
     expect(await wholeTool({ command: "anything" })).toEqual({
       outcome: "wait",
       text: expect.stringContaining("- Do not call this tool again until you get the approval message."),
@@ -370,7 +371,7 @@ describe("grants", () => {
     const { approvals, pluginTools, plugins } = await loadFresh();
     fs.writeFileSync(approvalsPath, JSON.stringify({ grants: [MYPLUGIN_GRANT, OTHER_GRANT] }));
     await scopedCheck(approvals, { command: "pwd" });
-    await approvals.checkApproval({ agentId: 7, plugin: "other", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["command"], declaresFileParameter: false, parameters: { command: "pwd" } });
+    await approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "other", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["command"], declaresFileParameter: false, parameters: { command: "pwd" } });
     expect(approvals.listPendingApprovalRequests().map((request) => request.plugin)).toEqual(["myplugin", "other"]);
 
     mockFetch(answer);
@@ -482,9 +483,9 @@ describe("pending requests", () => {
     const { approvals } = await loadFresh();
     approvals.registerApprovalNotifier(async (): Promise<"email"> => "email");
     // The first call is made while the tool is approved per "host".
-    expect(await approvals.checkApproval({ agentId: 7, plugin: "myplugin", tool: "shell", approval: { parameter: "host" }, declaredParameters: ["host", "command"], declaresFileParameter: false, parameters: { host: "ls", command: "anything" } })).toMatchObject({ outcome: "wait" });
+    expect(await approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "myplugin", tool: "shell", approval: { parameter: "host" }, declaredParameters: ["host", "command"], declaresFileParameter: false, parameters: { host: "ls", command: "anything" } })).toMatchObject({ outcome: "wait" });
     // The manifest now names "command". The same scope value is a different scope.
-    expect(await approvals.checkApproval({ agentId: 7, plugin: "myplugin", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["host", "command"], declaresFileParameter: false, parameters: { host: "ls", command: "ls" } })).toMatchObject({ outcome: "wait", text: expect.stringContaining("the owner has been asked on email") });
+    expect(await approvals.checkApproval({ origin: { kind: "agent" }, agentId: 7, plugin: "myplugin", tool: "shell", approval: { parameter: "command" }, declaredParameters: ["host", "command"], declaresFileParameter: false, parameters: { host: "ls", command: "ls" } })).toMatchObject({ outcome: "wait", text: expect.stringContaining("the owner has been asked on email") });
     expect(approvals.listPendingApprovalRequests().map((request) => request.parameter)).toEqual(["host", "command"]);
   });
 
@@ -664,6 +665,34 @@ describe("approve", () => {
     }
     expect(listedRequests).toHaveLength(1);
     expect(Object.keys(listedBeforeApproval)).not.toContain("secret");
+  });
+
+  it("tells the agent not to repeat a call that a script made", async () => {
+    const { approvals, send } = await loadFresh();
+    await approvals.checkApproval({
+      agentId: 7,
+      origin: { kind: "script", scriptName: "check" },
+      plugin: "myplugin",
+      tool: "shell",
+      approval: { parameter: "command" },
+      declaredParameters: ["command"],
+      declaresFileParameter: false,
+      parameters: { command: "ls" },
+    });
+    const [request] = approvals.listPendingApprovalRequests();
+    expect(request.origin).toEqual({ kind: "script", scriptName: "check" });
+
+    expect(await approvals.approve(request.id, "hour")).toMatchObject({ approved: true });
+
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toBe(7);
+    const message = String(send.mock.calls[0][0]);
+    expect(message).toBe(
+      'The owner approved tool "shell" (plugin "myplugin"). This approval covers any call for command "ls", for 1 hour.\n' +
+      'The call was made by script "check". Do not make this call yourself: the script makes it on its next run. ' +
+      "If you were testing the script with manage_scripts run, you can run it again now.",
+    );
+    expect(message).not.toContain("Make the call again");
   });
 
   it.each([

@@ -1,3 +1,4 @@
+import { randomBytes } from "crypto";
 import fs from "fs";
 import path from "path";
 import pg from "pg";
@@ -104,6 +105,13 @@ export async function cleanupOldUploads(): Promise<void> {
   }
 }
 
+// The script cannot predict the random value, so it cannot print a line that
+// closes its output block and then look like the app's part of the message.
+function scriptOutputSection(content: string): string {
+  const delimiter = `=== script output ${randomBytes(8).toString("hex")} ===`;
+  return `Script output:\n${delimiter}\n${content}\n${delimiter}`;
+}
+
 function enqueueCronMessage(message: string, entry: ScheduledEntry): void {
   // enqueueMessage resolves only after the agent turn for that message has
   // finished, so it must not be awaited inside the script-run lock.
@@ -125,9 +133,10 @@ function enqueueScriptFailure(
   stderr: string,
   stdout: string,
 ): void {
+  const output = `stderr:\n${stderr}\nstdout:\n${stdout}`;
   const message =
     `[Cron entry ${entry.id} failed running script ${entry.script}] ${entry.note}\n` +
-    `Reason: ${reason}\nstderr:\n${stderr}\nstdout:\n${stdout}`;
+    `Reason: ${reason}\n${scriptOutputSection(output)}`;
   log.warn(`[stavrobot] Cron entry ${entry.id} script '${entry.script}' failed: ${reason}`);
   enqueueCronMessage(message, entry);
 }
@@ -176,7 +185,7 @@ function dispatchScriptResult(entry: ScheduledEntry, result: ScriptRunResult): v
     return;
   }
 
-  const message = `[Cron entry ${entry.id} ran script ${entry.script}] ${entry.note}\n\n${result.stdout}`;
+  const message = `[Cron entry ${entry.id} ran script ${entry.script}] ${entry.note}\n\n${scriptOutputSection(result.stdout)}`;
   log.info(`[stavrobot] Cron entry ${entry.id} script '${entry.script}' reported output to agent ${entry.agentId}`);
   enqueueCronMessage(message, entry);
 }

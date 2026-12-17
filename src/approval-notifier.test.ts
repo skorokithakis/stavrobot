@@ -74,7 +74,7 @@ const LINK = `https://robot.example/approvals#${SECRET}`;
 
 function notify(modules: FreshModules, config: Config, parameters: unknown = { host: "admin@203.0.113.10" }): Promise<ChannelName> {
   return modules.notifier.notifyOwnerOfApprovalRequest(
-    { id: "a".repeat(32), secret: SECRET, plugin: "myplugin", tool: "shell", parameter: "command", scope: "ls", parameters, agentId: 7, createdAt: 0 },
+    { id: "a".repeat(32), secret: SECRET, plugin: "myplugin", tool: "shell", parameter: "command", scope: "ls", parameters, agentId: 7, origin: { kind: "agent" }, createdAt: 0 },
     config,
     EMPTY_POOL,
   );

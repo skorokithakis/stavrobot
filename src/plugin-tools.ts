@@ -9,6 +9,7 @@ import { log } from "./log.js";
 import { internalFetch } from "./internal-fetch.js";
 import { toolError, toolSuccess } from "./tool-result.js";
 import { checkApproval, deletePluginApprovals } from "./approvals.js";
+import type { ApprovalOrigin } from "./approvals.js";
 import { loadAgent } from "./database.js";
 import { buildPluginAccessMap } from "./agent/plugins.js";
 
@@ -133,7 +134,7 @@ export interface PreparedPluginToolCall {
   agentId: number;
   plugin: string;
   tool: string;
-  caller: "agent" | "script";
+  origin: ApprovalOrigin;
   manifest: unknown;
   approval: {
     field: unknown;
@@ -553,11 +554,11 @@ async function runPluginToolOnce(
   tool: string,
   manifest: unknown,
   parameters: unknown,
-  caller: "agent" | "script",
+  origin: ApprovalOrigin,
 ): Promise<PluginToolCallResult> {
   // Script callers never reach here with a tool that declares a file
   // parameter, so their parameters are sent as provided.
-  const resolvedParameters = caller === "agent"
+  const resolvedParameters = origin.kind === "agent"
     ? await resolveFileParameters(plugin, tool, manifest, parameters)
     : parameters;
 
@@ -578,7 +579,7 @@ async function runPluginToolOnce(
 
   // Output files belong to the agent's run_plugin_tool. A script caller only
   // receives the text output, and nothing from the run is left on disk for it.
-  if (caller === "agent" && !parsedResponse.failed && typeof parsedResponse.parsed === "object" && parsedResponse.parsed !== null) {
+  if (origin.kind === "agent" && !parsedResponse.failed && typeof parsedResponse.parsed === "object" && parsedResponse.parsed !== null) {
     const files = (parsedResponse.parsed as Record<string, unknown>)["files"];
     const validFiles = Array.isArray(files)
       ? files.filter(
@@ -624,7 +625,7 @@ export async function preparePluginToolCall(
   agentId: number,
   plugin: string,
   tool: string,
-  caller: "agent" | "script",
+  origin: ApprovalOrigin,
   forBatch = false,
 ): Promise<PluginToolPrepareResult> {
   if (!isValidPluginName(plugin)) {
@@ -692,7 +693,7 @@ export async function preparePluginToolCall(
     };
   }
   const declaresFile = declaresFileParameter(toolManifest);
-  if (caller === "script") {
+  if (origin.kind === "script") {
     if (toolManifest?.async === true || (isBundleManifest(manifest) && manifest.type === "mcp")) {
       return {
         kind: "refusal",
@@ -715,7 +716,7 @@ export async function preparePluginToolCall(
       agentId,
       plugin,
       tool,
-      caller,
+      origin,
       manifest,
       approval: approvalField === undefined
         ? undefined
@@ -737,6 +738,7 @@ export async function runPreparedPluginTool(
   if (call.approval !== undefined) {
     const decision = await checkApproval({
       agentId: call.agentId,
+      origin: call.origin,
       plugin: call.plugin,
       tool: call.tool,
       approval: call.approval.field,
@@ -752,7 +754,7 @@ export async function runPreparedPluginTool(
     }
   }
 
-  return runPluginToolOnce(call.plugin, call.tool, call.manifest, parameters, call.caller);
+  return runPluginToolOnce(call.plugin, call.tool, call.manifest, parameters, call.origin);
 }
 
 export function createRunPluginToolTool(pool: pg.Pool, getCurrentAgentId: () => number): AgentTool {
@@ -778,7 +780,7 @@ export function createRunPluginToolTool(pool: pg.Pool, getCurrentAgentId: () => 
       }
 
       const agentId = getCurrentAgentId();
-      const preparation = await preparePluginToolCall(pool, agentId, plugin, tool, "agent", isBatch);
+      const preparation = await preparePluginToolCall(pool, agentId, plugin, tool, { kind: "agent" }, isBatch);
       if (preparation.kind !== "prepared") {
         return preparation.kind === "invalid_request" ? toolError(preparation.text) : toolSuccess(preparation.text);
       }

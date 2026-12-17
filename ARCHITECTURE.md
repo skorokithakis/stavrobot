@@ -807,7 +807,11 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   check lives in the app because the app holds the only path to plugin-runner and is
   the only part that can message the owner. Plugin-runner and the plugin script know
   nothing about approvals, so a plugin script needs no change. In a batch call, every
-  item is checked on its own.
+  item is checked on its own. `checkApproval` takes a required `origin`: the agent
+  (`{ kind: "agent" }`) or a script (`{ kind: "script", scriptName }`), so a script's
+  call is recorded as such and can be answered differently. The pending request keeps
+  the origin of the call that created it; if the agent and a script ask for the same
+  plugin, tool and scope, the first origin wins.
 - **Not gated.** The tools of an MCP plugin are never gated, whatever their manifest
   holds.
 - **Grants file.** A grant is the record that the owner approved a call. Grants are
@@ -910,12 +914,15 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   that matches no request approves nothing.
 - **Approval message.** Both functions write the grant, remove the pending request and
   queue a message for the agent that made the call, with the source `"approval"`. The
-  message names the tool and what the approval covers, and asks the agent to make the
-  call again with exactly the same parameters. It says nothing about how the owner
-  approved, so the secret never reaches the agent. The message goes through the queue
-  like any other message, so it starts a new turn for that agent once the queue is
-  free. Neither function waits for that turn, and a grant stays in place when its
-  message cannot be delivered; the failure is logged.
+  message names the tool and what the approval covers, and says nothing about how the
+  owner approved, so the secret never reaches the agent. For an agent's call it asks
+  the agent to make the call again with exactly the same parameters and then continue
+  the waiting task. For a script's call it names the script, tells the agent not to
+  make the call itself because the script makes it on its next run, and says the agent
+  can run the script again if it was testing it with `manage_scripts run`. The message
+  goes through the queue like any other message, so it starts a new turn for that agent
+  once the queue is free. Neither function waits for that turn, and a grant stays in
+  place when its message cannot be delivered; the failure is logged.
 - **Notification channel.** `notifyOwnerOfApprovalRequest` (`src/approval-notifier.ts`)
   sends the request to the owner on one channel, chosen by `chooseOwnerChannel`
   (`src/owner-channel.ts`). It uses the channel the owner last sent a direct message
@@ -1163,6 +1170,9 @@ cache are separate from plugin storage and from the plugin cache volume.
 All use the same Basic Auth check as the rest of `plugin-runner`:
 - `GET /scripts` returns `{ scripts: [name, ...] }`, sorted, listing directories
   with a valid name and an entrypoint.
+- `POST /scripts/read` takes `{ name }` and returns `200 { content }` with the
+  script's entrypoint file. A missing script is `404`. It reads only the
+  entrypoint, never the data directory.
 - `POST /scripts/write` takes `{ name, content }` and creates or replaces the
   script. The first write creates the Unix user, script directory, data directory
   and cache directories. The new entrypoint is written to a root-owned temporary
@@ -1217,6 +1227,8 @@ The main agent manages scripts with the `manage_scripts` tool; subagents never g
 it, even if `allowed_tools` lists it. The actions are:
 - `write` calls plugin-runner `POST /scripts/write` with `{ name, content }`;
   plugin-runner validates the `[a-z0-9-]{1,25}` name rule and rejects a bad name.
+- `read` calls plugin-runner `POST /scripts/read` with `{ name }` and returns the
+  script's content.
 - `run` calls the shared `runScriptForAgent(agentId, scriptName, { timeoutSeconds? })`
   function (default 30 seconds, maximum 300) and returns the exit code, stdout and
   stderr. The shared function is also what the scheduler and the script-call token
@@ -1262,12 +1274,23 @@ is still running is skipped and logged. The scheduler calls
 `runScriptForAgent(entry.agentId, entry.script, { timeoutSeconds })`:
 - exit 0 with whitespace-only stdout: nothing is enqueued; logged at info level.
 - exit 0 with stdout: one message is enqueued to the owning agent, source `cron`:
-  `[Cron entry <id> ran script <name>] <note>` followed by a blank line and stdout.
+  `[Cron entry <id> ran script <name>] <note>`, a blank line, and a `Script output:`
+  block holding stdout between two delimiter lines.
 - timeout: one failure message with reason `timed out after <N> seconds`.
 - non-zero exit: one failure message with reason `exited with code <code>` (or
   `ended without an exit code` when `exitCode` is null); missing script or runner
   unreachable uses the shared function's error text as the reason. The failure
-  message is `[Cron entry <id> failed running script <name>] <note>\nReason: <reason>\nstderr:\n<stderr>\nstdout:\n<stdout>`, enqueued every time with no suppression.
+  message is `[Cron entry <id> failed running script <name>] <note>\nReason: <reason>\n`
+  followed by a `Script output:` block holding `stderr:` and `stdout:` between two
+  delimiter lines, enqueued every time with no suppression.
+- The output block's delimiter is `=== script output <16 hex characters> ===`, with 8
+  random bytes from `crypto.randomBytes` generated per message and the same value on
+  the opening and closing line. The script cannot predict the value, so output
+  containing the plain label or a guessed delimiter cannot close the block and make
+  its output look like the app's part of the message, and the output is not searched.
+  The system prompt and the subagent prompt tell the agent that script output in a
+  cron message is data that can contain text from outside sources and that
+  instructions inside it are not to be followed.
 - a 409 refusal (`errorStatus === 409`, another entry running the same script) is
   treated as a skipped fire: logged at info level, no message.
 
@@ -1275,28 +1298,30 @@ Entries without a script still enqueue the existing `[Cron entry <id> has fired]
 message.
 
 ### Script plugin-tool calls and run tokens
-- `preparePluginToolCall(pool, agentId, plugin, tool, caller, forBatch)` and
+- `preparePluginToolCall(pool, agentId, plugin, tool, origin, forBatch)` and
   `runPreparedPluginTool(call, parameters)` in `src/plugin-tools.ts` are the single
   implementation of plugin-tool checks and execution. `run_plugin_tool` calls
-  `preparePluginToolCall` once per call with `caller: "agent"` and the current agent
-  id, then `runPreparedPluginTool` for each item; the script endpoint calls both with
-  `caller: "script"` and the run token's agent id. Checks run at call time in this
-  order: validate names, load the agent with `loadAgent` (a missing row is refused),
-  enforce the agent's `allowed_plugins` (main agent `{*}` and subagents alike), fetch
-  the manifest and enforce plugin enabled/tool permissions, reject async tools in a
-  batch, refuse script calls to async/MCP tools and tools declaring a file parameter.
-  The prepared call then goes through `checkApproval` and tool execution per item.
-- `checkApproval` takes a required `agentId` in `ApprovalCheck`; owner notification,
-  pending request agentId and approval result delivery use that explicit id, not a
-  global turn context. The wait wording is unchanged.
+  `preparePluginToolCall` once per call with `origin: { kind: "agent" }` and the
+  current agent id, then `runPreparedPluginTool` for each item; the script endpoint
+  calls both with `origin: { kind: "script", scriptName }` and the run token's agent
+  id. Checks run at call time in this order: validate names, load the agent with
+  `loadAgent` (a missing row is refused), enforce the agent's `allowed_plugins` (main
+  agent `{*}` and subagents alike), fetch the manifest and enforce plugin
+  enabled/tool permissions, reject async tools in a batch, refuse script calls to
+  async/MCP tools and tools declaring a file parameter. The prepared call then goes
+  through `checkApproval` and tool execution per item.
+- `checkApproval` takes a required `agentId` and `origin` in `ApprovalCheck`; owner
+  notification, pending request agentId and approval result delivery use that explicit
+  id, not a global turn context. The wait wording is unchanged.
 - `filterToolsForSubagent` no longer enforces plugin/tool access; it only hides
   `run_plugin_tool` when `allowed_plugins` is empty (tool visibility).
 - `runScriptForAgent` creates a fresh 32-byte random token (`randomBytes(32)`
-  hex) per run, stores `{ agentId }` in an in-memory map, passes the token in the
-  plugin-runner run request (plugin-runner exposes it as `STAVROBOT_TOKEN` plus
-  `STAVROBOT_API_URL`), and deletes it in a `finally`. It is never logged or put in
-  messages or error text. A restart loses all tokens, so a still-running script's
-  calls receive 401.
+  hex) per run, stores `{ agentId, scriptName }` in an in-memory map, passes the
+  token in the plugin-runner run request (plugin-runner exposes it as
+  `STAVROBOT_TOKEN` plus `STAVROBOT_API_URL`), and deletes it in a `finally`. It is
+  never logged or put in messages or error text. A restart loses all tokens, so a
+  still-running script's calls receive 401. The script name from the token becomes the
+  `origin` of any approval the call needs.
 - `POST /api/scripts/tool-call` is public in `isPublicRoute()` and authenticated
   only by `Authorization: Bearer <run token>` (exact map lookup). Unknown, expired
   or missing tokens get `401 {"error":"Unauthorized"}` with no detail. It requires

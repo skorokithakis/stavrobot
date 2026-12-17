@@ -17,12 +17,17 @@ export const MAX_SCRIPT_TIMEOUT_SECONDS = 300;
 const MAX_TOOL_CALL_BODY_BYTES = 1024 * 1024;
 
 // Live per-run tokens, mapping the bearer token a script presents to the agent
-// whose run owns it. In memory only, so a restart forgets them and a running
-// script gets 401 until the next run.
-const runTokens = new Map<string, { agentId: number }>();
+// whose run owns it and the script that is running. In memory only, so a restart
+// forgets them and a running script gets 401 until the next run.
+export interface ScriptRunToken {
+  agentId: number;
+  scriptName: string;
+}
 
-export function findAgentIdForRunToken(token: string): number | undefined {
-  return runTokens.get(token)?.agentId;
+const runTokens = new Map<string, ScriptRunToken>();
+
+export function findRunForToken(token: string): ScriptRunToken | undefined {
+  return runTokens.get(token);
 }
 
 export interface ScriptRunResult {
@@ -93,7 +98,7 @@ export async function runScriptForAgent(
   // the agent the run belongs to. It lives exactly as long as this function,
   // and the script receives it only through the plugin-runner environment.
   const token = randomBytes(32).toString("hex");
-  runTokens.set(token, { agentId });
+  runTokens.set(token, { agentId, scriptName });
   try {
     // The name is checked by the runner, not here, so it is logged in JSON form: a
     // name with a line break must not be able to forge a log line.
@@ -202,7 +207,7 @@ export async function handleScriptToolCallRequest(
       return;
     }
     const token = authHeader.slice(match[0].length);
-    if (findAgentIdForRunToken(token) === undefined) {
+    if (findRunForToken(token) === undefined) {
       sendUnauthorized(response);
       return;
     }
@@ -214,8 +219,8 @@ export async function handleScriptToolCallRequest(
 
     // The token may have ended while the body was being read. Check it again
     // before doing anything with the call.
-    const agentId = findAgentIdForRunToken(token);
-    if (agentId === undefined) {
+    const run = findRunForToken(token);
+    if (run === undefined) {
       sendUnauthorized(response);
       return;
     }
@@ -225,8 +230,8 @@ export async function handleScriptToolCallRequest(
       return;
     }
 
-    log.info(`[stavrobot] Script tool call for agent ${agentId}: ${plugin}/${tool}`);
-    const preparation = await preparePluginToolCall(pool, agentId, plugin, tool, "script");
+    log.info(`[stavrobot] Script tool call for agent ${run.agentId}: ${plugin}/${tool}`);
+    const preparation = await preparePluginToolCall(pool, run.agentId, plugin, tool, { kind: "script", scriptName: run.scriptName });
     if (preparation.kind !== "prepared") {
       sendJson(response, preparation.kind === "invalid_request" ? 400 : 403, { error: preparation.text });
       return;
@@ -294,8 +299,9 @@ function formatScriptRunResult(
   return `${status}\nstdout:\n\`\`\`\n${result.stdout}\n\`\`\`\nstderr:\n\`\`\`\n${result.stderr}\n\`\`\``;
 }
 
-const MANAGE_SCRIPTS_HELP_TEXT = `manage_scripts: write, run, list, delete, help.
+const MANAGE_SCRIPTS_HELP_TEXT = `manage_scripts: write, read, run, list, delete, help.
 - write: name (lowercase letters, digits, hyphens, max 25), content (full file including shebang).
+- read: name. Returns the script's content.
 - run: name, timeout_seconds? (1-300, default 30). Empty stdout means a cron run of this script would not notify the agent; non-zero exit is reported as a failure.
 - list: names. delete: name and data. help: this help.
 Rules: one executable file; the shebang selects the runtime; the working directory is a persistent data directory for state. Scripts take no parameters and no secrets. stdout is the message to the agent. Print nothing when there is nothing to report. Each stream caps at 1 MB; over it stops the run with no exit code and a stderr limit line.
@@ -318,16 +324,17 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
     name: "manage_scripts",
     label: "Manage scripts",
     description:
-      "Write, run, list, or delete standalone scripts. Scripts are single executable files for recurring checks and other work that should not wake the agent unless there is something to report. Use the 'help' action for the authoring guide.",
+      "Write, read, run, list, or delete standalone scripts. Scripts are single executable files for recurring checks and other work that should not wake the agent unless there is something to report. Use the 'help' action for the authoring guide.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("write"),
+        Type.Literal("read"),
         Type.Literal("run"),
         Type.Literal("list"),
         Type.Literal("delete"),
         Type.Literal("help"),
-      ], { description: "Action to perform: write, run, list, delete, or help." }),
-      name: Type.Optional(Type.String({ description: "The script name. Required for write, run, and delete." })),
+      ], { description: "Action to perform: write, read, run, list, delete, or help." }),
+      name: Type.Optional(Type.String({ description: "The script name. Required for write, read, run, and delete." })),
       content: Type.Optional(Type.String({ description: "The executable file contents, including the shebang. Required for write." })),
       timeout_seconds: Type.Optional(Type.Number({ description: "Maximum run time in seconds, from 1 to 300. Optional for run; defaults to 30." })),
     }),
@@ -347,10 +354,29 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
         return toolSuccess(MANAGE_SCRIPTS_HELP_TEXT);
       }
       if (
-        (action === "write" || action === "run" || action === "delete") &&
+        (action === "write" || action === "read" || action === "run" || action === "delete") &&
         (raw.name === undefined || raw.name.trim() === "")
       ) {
         return toolError(`Error: name is required for ${action}.`);
+      }
+
+      if (action === "read") {
+        const name = raw.name ?? "";
+        const response = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/scripts/read`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        const responseText = await response.text();
+        if (response.status !== 200) {
+          return toolError(`Error: ${formatRunnerError(response.status, responseText)}`);
+        }
+        const parsed = parseJsonObject(responseText);
+        if (parsed === null || typeof parsed["content"] !== "string") {
+          throw new Error("plugin-runner returned an unexpected script read response.");
+        }
+        log.info(`[stavrobot] Read script '${name}'`);
+        return toolSuccess(parsed["content"]);
       }
 
       if (action === "write") {
@@ -390,7 +416,7 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
         return postScriptAction("/scripts/delete", { name }, `Script '${name}' deleted.`);
       }
 
-      return toolError(`Error: unknown action '${action}'. Valid actions: write, run, list, delete, help.`);
+      return toolError(`Error: unknown action '${action}'. Valid actions: write, read, run, list, delete, help.`);
     },
   };
 }

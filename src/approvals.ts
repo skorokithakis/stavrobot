@@ -53,6 +53,13 @@ export interface ApprovalGrant {
   parameters: unknown | null;
 }
 
+// Where a gated call came from: the agent's run_plugin_tool or a script's run.
+// A script repeats the call itself, so approving a script's call must not ask
+// the agent to call the tool again.
+export type ApprovalOrigin =
+  | { kind: "agent" }
+  | { kind: "script"; scriptName: string };
+
 // A pending request as everything but the notification sees it. It has no
 // secret, so it can be listed on the approvals page and shown to the owner
 // without giving away what approves the call.
@@ -66,6 +73,7 @@ export interface PendingApprovalRequest {
   scope: string | null;
   parameters: unknown;
   agentId: number;
+  origin: ApprovalOrigin;
   createdAt: number;
 }
 
@@ -144,6 +152,7 @@ function publicRequest(request: PendingRequest): PendingApprovalRequest {
     scope: request.scope,
     parameters: request.parameters,
     agentId: request.agentId,
+    origin: request.origin,
     createdAt: request.createdAt,
   };
 }
@@ -391,6 +400,9 @@ export interface ApprovalCheck {
   // call a tool from an HTTP handler outside any agent turn, where there is no
   // current turn context to take it from.
   agentId: number;
+  // Where the call came from. Required like agentId so a caller cannot forget
+  // it and get the agent-directed approval message for a script's call.
+  origin: ApprovalOrigin;
   plugin: string;
   tool: string;
   // The raw "approval" field of the tool manifest.
@@ -475,6 +487,7 @@ export async function checkApproval(check: ApprovalCheck): Promise<ApprovalDecis
     scope,
     parameters: check.parameters,
     agentId: check.agentId,
+    origin: check.origin,
     createdAt: Date.now(),
     settlement: null,
   };
@@ -592,6 +605,26 @@ function describeCoverage(request: Pick<PendingApprovalRequest, "scope" | "param
     : `${scoped}${period}.`;
 }
 
+function approvedMessage(
+  request: Pick<PendingApprovalRequest, "tool" | "plugin" | "parameter" | "scope" | "parameters" | "origin">,
+  duration: ApprovalDuration,
+): string {
+  const coverage = `The owner approved tool "${request.tool}" (plugin "${request.plugin}"). This approval covers ${describeCoverage(request, duration)}`;
+  if (request.origin.kind === "script") {
+    return (
+      `${coverage}\n` +
+      `The call was made by script "${request.origin.scriptName}". Do not make this call yourself: the script makes it on its next run. ` +
+      "If you were testing the script with manage_scripts run, you can run it again now."
+    );
+  }
+  return (
+    `${coverage}\n` +
+    "Make the call again now with exactly these parameters:\n" +
+    `${JSON.stringify(request.parameters, null, 2)}\n` +
+    "Then continue the task that was waiting."
+  );
+}
+
 // The two ways to approve are two functions, so that a handler for one path
 // cannot reach the other by mistake. The request id is known to the agent: the
 // approvals page lists it, and a page the agent published can read that list as
@@ -660,11 +693,7 @@ async function approvePending(index: number, duration: ApprovalDuration): Promis
 
   // The message holds the call and what the approval covers, and nothing about
   // how the owner approved it, so the secret never reaches the agent.
-  const message =
-    `The owner approved tool "${request.tool}" (plugin "${request.plugin}"). This approval covers ${describeCoverage(request, duration)}\n` +
-    "Make the call again now with exactly these parameters:\n" +
-    `${JSON.stringify(request.parameters, null, 2)}\n` +
-    "Then continue the task that was waiting.";
+  const message = approvedMessage(request, duration);
   // The agent's turn runs on the queue, which may be busy with the request that
   // is being approved right now, so the caller must not wait for the turn.
   void messageSender(message, request.agentId).catch((error: unknown) => {

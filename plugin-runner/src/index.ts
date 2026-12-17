@@ -47,6 +47,7 @@ import {
 } from "./plugin-lifecycle.js";
 import {
   handleListScripts,
+  handleReadScript,
   handleWriteScript,
   handleRunStoredScript,
   handleDeleteScript,
@@ -779,6 +780,11 @@ async function handleRequest(
 
     if (method === "GET" && url === "/scripts") {
       handleListScripts(response);
+      return;
+    }
+
+    if (method === "POST" && url === "/scripts/read") {
+      await handleReadScript(request, response, readRequestBody);
       return;
     }
 

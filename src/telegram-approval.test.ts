@@ -67,6 +67,7 @@ async function loadFresh(): Promise<FreshModules> {
 async function pendingRequest(modules: FreshModules): Promise<PendingApprovalRequest> {
   await modules.approvals.checkApproval({
     agentId: 1,
+    origin: { kind: "agent" },
     plugin: "myplugin",
     tool: "shell",
     approval: { parameter: "command" },

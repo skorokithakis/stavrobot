@@ -2,7 +2,14 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+
+const { spawnSyncMock } = vi.hoisted(() => ({ spawnSyncMock: vi.fn() }));
+
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>();
+  return { ...actual, spawnSync: spawnSyncMock };
+});
 
 import {
   MAX_OUTPUT_BYTES,
@@ -10,8 +17,34 @@ import {
   SCRIPT_USER_PREFIX,
   deriveScriptUsername,
   isValidScriptName,
+  killProcessesByUser,
   runScriptProcess,
 } from "./scripts.js";
+
+describe("killProcessesByUser", () => {
+  beforeEach(() => {
+    spawnSyncMock.mockReset();
+  });
+
+  it("treats a non-zero helper exit as nothing left to kill", () => {
+    spawnSyncMock.mockReturnValueOnce({ error: undefined, status: 1, signal: null });
+
+    expect(() => killProcessesByUser(1001, 1001)).not.toThrow();
+  });
+
+  it("throws when the helper could not be started", () => {
+    const error = new Error("spawn /bin/sh EACCES");
+    spawnSyncMock.mockReturnValueOnce({ error, status: null, signal: null });
+
+    expect(() => killProcessesByUser(1001, 1001)).toThrow(error);
+  });
+
+  it("throws when the helper was killed by a signal", () => {
+    spawnSyncMock.mockReturnValueOnce({ error: undefined, status: null, signal: "SIGKILL" });
+
+    expect(() => killProcessesByUser(1001, 1001)).toThrow("helper was killed by signal SIGKILL");
+  });
+});
 
 describe("isValidScriptName", () => {
   it.each(["a", "0", "daily-backup", "a-b-c", "a".repeat(MAX_SCRIPT_NAME_LENGTH)])(

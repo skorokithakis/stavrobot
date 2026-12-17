@@ -44,10 +44,10 @@ vi.mock("fs/promises", () => ({
   },
 }));
 
-import { registerApprovalNotifier } from "./approvals.js";
+import { listPendingApprovalRequests, registerApprovalNotifier } from "./approvals.js";
 import {
   createManageScriptsTool,
-  findAgentIdForRunToken,
+  findRunForToken,
   handleScriptToolCallRequest,
   runScriptForAgent,
 } from "./scripts.js";
@@ -157,6 +157,27 @@ describe("manage_scripts", () => {
     );
   });
 
+  it("reads a script's content and reports a missing script as a tool error", async () => {
+    const content = "#!/bin/sh\necho hello\n";
+    mockFetchResponse(200, JSON.stringify({ content }));
+
+    const result = await tool.execute("call-1", { action: "read", name: "check" });
+
+    expect(asText(result)).toBe(content);
+    expect(internalFetchMock).toHaveBeenCalledWith(
+      "http://plugin-runner:3003/scripts/read",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "check" }),
+      },
+    );
+
+    mockFetchResponse(404, JSON.stringify({ error: 'Script "check" not found' }));
+    const missing = await tool.execute("call-2", { action: "read", name: "check" });
+    expect(asText(missing)).toBe('Error: Script "check" not found');
+  });
+
   it("runs a script with the default 30 second timeout, sends a run token, and formats the result", async () => {
     mockHttpResponse(200, JSON.stringify({ exitCode: 0, stdout: "all good\n", stderr: "note\n", timedOut: false }));
 
@@ -179,7 +200,7 @@ describe("manage_scripts", () => {
     expect(body.name).toBe("check");
     expect(body.timeoutSeconds).toBe(30);
     expect(body.token).toMatch(/^[0-9a-f]{64}$/);
-    expect(findAgentIdForRunToken(body.token)).toBeUndefined();
+    expect(findRunForToken(body.token)).toBeUndefined();
   });
 
   it("reports a non-zero exit as a failure and passes a custom timeout", async () => {
@@ -255,6 +276,7 @@ describe("manage_scripts", () => {
   it("includes the required authoring guidance in help", async () => {
     const help = asText(await tool.execute("call-1", { action: "help" }));
 
+    expect(help).toContain("read: name. Returns the script's content.");
     expect(help).toContain("#!/usr/bin/env -S uv run --script");
     expect(help).toContain("# /// script");
     expect(help).toContain("persistent data directory");
@@ -319,7 +341,7 @@ describe("handleScriptToolCallRequest", () => {
 
   it("returns the tool output as JSON for a live token and rejects the token once the run ends", async () => {
     const { token, finish } = await startRunWithToken(7);
-    expect(findAgentIdForRunToken(token)).toBe(7);
+    expect(findRunForToken(token)).toEqual({ agentId: 7, scriptName: "check" });
     loadAgentMock.mockResolvedValueOnce(fakeAgent(7, ["*"]));
     mockFetchResponse(200, JSON.stringify({ name: "myplugin", permissions: ["*"], tools: [{ name: "mytool", parameters: {} }] }));
     mockFetchResponse(200, JSON.stringify({
@@ -343,7 +365,7 @@ describe("handleScriptToolCallRequest", () => {
     expect(fsWriteFileMock).not.toHaveBeenCalled();
 
     await finish();
-    expect(findAgentIdForRunToken(token)).toBeUndefined();
+    expect(findRunForToken(token)).toBeUndefined();
 
     const expiredResponse = makeResponse();
     await handleScriptToolCallRequest(
@@ -433,6 +455,10 @@ describe("handleScriptToolCallRequest", () => {
     expect(response.statusCode).toBe(409);
     expect(JSON.parse(response.body ?? "{}").error).toContain("Not run yet");
     expect(internalFetchMock).toHaveBeenCalledTimes(1);
+    expect(listPendingApprovalRequests().find((request) => request.plugin === "myplugin" && request.tool === "mytool")?.origin).toEqual({
+      kind: "script",
+      scriptName: "check",
+    });
     await finish();
   });
 

@@ -180,6 +180,25 @@ export function handleListScripts(response: http.ServerResponse): void {
   sendJson(response, 200, { scripts });
 }
 
+export async function handleReadScript(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  readRequestBody: (request: http.IncomingMessage) => Promise<string>,
+): Promise<void> {
+  const requestBody = await readScriptRequest(request, response, readRequestBody);
+  if (requestBody === null) {
+    return;
+  }
+  const { scriptName } = requestBody;
+  const entrypointPath = scriptPath(scriptName, "entrypoint");
+  if (!fs.existsSync(entrypointPath)) {
+    sendJson(response, 404, { error: `Script "${scriptName}" not found` });
+    return;
+  }
+  const content = fs.readFileSync(entrypointPath, "utf-8");
+  sendJson(response, 200, { content });
+}
+
 export async function handleWriteScript(
   request: http.IncomingMessage,
   response: http.ServerResponse,
@@ -235,16 +254,17 @@ export function killProcessesByUser(uid: number, gid: number): void {
     env: {},
     stdio: "ignore",
   });
+  // spawnSync reports a failure to start the helper as result.error, and a
+  // helper killed by a signal (for example by a surviving process of the script
+  // user) as result.signal. Both are errors because the kill did not complete.
+  // Exit status 0 and non-zero are both normal: when the script user has no
+  // process left to signal, kill(-1) skips process 1 and the caller and exits
+  // with ESRCH.
   if (result.error !== undefined) {
     throw result.error;
   }
-  // On Linux, kill(-1) does not signal the calling process and returns success
-  // when other processes exist that the caller may not signal, so the normal
-  // outcome is status 0 even when the script user has nothing left to kill.
-  // SIGKILL is accepted too, for a platform where the helper signals itself.
-  // Any other result means the kill did not run.
-  if (result.signal !== "SIGKILL" && result.status !== 0) {
-    throw new Error(`Failed to kill processes for uid ${uid}: helper exited with status ${String(result.status)}`);
+  if (result.signal !== null) {
+    throw new Error(`Failed to kill processes for uid ${uid}: helper was killed by signal ${result.signal}`);
   }
 }
 
