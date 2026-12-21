@@ -4,7 +4,8 @@ import type { Agent, AgentMessage, AgentTool, AgentToolResult } from "@earendil-
 import type { JsonObject } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import type { Pool } from "pg";
-import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN } from "./agent/index.js";
+import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN, wrapToolWithLogging } from "./agent/index.js";
+import { toolSuccess } from "./tool-result.js";
 import { listScriptNames } from "./scripts.js";
 import { getApiKey } from "./auth.js";
 import { loadMessages, loadAllMemories, loadAllScratchpadTitles, getMainAgentId, saveMessage, loadAgent, loadLatestCompaction, saveCompaction, isOwnerIdentity } from "./database.js";
@@ -300,6 +301,39 @@ function toolResultMessage(toolName: string, text: string): AgentMessage {
     timestamp: 0,
   } as unknown as AgentMessage;
 }
+
+describe("wrapToolWithLogging", () => {
+  it("logs details.logMessage instead of the result text when present", async () => {
+    vi.mocked(log.info).mockClear();
+    const tool = wrapToolWithLogging({
+      name: "manage_pages",
+      label: "Manage pages",
+      description: "Test tool",
+      parameters: {} as never,
+      execute: async () => toolSuccess("plaintext token value", "Token created. Token value omitted from log."),
+    });
+
+    await tool.execute("call", {});
+
+    expect(log.info).toHaveBeenCalledWith("[stavrobot] tool: manage_pages -> Token created. Token value omitted from log.");
+    expect(vi.mocked(log.info).mock.calls.flat().join(" ")).not.toContain("plaintext token value");
+  });
+
+  it("logs the result text when details.logMessage is absent", async () => {
+    vi.mocked(log.info).mockClear();
+    const tool = wrapToolWithLogging({
+      name: "manage_knowledge",
+      label: "Manage knowledge",
+      description: "Test tool",
+      parameters: {} as never,
+      execute: async () => toolSuccess("ordinary result"),
+    });
+
+    await tool.execute("call", {});
+
+    expect(log.info).toHaveBeenCalledWith("[stavrobot] tool: manage_knowledge -> ordinary result");
+  });
+});
 
 describe("serializeMessagesForSummary", () => {
   interface ToolCallArgumentCase {

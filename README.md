@@ -376,11 +376,35 @@ other instance is called the peer. `POST /bot/message` answers `404` unless
 
 ### Pages
 
-Pages are files the agent publishes through its `manage_pages` tool. Each page is either
-public or private.
+Pages are files the agent publishes through its `manage_pages` tool. Each page is
+private, protected, or public.
+
+- **Private** (the default): the page, its queries, and its mutations require the main
+  password. This is the old private behavior.
+- **Protected**: only a token belonging to that page works, for the page, its queries,
+  and its mutations. Clients send it as HTTP Basic auth with any username and the token
+  as the password. The main password is refused (so a protected page is not mistaken for
+  a private one), and Bearer auth is not accepted. A 401 uses a Basic realm specific to
+  the page, so a browser does not mix the token with the main password. A token never
+  works on another page or any other route. Protected requests skip the cross-site
+  `Origin` check, since an external client may send `Origin: file://`; for their
+  mutations the JSON content-type requirement is then the only CSRF protection.
+- **Public**: the page and its queries are open to anyone; mutations still require the
+  main password.
+
+Only the latest version row counts for access. Tokens are created and deleted through
+the `manage_pages` tool: the server generates a token with `short-uuid`, returns it once,
+and stores only its sha256 hash. Creating a token requires an existing protected page;
+changing a page to private or public, or deleting it, removes all its tokens. Each token
+change inserts a new page version row copying the latest row, so a concurrent edit fails
+on the `(path, version)` unique constraint rather than restoring a stale token map.
+Restoring an old version brings back its content, MIME type, queries, mutations, and
+headers but keeps the page's current visibility and tokens; restoring a deleted page
+leaves it private with no tokens. Any row with empty content is a tombstone and is
+written as private with no tokens.
 
 - `GET /pages/<path>` (**public route, per-page auth**). Serves the latest version of the
-  page with its stored MIME type. Private pages require Basic auth. Deleted or unknown
+  page with its stored MIME type. Access follows the rules above. Deleted or unknown
   pages return `404`. A page may define its own response headers (for example a
   page-specific `Content-Security-Policy`); these are sent with the page itself and
   replace the app-wide header of the same name, and a page `Content-Security-Policy`
@@ -388,20 +412,22 @@ public or private.
 - `GET /api/pages/<path>/queries/<name>` (**public route, per-page auth**). Runs a named
   read-only SQL query stored with the page and returns the rows as a JSON array. Query
   placeholders of the form `$param:foo` are filled from the `?foo=` query string; a
-  missing parameter returns `400`. Auth follows the page's public flag.
-- `POST /api/pages/<path>/mutations/<name>` (**always requires auth**). Runs a named SQL
+  missing parameter returns `400`. Auth follows the page's visibility.
+- `POST /api/pages/<path>/mutations/<name>` (**requires auth**). Runs a named SQL
   mutation stored with the page, with any verb and a single statement per name, and
   returns `{ "rowCount", "rows" }`. The body must be a JSON object whose top-level keys
   supply the `$param:foo` placeholders; a missing key returns `400`, and a non-JSON
-  content type returns `415` (CSRF protection). Unlike queries, mutations are not
-  public even when the page is, and are not run in a read-only transaction.
+  content type returns `415` (CSRF protection). Public and private mutations require the
+  main password; protected mutations require one of the page's tokens. Unlike queries,
+  mutations are not run in a read-only transaction.
 
 ### Stored files
 
 Files the agent has saved in its permanent file store are served so that pages can embed them.
 
 - `GET /files/<id>` (**always requires auth**). Streams the stored file with its MIME type.
-  There is no public access, so a stored file does not load for a visitor of a public page.
+  There is no public or token access, so a stored file does not load for a visitor of a
+  public page or for an external client using a page token.
 - Every response from this route is sent with `Content-Security-Policy: sandbox` in place
   of the policy the rest of the web UI uses. Stored files come from anyone who sends the
   bot a file, so an HTML or SVG file opened directly must not be able to run a script.

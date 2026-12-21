@@ -1366,7 +1366,7 @@ message.
 | `compactions` | Summarised history snapshots (up_to_message_id boundary); only the latest row per agent is retained |
 | `scratchpad` | Per-agent on-demand knowledge (agent_id FK; title injected, body fetched on read via manage_knowledge) |
 | `cron_entries` | Per-agent scheduled entries (agent_id FK; cron expression or one-shot fire_at; script name and timeout_seconds for script entries). Fired entries are routed to their owning agent. |
-| `pages` | LLM-authored pages (path, mimetype, data BYTEA, is_public, queries JSONB, mutations JSONB, headers JSONB, version INTEGER); append-only versioning — each update inserts a new row; empty `data` is a tombstone |
+| `pages` | LLM-authored pages (path, mimetype, data BYTEA, visibility TEXT private/protected/public, tokens JSONB mapping token names to sha256 hex digests, queries JSONB, mutations JSONB, headers JSONB, version INTEGER); append-only versioning — each update inserts a new row; empty `data` is a tombstone; only the latest version row counts for access |
 | `agents` | Subagent definitions (name, system_prompt, allowed_tools TEXT[], allowed_plugins TEXT[]) |
 | `interlocutors` | Contact records (display_name, owner bool, enabled bool, mentions_only bool, agent_id FK) |
 | `interlocutor_identities` | Per-channel identifiers (service, identifier; nullable for soft-delete) |
@@ -1411,6 +1411,12 @@ migration because migrations must keep working unchanged; a header change theref
 a new migration. A message that contains the literal for another reason loses everything
 after it from search.
 
+Migration 8 replaces `pages.is_public` with `visibility TEXT NOT NULL DEFAULT 'private'`
+checked against `('private', 'protected', 'public')`, mapping old `true` rows to `public`
+and `false` rows to `private` (tombstones with empty data always map to `private`), and
+adds `tokens JSONB NOT NULL DEFAULT '{}'` mapping a token name to the sha256 hex digest
+of the token. Existing rows get no tokens.
+
 ---
 
 ## Authentication
@@ -1418,8 +1424,8 @@ after it from search.
 - All endpoints require HTTP Basic Auth (password from `config.toml`).
 - Public exceptions whitelisted in `isPublicRoute()` (`src/index.ts`):
   - `POST /email/webhook`
-  - `GET /pages/*` (per-row `is_public` check inside the handler)
-  - `GET /api/pages/*/queries/*` (per-page `is_public` check inside the handler)
+  - `GET /pages/*` (per-page visibility check inside the handler)
+  - `GET /api/pages/*/queries/*` (per-page visibility check inside the handler)
   - `GET /v1/models` and `POST /v1/chat/completions` (bearer token from
     `[openaiApi]` inside the handler; see "OpenAI-compatible API")
   - `POST /bot/message` and `POST /bot/verify` (the peer bot cannot send this app's
@@ -1428,9 +1434,54 @@ after it from search.
     instead of the app password; see "Script plugin-tool calls and run tokens"). A
     browser cannot know a live token, so being skipped by the cross-site write check
     is safe: the token is not ambient browser authority.
-- `POST /api/pages/*/mutations/*` is deliberately not public. It always requires Basic
-  Auth, regardless of the page's `is_public` flag, and also requires a JSON content type
-  as CSRF protection.
+- `POST /api/pages/*/mutations/*` is deliberately not public. Its access follows the
+  page's visibility: private and public pages require the main password, protected pages
+  require one of the page's tokens. It also requires a JSON content type as CSRF
+  protection.
+
+### Page visibility and tokens
+
+- Pages have `visibility` `private` (default), `protected`, or `public`. Only the latest
+  version row counts for access.
+- Private pages require the main password for the page, its queries, and its mutations.
+  Public pages and queries are open; public mutations require the main password.
+- Protected pages accept ONLY one of their own tokens, for the page, its queries, and its
+  mutations. Auth is HTTP Basic with any username and the token as the password; the main
+  password is refused, and Bearer is not accepted. A token never works on another page or
+  on any other route. A protected page still returns `401` without a token when no main
+  password is configured.
+- A 401 for a protected page uses a Basic realm specific to that page
+  (`protectedPageRealm()`), so a browser does not mix the token with the main password.
+- Tokens are stored as a JSONB map of token name to sha256 hex digest in the latest row.
+  `manage_pages` `create_token` generates the token with `short-uuid` and returns it once;
+  `delete_token` removes a name at once. Each token change inserts a new page version row
+  copying the latest row with the new token map, so a concurrent edit that read the old
+  map fails loudly on the `(path, version)` unique constraint instead of reviving a
+  revoked token. Only an existing protected page can have tokens. An edit keeps
+  visibility and tokens; changing visibility to private or public, or deleting the page,
+  removes all tokens. `restore_version` restores content, mimetype, queries, mutations,
+  and headers but keeps the current visibility and tokens, so restoring a deleted page
+  leaves it private with no tokens. Any row with empty data is a tombstone and is always
+  written as private with no tokens, including an upsert with empty content and a restore
+  of a tombstone version. Token comparison hashes the presented password and uses
+  `timingSafeEqual`. The token name used is logged; the token value and hash are never
+  logged or returned by `read`.
+- `parsePageRoute()` in `src/index.ts` is the single parser for `/pages/<path>`,
+  `/api/pages/<path>/queries/<name>`, and `/api/pages/<path>/mutations/<name>`, used by
+  both the access decision and the handlers so they cannot disagree about the page path.
+- Protected mutations skip the central auth and cross-site `Origin` checks in
+  `createAppServer`; the handler enforces the token. The application/json content type
+  requirement on mutations stays, and is the only CSRF protection left on protected
+  mutations.
+- On a protected page, authentication runs before the query or mutation name is checked,
+  so an unauthenticated caller gets `401` for an unknown name and `404` only after a
+  valid token. Unknown and deleted pages keep their old answers: `404` for page and query
+  routes, a `404` after authentication for mutations, and `401` before authentication on
+  mutations when a main password is configured. Private and public pages also keep those
+  old answers for an unknown query or mutation name.
+- A mutation request loads the page row once and uses that snapshot for the protected
+  Origin exemption, authentication, and SQL, so a visibility change between steps cannot
+  skip the cross-site check.
 
 ### Cross-site write refusal
 
@@ -1443,13 +1494,16 @@ after it from search.
   in `isPublicRoute()` is refused with `403` unless its `Origin` is this app's own host.
   - No `Origin` header: allowed. Browsers always send `Origin` on a POST, so these are
     non-browser callers (`coder`, `signal-bridge`, `internalFetch`, scripts).
-  - `Origin: null`, or an `Origin` that does not parse as a URL: refused.
+  - `Origin: null`, an `Origin` that does not parse as a URL, or an `Origin` with
+    an empty host such as `file://`: refused.
   - Otherwise the origin's host must equal the `Host` header or the first value of
     `X-Forwarded-Host`, compared case-insensitively. `X-Forwarded-Host` is accepted
     because a reverse proxy may rewrite `Host`; another site cannot set that header
     without a CORS preflight, which the app never answers.
   - Refusals are logged with `log.warn`. Public routes are not checked, because they
-    carry no ambient authority.
+    carry no ambient authority. A POST mutation for a known protected page also skips
+    this check, so an external client that sends `Origin: file://` can use the page
+    token; private and public page mutations stay covered.
 - The per-route JSON content-type checks stay in place.
 
 ### Response headers and Content-Security-Policy

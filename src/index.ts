@@ -13,6 +13,7 @@ import { initInternalFetch } from "./internal-fetch.js";
 import { handleScriptToolCallRequest } from "./scripts.js";
 import { startBackgroundTokenRefresh } from "./auth.js";
 import { connectDatabase, seedCronEntries, seedOwner, getPageByPath, getPageQueryByPath, getPageMutationByPath } from "./database.js";
+import type { PageTokens, PageVisibility } from "./database.js";
 import { runMigrations } from "./migrations.js";
 import { createAgent } from "./agent/index.js";
 import { initializeQueue, enqueueMessage, type Participant } from "./queue.js";
@@ -96,17 +97,48 @@ export function isPublicRoute(method: string, pathname: string): boolean {
   if (method === "POST" && pathname === "/api/scripts/tool-call") {
     return true;
   }
-  // Pages have per-row auth: the route handler checks is_public and enforces auth itself.
+  // Pages have per-row auth: the route handler checks visibility and enforces auth itself.
   if (method === "GET" && pathname.startsWith("/pages/")) {
     return true;
   }
-  // Page queries have per-page auth: the handler checks is_public and enforces auth itself.
+  // Page queries have per-page auth: the handler checks visibility and enforces auth itself.
   if (method === "GET" && pathname.startsWith("/api/pages/") && pathname.includes("/queries/")) {
     return true;
   }
-  // Page mutations are deliberately not public: they always require Basic Auth,
-  // regardless of the page's is_public flag. The global auth check in main() covers them.
+  // Page mutations are deliberately not public: private and public pages require
+  // the main password, and protected pages require a page token. Protected mutations
+  // are exempted from the central auth and cross-site checks in createAppServer so a
+  // page token can be used.
   return false;
+}
+
+// The one parser for the three page routes, shared by the access decision and the
+// handlers so they cannot disagree about which page a request is for.
+export type PageRoute =
+  | { kind: "page"; pagePath: string }
+  | { kind: "query"; pagePath: string; queryName: string }
+  | { kind: "mutation"; pagePath: string; mutationName: string };
+
+export function parsePageRoute(method: string, pathname: string): PageRoute | null {
+  if (method === "GET" && pathname.startsWith("/pages/")) {
+    const pagePath = pathname.slice("/pages/".length).replace(/\/+$/, "");
+    return pagePath === "" ? null : { kind: "page", pagePath };
+  }
+  if (method === "GET" && pathname.startsWith("/api/pages/") && pathname.includes("/queries/")) {
+    const marker = "/queries/";
+    const markerIndex = pathname.lastIndexOf(marker);
+    const pagePath = pathname.slice("/api/pages/".length, markerIndex);
+    const queryName = pathname.slice(markerIndex + marker.length);
+    return pagePath === "" || queryName === "" ? null : { kind: "query", pagePath, queryName };
+  }
+  if (method === "POST" && pathname.startsWith("/api/pages/") && pathname.includes("/mutations/")) {
+    const marker = "/mutations/";
+    const markerIndex = pathname.lastIndexOf(marker);
+    const pagePath = pathname.slice("/api/pages/".length, markerIndex);
+    const mutationName = pathname.slice(markerIndex + marker.length);
+    return pagePath === "" || mutationName === "" ? null : { kind: "mutation", pagePath, mutationName };
+  }
+  return null;
 }
 
 // Browsers attach the owner's Basic auth to any request a page makes to this app,
@@ -139,6 +171,11 @@ export function crossSiteWriteReason(
   } catch {
     return "a malformed origin";
   }
+  // Origins such as file:// or data: parse with an empty host. They are opaque
+  // or local origins and must never match a missing header that normalizes to ''.
+  if (originHost === "") {
+    return `origin ${origin} with an empty host`;
+  }
   // Host names are case-insensitive and the URL parser lowercases the origin, so the
   // headers are compared the same way. X-Forwarded-Host is accepted because a reverse
   // proxy may rewrite Host to the internal address. Only its first value counts, since
@@ -156,22 +193,90 @@ export function crossSiteWriteReason(
   return `origin ${origin}`;
 }
 
-export function checkBasicAuth(request: http.IncomingMessage, password: string): boolean {
+function basicAuthPassword(request: http.IncomingMessage): string | undefined {
   const authHeader = request.headers["authorization"];
   if (authHeader === undefined || !authHeader.startsWith("Basic ")) {
-    return false;
+    return undefined;
   }
   const base64 = authHeader.slice("Basic ".length);
   const decoded = Buffer.from(base64, "base64").toString();
   // The Basic auth format is "username:password". We ignore the username.
   const colonIndex = decoded.indexOf(":");
-  const providedPassword = colonIndex === -1 ? decoded : decoded.slice(colonIndex + 1);
+  return colonIndex === -1 ? decoded : decoded.slice(colonIndex + 1);
+}
+
+export function checkBasicAuth(request: http.IncomingMessage, password: string): boolean {
+  const providedPassword = basicAuthPassword(request);
+  if (providedPassword === undefined) {
+    return false;
+  }
   // Compare sha256 digests rather than the raw passwords so the lengths passed to
   // timingSafeEqual are always equal (it throws on length mismatch) and the
   // comparison runs in constant time to avoid timing-based password recovery.
   const providedDigest = createHash("sha256").update(providedPassword).digest();
   const expectedDigest = createHash("sha256").update(password).digest();
   return timingSafeEqual(providedDigest, expectedDigest);
+}
+
+const MAIN_PAGE_REALM = "stavrobot";
+
+// A distinct realm per page keeps a browser from offering the page's token on
+// unrelated requests, and from mixing it with the main password.
+export function protectedPageRealm(pagePath: string): string {
+  return `stavrobot-page-${createHash("sha256").update(pagePath).digest("hex")}`;
+}
+
+function matchingTokenName(request: http.IncomingMessage, tokens: PageTokens): string | null {
+  const providedPassword = basicAuthPassword(request);
+  if (providedPassword === undefined) {
+    return null;
+  }
+  const providedDigest = createHash("sha256").update(providedPassword).digest();
+  let matchedName: string | null = null;
+  for (const [name, hash] of Object.entries(tokens)) {
+    const expectedDigest = Buffer.from(hash, "hex");
+    if (expectedDigest.length === providedDigest.length && timingSafeEqual(providedDigest, expectedDigest)) {
+      matchedName = name;
+    }
+  }
+  return matchedName;
+}
+
+export interface PageAccessDecision {
+  allowed: boolean;
+  tokenName?: string;
+  realm: string;
+}
+
+export function decidePageAccess(
+  request: http.IncomingMessage,
+  page: { visibility: PageVisibility; tokens: PageTokens },
+  pagePath: string,
+  password: string | undefined,
+  mutation: boolean,
+): PageAccessDecision {
+  if (page.visibility === "protected") {
+    const tokenName = matchingTokenName(request, page.tokens);
+    if (tokenName === null) {
+      return { allowed: false, realm: protectedPageRealm(pagePath) };
+    }
+    return { allowed: true, tokenName, realm: protectedPageRealm(pagePath) };
+  }
+  if (page.visibility === "public" && !mutation) {
+    return { allowed: true, realm: MAIN_PAGE_REALM };
+  }
+  if (password !== undefined && !checkBasicAuth(request, password)) {
+    return { allowed: false, realm: MAIN_PAGE_REALM };
+  }
+  return { allowed: true, realm: MAIN_PAGE_REALM };
+}
+
+function sendUnauthorized(response: http.ServerResponse, realm: string): void {
+  response.writeHead(401, {
+    "Content-Type": "application/json",
+    "WWW-Authenticate": `Basic realm="${realm}"`,
+  });
+  response.end(JSON.stringify({ error: "Unauthorized" }));
 }
 
 export async function readRequestBody(
@@ -394,19 +499,13 @@ export async function handlePageQueryRequest(
   url: URL,
 ): Promise<void> {
   try {
-    // The path format is /api/pages/<pagePath>/queries/<queryName>.
-    // The query name is always the last segment after the last "/queries/".
-    // Everything between "/api/pages/" and the last "/queries/" is the page path.
-    const queriesMarker = "/queries/";
-    const lastQueriesIndex = pathname.lastIndexOf(queriesMarker);
-    const pagePath = pathname.slice("/api/pages/".length, lastQueriesIndex);
-    const queryName = pathname.slice(lastQueriesIndex + queriesMarker.length);
-
-    if (pagePath === "" || queryName === "") {
+    const route = parsePageRoute(request.method ?? "", pathname);
+    if (route === null || route.kind !== "query") {
       response.writeHead(404, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Not found" }));
       return;
     }
+    const { pagePath, queryName } = route;
 
     const pageQuery = await getPageQueryByPath(pool, pagePath, queryName);
     if (pageQuery === null) {
@@ -415,15 +514,24 @@ export async function handlePageQueryRequest(
       return;
     }
 
-    if (!pageQuery.isPublic && password !== undefined) {
-      if (!checkBasicAuth(request, password)) {
-        response.writeHead(401, {
-          "Content-Type": "application/json",
-          "WWW-Authenticate": `Basic realm="stavrobot"`,
-        });
-        response.end(JSON.stringify({ error: "Unauthorized" }));
+    // On a protected page auth runs before the query name is checked, so an
+    // unauthenticated caller cannot learn which query names exist. Private and
+    // public pages keep their old answer of 404 for a missing query name.
+    if (pageQuery.visibility === "protected" || pageQuery.query !== null) {
+      const access = decidePageAccess(request, pageQuery, pagePath, password, false);
+      if (!access.allowed) {
+        sendUnauthorized(response, access.realm);
         return;
       }
+      if (access.tokenName !== undefined) {
+        log.info(`[stavrobot] Page query ${pagePath} authenticated with token '${access.tokenName}'`);
+      }
+    }
+
+    if (pageQuery.query === null) {
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "Not found" }));
+      return;
     }
 
     const sql = pageQuery.query.trim();
@@ -473,90 +581,120 @@ export async function handlePageQueryRequest(
   }
 }
 
+type PageMutationRoute = Extract<PageRoute, { kind: "mutation" }>;
+type PageMutationLookup = Awaited<ReturnType<typeof getPageMutationByPath>>;
+
+async function handlePageMutationSnapshot(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  route: PageMutationRoute,
+  password: string | undefined,
+  pool: Pool,
+  pageMutation: PageMutationLookup,
+): Promise<void> {
+  if (pageMutation === null) {
+    response.writeHead(404, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: "Not found" }));
+    return;
+  }
+  const { pagePath, mutationName } = route;
+
+  // On a protected page auth runs before the mutation name is checked, so an
+  // unauthenticated caller cannot learn which mutation names exist. Private and
+  // public pages keep their old answer for a missing mutation name.
+  if (pageMutation.visibility === "protected" || pageMutation.mutation !== null) {
+    const access = decidePageAccess(request, pageMutation, pagePath, password, true);
+    if (!access.allowed) {
+      sendUnauthorized(response, access.realm);
+      return;
+    }
+    if (access.tokenName !== undefined) {
+      log.info(`[stavrobot] Page mutation ${pagePath} authenticated with token '${access.tokenName}'`);
+    }
+  }
+
+  if (pageMutation.mutation === null) {
+    response.writeHead(404, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: "Not found" }));
+    return;
+  }
+
+  // Require a JSON content type. This is CSRF protection: cross-site HTML forms
+  // cannot send this content type without triggering a CORS preflight, which we
+  // never answer. For a protected page the cross-site Origin check is skipped, so
+  // this requirement is the only CSRF protection the mutation endpoint has.
+  // Parameters such as "; charset=utf-8" are allowed.
+  const contentType = request.headers["content-type"];
+  const mediaType = typeof contentType === "string" ? contentType.split(";")[0].trim().toLowerCase() : "";
+  if (mediaType !== "application/json") {
+    response.writeHead(415, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: "Content-Type must be application/json" }));
+    return;
+  }
+
+  const body = await readRequestBody(request);
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(body);
+  } catch {
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: "Invalid JSON" }));
+    return;
+  }
+
+  if (typeof parsedBody !== "object" || parsedBody === null || Array.isArray(parsedBody)) {
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: "Request body must be a JSON object" }));
+    return;
+  }
+  const bodyObject = parsedBody as Record<string, unknown>;
+
+  const sql = pageMutation.mutation.trim();
+  const validationError = validateSingleStatement(sql);
+  if (validationError !== null) {
+    response.writeHead(400, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: validationError }));
+    return;
+  }
+
+  // Parse $param:name placeholders and replace them with positional $1, $2, etc.
+  // Parameters are read from the top-level keys of the JSON body. Values are
+  // passed to pg unchanged as bound parameters.
+  const { parameterizedSql, paramNames } = parseParamPlaceholders(sql);
+  const paramValues: unknown[] = [];
+  for (const name of paramNames) {
+    if (!Object.prototype.hasOwnProperty.call(bodyObject, name)) {
+      response.writeHead(400, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: `Missing mutation parameter: ${name}` }));
+      return;
+    }
+    paramValues.push(bodyObject[name]);
+  }
+
+  // Mutations are not run in a READ ONLY transaction — they are allowed to write.
+  log.info(`[stavrobot] Page mutation: ${pagePath}/${mutationName}`, parameterizedSql);
+  const result = await pool.query(parameterizedSql, paramValues);
+
+  response.writeHead(200, { "Content-Type": "application/json" });
+  response.end(JSON.stringify({ rowCount: result.rowCount, rows: result.rows }));
+}
+
 export async function handlePageMutationRequest(
   request: http.IncomingMessage,
   response: http.ServerResponse,
   pathname: string,
+  password: string | undefined,
   pool: Pool,
 ): Promise<void> {
   try {
-    // The path format is /api/pages/<pagePath>/mutations/<mutationName>.
-    // The mutation name is always the last segment after the last "/mutations/".
-    // Everything between "/api/pages/" and the last "/mutations/" is the page path.
-    const mutationsMarker = "/mutations/";
-    const lastMutationsIndex = pathname.lastIndexOf(mutationsMarker);
-    const pagePath = pathname.slice("/api/pages/".length, lastMutationsIndex);
-    const mutationName = pathname.slice(lastMutationsIndex + mutationsMarker.length);
-
-    if (pagePath === "" || mutationName === "") {
+    const route = parsePageRoute(request.method ?? "", pathname);
+    if (route === null || route.kind !== "mutation") {
       response.writeHead(404, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Not found" }));
       return;
     }
-
-    const pageMutation = await getPageMutationByPath(pool, pagePath, mutationName);
-    if (pageMutation === null) {
-      response.writeHead(404, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ error: "Not found" }));
-      return;
-    }
-
-    // Require a JSON content type. This is CSRF protection: cross-site HTML forms
-    // cannot send this content type without triggering a CORS preflight, which we
-    // never answer. Parameters such as "; charset=utf-8" are allowed.
-    const contentType = request.headers["content-type"];
-    const mediaType = typeof contentType === "string" ? contentType.split(";")[0].trim().toLowerCase() : "";
-    if (mediaType !== "application/json") {
-      response.writeHead(415, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ error: "Content-Type must be application/json" }));
-      return;
-    }
-
-    const body = await readRequestBody(request);
-    let parsedBody: unknown;
-    try {
-      parsedBody = JSON.parse(body);
-    } catch {
-      response.writeHead(400, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ error: "Invalid JSON" }));
-      return;
-    }
-
-    if (typeof parsedBody !== "object" || parsedBody === null || Array.isArray(parsedBody)) {
-      response.writeHead(400, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ error: "Request body must be a JSON object" }));
-      return;
-    }
-    const bodyObject = parsedBody as Record<string, unknown>;
-
-    const sql = pageMutation.mutation.trim();
-    const validationError = validateSingleStatement(sql);
-    if (validationError !== null) {
-      response.writeHead(400, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ error: validationError }));
-      return;
-    }
-
-    // Parse $param:name placeholders and replace them with positional $1, $2, etc.
-    // Parameters are read from the top-level keys of the JSON body. Values are
-    // passed to pg unchanged as bound parameters.
-    const { parameterizedSql, paramNames } = parseParamPlaceholders(sql);
-    const paramValues: unknown[] = [];
-    for (const name of paramNames) {
-      if (!Object.prototype.hasOwnProperty.call(bodyObject, name)) {
-        response.writeHead(400, { "Content-Type": "application/json" });
-        response.end(JSON.stringify({ error: `Missing mutation parameter: ${name}` }));
-        return;
-      }
-      paramValues.push(bodyObject[name]);
-    }
-
-    // Mutations are not run in a READ ONLY transaction — they are allowed to write.
-    log.info(`[stavrobot] Page mutation: ${pagePath}/${mutationName}`, parameterizedSql);
-    const result = await pool.query(parameterizedSql, paramValues);
-
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ rowCount: result.rowCount, rows: result.rows }));
+    const pageMutation = await getPageMutationByPath(pool, route.pagePath, route.mutationName);
+    await handlePageMutationSnapshot(request, response, route, password, pool, pageMutation);
   } catch (error) {
     log.error("[stavrobot] Error handling page mutation request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
@@ -587,13 +725,13 @@ async function handlePageRequest(
       response.end(JSON.stringify({ error: "A page cannot be installed as a service worker" }));
       return;
     }
-    // Strip the "/pages/" prefix and any trailing slash to get the stored path.
-    const pagePath = pathname.slice("/pages/".length).replace(/\/+$/, "");
-    if (pagePath === "") {
+    const route = parsePageRoute(request.method ?? "", pathname);
+    if (route === null || route.kind !== "page") {
       response.writeHead(404, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ error: "Not found" }));
       return;
     }
+    const { pagePath } = route;
 
     const page = await getPageByPath(pool, pagePath);
     if (page === null) {
@@ -602,18 +740,16 @@ async function handlePageRequest(
       return;
     }
 
-    if (!page.isPublic && password !== undefined) {
-      if (!checkBasicAuth(request, password)) {
-        response.writeHead(401, {
-          "Content-Type": "application/json",
-          "WWW-Authenticate": `Basic realm="stavrobot"`,
-        });
-        response.end(JSON.stringify({ error: "Unauthorized" }));
-        return;
-      }
+    const access = decidePageAccess(request, page, pagePath, password, false);
+    if (!access.allowed) {
+      sendUnauthorized(response, access.realm);
+      return;
+    }
+    if (access.tokenName !== undefined) {
+      log.info(`[stavrobot] Page ${pagePath} authenticated with token '${access.tokenName}'`);
     }
 
-    log.info(`[stavrobot] Serving page: ${pagePath} (public: ${page.isPublic})`);
+    log.info(`[stavrobot] Serving page: ${pagePath} (visibility: ${page.visibility})`);
     // Rows written through execute_sql skip the upsert check, and writeHead applies
     // headers one at a time, so a header Node rejects part-way through would leave
     // the page's own Content-Security-Policy on the error response. Nothing from the
@@ -750,6 +886,62 @@ async function main(): Promise<void> {
   }
 }
 
+// Runs the central Basic auth check and cross-site write refusal, answering the
+// request and returning true when either refuses it.
+function rejectBeforePageAccess(
+  config: Config,
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  method: string,
+  pathname: string,
+): boolean {
+  if (config.password !== undefined && !isPublicRoute(method, pathname)) {
+    if (!checkBasicAuth(request, config.password)) {
+      log.info("[stavrobot] Unauthorized request:", method, pathname);
+      sendUnauthorized(response, MAIN_PAGE_REALM);
+      return true;
+    }
+  }
+
+  const refusalReason = crossSiteWriteReason(method, pathname, request.headers);
+  if (refusalReason !== null) {
+    log.warn(`[stavrobot] Refusing ${method} ${pathname} from ${refusalReason}`);
+    response.writeHead(403, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: "Cross-site request refused" }));
+    return true;
+  }
+  return false;
+}
+
+// A protected page uses its own tokens instead of the main password, and skips
+// the cross-site Origin check because external clients send Origin: file://.
+// The page row is loaded once and that snapshot drives the exemption, the
+// authentication, and the mutation, so a visibility change cannot make them
+// disagree.
+async function handlePageMutationRoute(
+  config: Config,
+  pool: Pool,
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  pathname: string,
+  method: string,
+  route: PageMutationRoute,
+): Promise<void> {
+  try {
+    const pageMutation = await getPageMutationByPath(pool, route.pagePath, route.mutationName);
+    const isProtected = pageMutation !== null && pageMutation.visibility === "protected";
+    if (!isProtected && rejectBeforePageAccess(config, request, response, method, pathname)) {
+      return;
+    }
+    await handlePageMutationSnapshot(request, response, route, config.password, pool, pageMutation);
+  } catch (error) {
+    log.error("[stavrobot] Error handling page mutation request:", error);
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    response.writeHead(500, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: errorMessage }));
+  }
+}
+
 export function createAppServer(config: Config, pool: Pool): http.Server {
   return http.createServer((request: http.IncomingMessage, response: http.ServerResponse): void => {
     // The request target is resolved against a fixed base instead of the Host header.
@@ -783,23 +975,12 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
     const pathname = url.pathname;
 
     const method = request.method ?? "";
-    if (config.password !== undefined && !isPublicRoute(method, pathname)) {
-      if (!checkBasicAuth(request, config.password)) {
-        log.info("[stavrobot] Unauthorized request:", method, pathname);
-        response.writeHead(401, {
-          "Content-Type": "application/json",
-          "WWW-Authenticate": `Basic realm="stavrobot"`,
-        });
-        response.end(JSON.stringify({ error: "Unauthorized" }));
-        return;
-      }
+    const pageRoute = parsePageRoute(method, pathname);
+    if (pageRoute !== null && pageRoute.kind === "mutation") {
+      void handlePageMutationRoute(config, pool, request, response, pathname, method, pageRoute);
+      return;
     }
-
-    const refusalReason = crossSiteWriteReason(method, pathname, request.headers);
-    if (refusalReason !== null) {
-      log.warn(`[stavrobot] Refusing ${method} ${pathname} from ${refusalReason}`);
-      response.writeHead(403, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ error: "Cross-site request refused" }));
+    if (rejectBeforePageAccess(config, request, response, method, pathname)) {
       return;
     }
 
@@ -908,7 +1089,7 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
     } else if (request.method === "GET" && pathname.startsWith("/api/pages/") && pathname.includes("/queries/")) {
       void handlePageQueryRequest(request, response, pathname, config.password, pool, url);
     } else if (request.method === "POST" && pathname.startsWith("/api/pages/") && pathname.includes("/mutations/")) {
-      void handlePageMutationRequest(request, response, pathname, pool);
+      void handlePageMutationRequest(request, response, pathname, config.password, pool);
     } else if (request.method === "GET" && pathname.startsWith("/pages/")) {
       void handlePageRequest(request, response, pathname, config.password, pool);
     } else if (request.method === "GET" && pathname.startsWith("/files/")) {

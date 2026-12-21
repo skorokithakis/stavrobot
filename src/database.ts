@@ -721,10 +721,20 @@ export async function listCronEntryIdsByScript(pool: pg.Pool, scriptName: string
   return result.rows.map((row) => row.id);
 }
 
+export type PageVisibility = "private" | "protected" | "public";
+
+export function isPageVisibility(value: string): value is PageVisibility {
+  return value === "private" || value === "protected" || value === "public";
+}
+
+// Maps each token name to the sha256 hex digest of the token.
+export type PageTokens = Record<string, string>;
+
 export interface Page {
   mimetype: string;
   data: Buffer;
-  isPublic: boolean;
+  visibility: PageVisibility;
+  tokens: PageTokens;
   queries: Record<string, string> | null;
   mutations: Record<string, string> | null;
   headers: Record<string, string> | null;
@@ -732,7 +742,7 @@ export interface Page {
 
 export async function getPageByPath(pool: pg.Pool, path: string): Promise<Page | null> {
   const result = await pool.query(
-    "SELECT mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT mimetype, data, visibility, tokens, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [path],
   );
   if (result.rows.length === 0) {
@@ -747,7 +757,8 @@ export async function getPageByPath(pool: pg.Pool, path: string): Promise<Page |
   return {
     mimetype: row.mimetype as string,
     data,
-    isPublic: row.is_public as boolean,
+    visibility: row.visibility as PageVisibility,
+    tokens: row.tokens as PageTokens,
     queries: row.queries as Record<string, string> | null,
     mutations: row.mutations as Record<string, string> | null,
     headers: row.headers as Record<string, string> | null,
@@ -758,9 +769,9 @@ export async function getPageQueryByPath(
   pool: pg.Pool,
   pagePath: string,
   queryName: string,
-): Promise<{ query: string; isPublic: boolean } | null> {
+): Promise<{ query: string | null; visibility: PageVisibility; tokens: PageTokens } | null> {
   const result = await pool.query(
-    "SELECT queries->>$2 AS query, is_public, data FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT queries->>$2 AS query, visibility, tokens, data FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [pagePath, queryName],
   );
   if (result.rows.length === 0) {
@@ -772,13 +783,10 @@ export async function getPageQueryByPath(
   if (data.length === 0) {
     return null;
   }
-  const query = row.query as string | null;
-  if (query === null) {
-    return null;
-  }
   return {
-    query,
-    isPublic: row.is_public as boolean,
+    query: row.query as string | null,
+    visibility: row.visibility as PageVisibility,
+    tokens: row.tokens as PageTokens,
   };
 }
 
@@ -786,9 +794,9 @@ export async function getPageMutationByPath(
   pool: pg.Pool,
   pagePath: string,
   mutationName: string,
-): Promise<{ mutation: string } | null> {
+): Promise<{ mutation: string | null; visibility: PageVisibility; tokens: PageTokens } | null> {
   const result = await pool.query(
-    "SELECT mutations->>$2 AS mutation, data FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT mutations->>$2 AS mutation, visibility, tokens, data FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [pagePath, mutationName],
   );
   if (result.rows.length === 0) {
@@ -800,11 +808,11 @@ export async function getPageMutationByPath(
   if (data.length === 0) {
     return null;
   }
-  const mutation = row.mutation as string | null;
-  if (mutation === null) {
-    return null;
-  }
-  return { mutation };
+  return {
+    mutation: row.mutation as string | null,
+    visibility: row.visibility as PageVisibility,
+    tokens: row.tokens as PageTokens,
+  };
 }
 
 export async function upsertPage(
@@ -812,7 +820,7 @@ export async function upsertPage(
   path: string,
   mimetype?: string,
   content?: string,
-  isPublic?: boolean,
+  visibility?: PageVisibility,
   queries?: Record<string, string>,
   mutations?: Record<string, string>,
   headers?: Record<string, string>,
@@ -823,12 +831,13 @@ export async function upsertPage(
     version: number;
     mimetype: string;
     data: Buffer;
-    is_public: boolean;
+    visibility: PageVisibility;
+    tokens: PageTokens;
     queries: Record<string, string> | null;
     mutations: Record<string, string> | null;
     headers: Record<string, string> | null;
   }>(
-    "SELECT version, mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT version, mimetype, data, visibility, tokens, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [path],
   );
 
@@ -837,10 +846,12 @@ export async function upsertPage(
     if (content === undefined || mimetype === undefined) {
       return "Error: content and mimetype are required when creating a new page.";
     }
+    // Empty data is a tombstone, so it must never carry visibility or tokens.
+    const newVisibility = content === "" ? "private" : (visibility ?? "private");
     await pool.query(
-      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
+      `INSERT INTO pages (path, mimetype, data, visibility, queries, mutations, headers, version)
        VALUES ($1, $2, convert_to($3, 'UTF8'), $4, $5, $6, $7, 1)`,
-      [path, mimetype, content, isPublic ?? false, queries !== undefined ? JSON.stringify(queries) : null, mutations !== undefined ? JSON.stringify(mutations) : null, headers !== undefined ? JSON.stringify(headers) : null],
+      [path, mimetype, content, newVisibility, queries !== undefined ? JSON.stringify(queries) : null, mutations !== undefined ? JSON.stringify(mutations) : null, headers !== undefined ? JSON.stringify(headers) : null],
     );
     return `Page created at /pages/${path}`;
   }
@@ -848,29 +859,35 @@ export async function upsertPage(
   const latest = existing.rows[0];
 
   // For updates, at least one field must be provided.
-  if (mimetype === undefined && content === undefined && isPublic === undefined && queries === undefined && mutations === undefined && headers === undefined) {
-    return "Error: no fields to update. Provide at least one of mimetype, content, is_public, queries, mutations, or headers.";
+  if (mimetype === undefined && content === undefined && visibility === undefined && queries === undefined && mutations === undefined && headers === undefined) {
+    return "Error: no fields to update. Provide at least one of mimetype, content, visibility, queries, mutations, or headers.";
   }
 
   const nextVersion = latest.version + 1;
   const newMimetype = mimetype ?? latest.mimetype;
-  const newIsPublic = isPublic ?? latest.is_public;
+  const willHaveEmptyData = content === undefined ? latest.data.length === 0 : content === "";
+  // Empty data is a tombstone, so any row written with it must be private with
+  // no tokens, or a later restore could revive access to a deleted page.
+  const newVisibility = willHaveEmptyData ? "private" : (visibility ?? latest.visibility);
+  // Edits keep tokens while the page stays protected; leaving protected drops
+  // them, because a token for a public or private page must never work again.
+  const newTokens = willHaveEmptyData || newVisibility !== "protected" ? "{}" : JSON.stringify(latest.tokens ?? {});
   const newQueries = queries !== undefined ? JSON.stringify(queries) : (latest.queries !== null ? JSON.stringify(latest.queries) : null);
   const newMutations = mutations !== undefined ? JSON.stringify(mutations) : (latest.mutations !== null ? JSON.stringify(latest.mutations) : null);
   const newHeaders = headers !== undefined ? JSON.stringify(headers) : (latest.headers !== null ? JSON.stringify(latest.headers) : null);
 
   if (content !== undefined) {
     await pool.query(
-      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
-       VALUES ($1, $2, convert_to($3, 'UTF8'), $4, $5, $6, $7, $8)`,
-      [path, newMimetype, content, newIsPublic, newQueries, newMutations, newHeaders, nextVersion],
+      `INSERT INTO pages (path, mimetype, data, visibility, tokens, queries, mutations, headers, version)
+       VALUES ($1, $2, convert_to($3, 'UTF8'), $4, $5, $6, $7, $8, $9)`,
+      [path, newMimetype, content, newVisibility, newTokens, newQueries, newMutations, newHeaders, nextVersion],
     );
   } else {
     // Carry forward the existing data unchanged.
     await pool.query(
-      `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [path, newMimetype, latest.data, newIsPublic, newQueries, newMutations, newHeaders, nextVersion],
+      `INSERT INTO pages (path, mimetype, data, visibility, tokens, queries, mutations, headers, version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [path, newMimetype, latest.data, newVisibility, newTokens, newQueries, newMutations, newHeaders, nextVersion],
     );
   }
 
@@ -883,12 +900,13 @@ export async function deletePage(pool: pg.Pool, path: string): Promise<boolean> 
     version: number;
     mimetype: string;
     data: Buffer;
-    is_public: boolean;
+    visibility: PageVisibility;
+    tokens: PageTokens;
     queries: Record<string, string> | null;
     mutations: Record<string, string> | null;
     headers: Record<string, string> | null;
   }>(
-    "SELECT version, mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+    "SELECT version, mimetype, data, visibility, tokens, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [path],
   );
 
@@ -905,9 +923,9 @@ export async function deletePage(pool: pg.Pool, path: string): Promise<boolean> 
 
   const nextVersion = latest.version + 1;
   await pool.query(
-    `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
-     VALUES ($1, $2, convert_to('', 'UTF8'), $3, $4, $5, $6, $7)`,
-    [path, latest.mimetype, latest.is_public, latest.queries !== null ? JSON.stringify(latest.queries) : null, latest.mutations !== null ? JSON.stringify(latest.mutations) : null, latest.headers !== null ? JSON.stringify(latest.headers) : null, nextVersion],
+    `INSERT INTO pages (path, mimetype, data, visibility, tokens, queries, mutations, headers, version)
+     VALUES ($1, $2, convert_to('', 'UTF8'), 'private', '{}', $3, $4, $5, $6)`,
+    [path, latest.mimetype, latest.queries !== null ? JSON.stringify(latest.queries) : null, latest.mutations !== null ? JSON.stringify(latest.mutations) : null, latest.headers !== null ? JSON.stringify(latest.headers) : null, nextVersion],
   );
   return true;
 }
@@ -917,7 +935,8 @@ export interface PageVersion {
   version: number;
   mimetype: string;
   data: string;
-  isPublic: boolean;
+  visibility: PageVisibility;
+  tokenNames: string[];
   queries: Record<string, string> | null;
   mutations: Record<string, string> | null;
   headers: Record<string, string> | null;
@@ -932,13 +951,14 @@ export async function readPage(pool: pg.Pool, path: string, version?: number): P
       version: number;
       mimetype: string;
       data: string;
-      is_public: boolean;
+      visibility: PageVisibility;
+      tokens: PageTokens;
       queries: Record<string, string> | null;
       mutations: Record<string, string> | null;
       headers: Record<string, string> | null;
       created_at: Date;
     }>(
-      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, is_public, queries, mutations, headers, created_at FROM pages WHERE path = $1 AND version = $2",
+      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, visibility, tokens, queries, mutations, headers, created_at FROM pages WHERE path = $1 AND version = $2",
       [path, version],
     );
   } else {
@@ -947,13 +967,14 @@ export async function readPage(pool: pg.Pool, path: string, version?: number): P
       version: number;
       mimetype: string;
       data: string;
-      is_public: boolean;
+      visibility: PageVisibility;
+      tokens: PageTokens;
       queries: Record<string, string> | null;
       mutations: Record<string, string> | null;
       headers: Record<string, string> | null;
       created_at: Date;
     }>(
-      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, is_public, queries, mutations, headers, created_at FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
+      "SELECT path, version, mimetype, convert_from(data, 'UTF8') AS data, visibility, tokens, queries, mutations, headers, created_at FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
       [path],
     );
   }
@@ -966,7 +987,8 @@ export async function readPage(pool: pg.Pool, path: string, version?: number): P
     version: row.version,
     mimetype: row.mimetype,
     data: row.data,
-    isPublic: row.is_public,
+    visibility: row.visibility,
+    tokenNames: Object.keys(row.tokens ?? {}).sort(),
     queries: row.queries,
     mutations: row.mutations,
     headers: row.headers,
@@ -1000,12 +1022,11 @@ export async function restorePageVersion(pool: pg.Pool, path: string, version: n
   const sourceResult = await pool.query<{
     mimetype: string;
     data: Buffer;
-    is_public: boolean;
     queries: Record<string, string> | null;
     mutations: Record<string, string> | null;
     headers: Record<string, string> | null;
   }>(
-    "SELECT mimetype, data, is_public, queries, mutations, headers FROM pages WHERE path = $1 AND version = $2",
+    "SELECT mimetype, data, queries, mutations, headers FROM pages WHERE path = $1 AND version = $2",
     [path, version],
   );
   if (sourceResult.rows.length === 0) {
@@ -1013,19 +1034,133 @@ export async function restorePageVersion(pool: pg.Pool, path: string, version: n
   }
   const source = sourceResult.rows[0];
 
-  const maxResult = await pool.query<{ max_version: number }>(
-    "SELECT MAX(version) AS max_version FROM pages WHERE path = $1",
+  // Restoring content keeps the page's current visibility and tokens, so a
+  // restored deleted page stays private with no tokens.
+  const latestResult = await pool.query<{
+    version: number;
+    visibility: PageVisibility;
+    tokens: PageTokens;
+  }>(
+    "SELECT version, visibility, tokens FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1",
     [path],
   );
-  const nextVersion = (maxResult.rows[0].max_version ?? 0) + 1;
+  if (latestResult.rows.length === 0) {
+    return `Error: page '${path}' not found.`;
+  }
+  const latest = latestResult.rows[0];
+  const nextVersion = latest.version + 1;
+  // Empty data is a tombstone, so restoring one must leave the page private
+  // with no tokens rather than carrying the current access settings forward.
+  const sourceIsTombstone = source.data.length === 0;
+  const restoredVisibility = sourceIsTombstone ? "private" : latest.visibility;
+  const restoredTokens = sourceIsTombstone ? "{}" : JSON.stringify(latest.tokens ?? {});
 
   await pool.query(
-    `INSERT INTO pages (path, mimetype, data, is_public, queries, mutations, headers, version)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [path, source.mimetype, source.data, source.is_public, source.queries !== null ? JSON.stringify(source.queries) : null, source.mutations !== null ? JSON.stringify(source.mutations) : null, source.headers !== null ? JSON.stringify(source.headers) : null, nextVersion],
+    `INSERT INTO pages (path, mimetype, data, visibility, tokens, queries, mutations, headers, version)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [path, source.mimetype, source.data, restoredVisibility, restoredTokens, source.queries !== null ? JSON.stringify(source.queries) : null, source.mutations !== null ? JSON.stringify(source.mutations) : null, source.headers !== null ? JSON.stringify(source.headers) : null, nextVersion],
   );
 
   return `Page '${path}' restored from version ${version} as version ${nextVersion}.`;
+}
+
+export type PageTokenUpdateResult =
+  | "created"
+  | "deleted"
+  | "page_not_found"
+  | "not_protected"
+  | "token_exists"
+  | "token_not_found";
+
+interface PageTokenLatestRow {
+  version: number;
+  mimetype: string;
+  data: Buffer;
+  visibility: PageVisibility;
+  tokens: PageTokens;
+  queries: Record<string, string> | null;
+  mutations: Record<string, string> | null;
+  headers: Record<string, string> | null;
+}
+
+const PAGE_TOKEN_LATEST_SELECT = "SELECT version, mimetype, data, visibility, tokens, queries, mutations, headers FROM pages WHERE path = $1 ORDER BY version DESC LIMIT 1";
+
+async function insertPageVersionWithTokens(
+  pool: pg.Pool,
+  path: string,
+  latest: PageTokenLatestRow,
+  tokens: PageTokens,
+): Promise<void> {
+  // Token changes insert a new version row rather than updating the latest row in
+  // place. An edit that read the old token map before a concurrent create_token or
+  // delete_token would otherwise insert that stale map as the next version, losing
+  // the new token or reviving a revoked one; with append-only versions the UNIQUE
+  // (path, version) constraint makes the stale writer fail loudly instead of
+  // silently winning.
+  await pool.query(
+    `INSERT INTO pages (path, mimetype, data, visibility, tokens, queries, mutations, headers, version)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      path,
+      latest.mimetype,
+      latest.data,
+      latest.visibility,
+      JSON.stringify(tokens),
+      latest.queries !== null ? JSON.stringify(latest.queries) : null,
+      latest.mutations !== null ? JSON.stringify(latest.mutations) : null,
+      latest.headers !== null ? JSON.stringify(latest.headers) : null,
+      latest.version + 1,
+    ],
+  );
+}
+
+export async function createPageToken(
+  pool: pg.Pool,
+  path: string,
+  tokenName: string,
+  tokenHash: string,
+): Promise<PageTokenUpdateResult> {
+  const existing = await pool.query<PageTokenLatestRow>(PAGE_TOKEN_LATEST_SELECT, [path]);
+  if (existing.rows.length === 0) {
+    return "page_not_found";
+  }
+  const latest = existing.rows[0];
+  if (latest.data.length === 0) {
+    return "page_not_found";
+  }
+  if (latest.visibility !== "protected") {
+    return "not_protected";
+  }
+  if (Object.prototype.hasOwnProperty.call(latest.tokens, tokenName)) {
+    return "token_exists";
+  }
+  await insertPageVersionWithTokens(pool, path, latest, { ...latest.tokens, [tokenName]: tokenHash });
+  return "created";
+}
+
+export async function deletePageToken(
+  pool: pg.Pool,
+  path: string,
+  tokenName: string,
+): Promise<PageTokenUpdateResult> {
+  const existing = await pool.query<PageTokenLatestRow>(PAGE_TOKEN_LATEST_SELECT, [path]);
+  if (existing.rows.length === 0) {
+    return "page_not_found";
+  }
+  const latest = existing.rows[0];
+  if (latest.data.length === 0) {
+    return "page_not_found";
+  }
+  if (latest.visibility !== "protected") {
+    return "not_protected";
+  }
+  if (!Object.prototype.hasOwnProperty.call(latest.tokens, tokenName)) {
+    return "token_not_found";
+  }
+  const tokens = { ...latest.tokens };
+  delete tokens[tokenName];
+  await insertPageVersionWithTokens(pool, path, latest, tokens);
+  return "deleted";
 }
 
 export interface ScratchpadTitle {

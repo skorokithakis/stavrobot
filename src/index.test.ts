@@ -3,9 +3,10 @@ import http from "http";
 import net from "net";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { Readable } from "stream";
 import { describe, it, expect, vi } from "vitest";
-import { createAppServer, handlePageQueryRequest, handlePageMutationRequest, checkBasicAuth, readRequestBody, handleChatRequest, isPublicRoute } from "./index.js";
+import { createAppServer, handlePageQueryRequest, handlePageMutationRequest, checkBasicAuth, readRequestBody, handleChatRequest, isPublicRoute, parsePageRoute, protectedPageRealm } from "./index.js";
 import type { Pool, QueryResult } from "pg";
 import type { Config } from "./config.js";
 import { log } from "./log.js";
@@ -34,7 +35,7 @@ vi.mock("./stored-files.js", async () => {
 
 // Minimal mock of http.IncomingMessage with only the fields the handler reads.
 function makeMockRequest(headers: Record<string, string> = {}): http.IncomingMessage {
-  return { headers, url: "/api/pages/mypage/queries/myquery" } as unknown as http.IncomingMessage;
+  return { headers, method: "GET", url: "/api/pages/mypage/queries/myquery" } as unknown as http.IncomingMessage;
 }
 
 // Minimal mock of http.ServerResponse that captures the status code and body.
@@ -63,8 +64,8 @@ function makeMockResponse(): MockResponse {
 // and whose connect() returns a mock client for the READ ONLY transaction.
 // The pool.query() is used by getPageQueryByPath; pool.connect() is used for the actual
 // page query execution inside a READ ONLY transaction.
-function makeMockPool(isPublic: boolean, clientQueryImpl?: (sql: string) => QueryResult, storedQuery: string = "SELECT 1"): Pool {
-  const pageRow = { query: storedQuery, is_public: isPublic, data: Buffer.from("content") };
+function makeMockPool(visibility: "private" | "protected" | "public", clientQueryImpl?: (sql: string) => QueryResult, storedQuery: string = "SELECT 1", tokens: Record<string, string> = {}): Pool {
+  const pageRow = { query: storedQuery, visibility, tokens, data: Buffer.from("content") };
 
   const defaultClientQuery = (sql: string): QueryResult => {
     if (sql === "BEGIN TRANSACTION READ ONLY" || sql === "COMMIT" || sql === "ROLLBACK") {
@@ -104,7 +105,7 @@ describe("handlePageQueryRequest auth enforcement", () => {
   it.each(unauthorizedRequests)("returns 401 for a private page when $label", async ({ headers }) => {
     const request = makeMockRequest(headers);
     const response = makeMockResponse();
-    const pool = makeMockPool(false);
+    const pool = makeMockPool("private");
 
     await handlePageQueryRequest(
       request,
@@ -121,7 +122,7 @@ describe("handlePageQueryRequest auth enforcement", () => {
   it("does not return 401 for a public page when no auth header is provided", async () => {
     const request = makeMockRequest();
     const response = makeMockResponse();
-    const pool = makeMockPool(true);
+    const pool = makeMockPool("public");
 
     await handlePageQueryRequest(
       request,
@@ -135,6 +136,7 @@ describe("handlePageQueryRequest auth enforcement", () => {
     // Auth was not enforced — the handler proceeded past the auth check.
     // It ran the query and returned 200.
     expect(response.statusCode).not.toBe(401);
+    expect(response.statusCode).toBe(200);
   });
 });
 
@@ -146,7 +148,7 @@ describe("handlePageQueryRequest transaction enforcement", () => {
   it("issues BEGIN TRANSACTION READ ONLY before the query and COMMIT after", async () => {
     const request = makeMockRequest();
     const response = makeMockResponse();
-    const pool = makeMockPool(true);
+    const pool = makeMockPool("public");
 
     await handlePageQueryRequest(
       request,
@@ -177,7 +179,7 @@ describe("handlePageQueryRequest transaction enforcement", () => {
     const request = makeMockRequest();
     const response = makeMockResponse();
 
-    const pool = makeMockPool(true, (sql: string) => {
+    const pool = makeMockPool("public", (sql: string) => {
       if (sql === "BEGIN TRANSACTION READ ONLY" || sql === "ROLLBACK") {
         return { rows: [], command: sql, rowCount: 0 } as unknown as QueryResult;
       }
@@ -233,7 +235,7 @@ interface MutationPoolOptions {
 // getPageMutationByPath lookup (identified by "mutations->>"), the second is the
 // mutation execution.
 function makeMutationPool(options: MutationPoolOptions = {}): { pool: Pool; queryMock: ReturnType<typeof vi.fn> } {
-  const pageRows = options.pageRows ?? [{ mutation: "UPDATE widgets SET name = 'x'", data: Buffer.from("content") }];
+  const pageRows = options.pageRows ?? [{ mutation: "UPDATE widgets SET name = 'x'", visibility: "private", tokens: {}, data: Buffer.from("content") }];
   const execResult = options.execResult ?? ({ rows: [{ id: 1 }], command: "UPDATE", rowCount: 1 } as unknown as QueryResult);
   const queryMock = vi.fn().mockImplementation((sql: string) => {
     if (typeof sql === "string" && sql.includes("mutations->>")) {
@@ -249,10 +251,11 @@ async function invokeMutation(
   body: string = "{}",
   headers: Record<string, string> = {},
   pathname: string = "/api/pages/mypage/mutations/mymutation",
+  password: string | undefined = undefined,
 ): Promise<MockResponse> {
   const request = makeMutationRequest(body, headers, pathname);
   const response = makeMockResponse();
-  await handlePageMutationRequest(request, response as unknown as http.ServerResponse, pathname, pool);
+  await handlePageMutationRequest(request, response as unknown as http.ServerResponse, pathname, password, pool);
   return response;
 }
 
@@ -261,7 +264,7 @@ describe("handlePageMutationRequest", () => {
     const { pool, queryMock } = makeMutationPool({
       execResult: { rows: [{ id: 7 }], command: "UPDATE", rowCount: 1 } as unknown as QueryResult,
     });
-    const response = await invokeMutation(pool);
+    const response = await invokeMutation(pool, "{}", {}, undefined, undefined);
 
     expect(response.statusCode).toBe(200);
     expect(response.body).toBe(JSON.stringify({ rowCount: 1, rows: [{ id: 7 }] }));
@@ -272,7 +275,7 @@ describe("handlePageMutationRequest", () => {
 
   it("binds $param:name values from the JSON body", async () => {
     const { pool, queryMock } = makeMutationPool({
-      pageRows: [{ mutation: "INSERT INTO widgets (a, b) VALUES ($param:first, $param:second)", data: Buffer.from("content") }],
+      pageRows: [{ mutation: "INSERT INTO widgets (a, b) VALUES ($param:first, $param:second)", visibility: "private", tokens: {}, data: Buffer.from("content") }],
     });
     const response = await invokeMutation(pool, JSON.stringify({ first: "hello", second: 42 }));
 
@@ -283,7 +286,7 @@ describe("handlePageMutationRequest", () => {
 
   it("returns 400 when a $param:name key is missing from the body", async () => {
     const { pool, queryMock } = makeMutationPool({
-      pageRows: [{ mutation: "UPDATE widgets SET name = $param:name", data: Buffer.from("content") }],
+      pageRows: [{ mutation: "UPDATE widgets SET name = $param:name", visibility: "private", tokens: {}, data: Buffer.from("content") }],
     });
     const response = await invokeMutation(pool, "{}");
 
@@ -332,7 +335,7 @@ describe("handlePageMutationRequest", () => {
 
   it("rejects multi-statement SQL", async () => {
     const { pool, queryMock } = makeMutationPool({
-      pageRows: [{ mutation: "UPDATE widgets SET name = 'x'; DELETE FROM widgets", data: Buffer.from("content") }],
+      pageRows: [{ mutation: "UPDATE widgets SET name = 'x'; DELETE FROM widgets", visibility: "private", tokens: {}, data: Buffer.from("content") }],
     });
     const response = await invokeMutation(pool, "{}");
 
@@ -743,7 +746,7 @@ describe("page response headers", () => {
       query: vi.fn().mockImplementation((text: string, values: string[]) => {
         const isKnownPage = values[0] === "map";
         return Promise.resolve({
-          rows: isKnownPage ? [{ mimetype: "text/html", data: Buffer.from("<h1>Map</h1>"), is_public: true, queries: null, mutations: null, headers: { "Content-Security-Policy": pagePolicy } }] : [],
+          rows: isKnownPage ? [{ mimetype: "text/html", data: Buffer.from("<h1>Map</h1>"), visibility: "public", tokens: {}, queries: null, mutations: null, headers: { "Content-Security-Policy": pagePolicy } }] : [],
           rowCount: isKnownPage ? 1 : 0,
         } as unknown as QueryResult);
       }),
@@ -784,6 +787,328 @@ describe("page response headers", () => {
       const response = await sendRawRequest(server, "GET /pages/map HTTP/1.1\r\nHost: localhost\r\nService-Worker: script\r\nConnection: close\r\n\r\n");
       expect(response.startsWith("HTTP/1.1 403 ")).toBe(true);
       expect(vi.mocked(pool.query)).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe("parsePageRoute", () => {
+  it("parses the page, query, and mutation route shapes consistently", () => {
+    expect(parsePageRoute("GET", "/pages/a/b/")).toEqual({ kind: "page", pagePath: "a/b" });
+    expect(parsePageRoute("GET", "/api/pages/a/queries/b")).toEqual({ kind: "query", pagePath: "a", queryName: "b" });
+    expect(parsePageRoute("POST", "/api/pages/a/mutations/b")).toEqual({ kind: "mutation", pagePath: "a", mutationName: "b" });
+    // The same ambiguous path resolves by method, matching what each handler receives.
+    expect(parsePageRoute("GET", "/api/pages/a/queries/b/mutations/c")).toEqual({ kind: "query", pagePath: "a", queryName: "b/mutations/c" });
+    expect(parsePageRoute("POST", "/api/pages/a/queries/b/mutations/c")).toEqual({ kind: "mutation", pagePath: "a/queries/b", mutationName: "c" });
+    expect(parsePageRoute("GET", "/pages/")).toBeNull();
+    expect(parsePageRoute("GET", "/api/pages/a/queries/")).toBeNull();
+    expect(parsePageRoute("POST", "/api/pages/a/mutations/")).toBeNull();
+    expect(parsePageRoute("POST", "/pages/a")).toBeNull();
+  });
+});
+
+const TEST_TOKEN_A = "token-a";
+const TEST_TOKEN_B = "token-b";
+
+function tokenHash(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+interface PageFixture {
+  visibility: "private" | "protected" | "public";
+  tokens?: Record<string, string>;
+  data?: Buffer;
+  queries?: Record<string, string> | null;
+  mutations?: Record<string, string> | null;
+}
+
+// Mock pool that answers the page lookups from a map of paths, so a test can
+// give different pages different visibility and tokens.
+function makePageServerPool(pages: Record<string, PageFixture>): Pool {
+  const query = vi.fn().mockImplementation((text: string, values: unknown[] = []) => {
+    if (typeof text === "string" && text.includes("FROM pages")) {
+      const pagePath = values[0] as string;
+      const page = pages[pagePath];
+      if (page === undefined) {
+        return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+      }
+      const second = values[1] as string | undefined;
+      const row = {
+        mimetype: "text/html",
+        data: page.data ?? Buffer.from("<h1>Page</h1>"),
+        visibility: page.visibility,
+        tokens: page.tokens ?? {},
+        queries: page.queries ?? null,
+        mutations: page.mutations ?? null,
+        headers: null,
+        query: second === undefined ? null : (page.queries?.[second] ?? null),
+        mutation: second === undefined ? null : (page.mutations?.[second] ?? null),
+      };
+      return Promise.resolve({ rows: [row], rowCount: 1 } as unknown as QueryResult);
+    }
+    return Promise.resolve({ rows: [{ id: 1 }], rowCount: 1 } as unknown as QueryResult);
+  });
+  const client = {
+    query: vi.fn().mockImplementation((sql: string) => {
+      if (sql === "BEGIN TRANSACTION READ ONLY" || sql === "COMMIT" || sql === "ROLLBACK") {
+        return Promise.resolve({ rows: [], command: sql, rowCount: 0 } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [{ value: 1 }], command: "SELECT", rowCount: 1 } as unknown as QueryResult);
+    }),
+    release: vi.fn(),
+  };
+  return { query, connect: vi.fn().mockResolvedValue(client) } as unknown as Pool;
+}
+
+function basicHeader(username: string, password: string): string {
+  return `Authorization: Basic ${Buffer.from(`${username}:${password}`).toString("base64")}\r\n`;
+}
+
+async function startServer(config: Config, pool: Pool): Promise<http.Server> {
+  const server = createAppServer(config, pool);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return server;
+}
+
+const pageAccessFixtures: Record<string, PageFixture> = {
+  priv: { visibility: "private", queries: { q: "SELECT 1" }, mutations: { m: "UPDATE t SET x = 1" } },
+  prot: {
+    visibility: "protected",
+    tokens: { watch: tokenHash(TEST_TOKEN_A) },
+    queries: { q: "SELECT 1" },
+    mutations: { m: "UPDATE t SET x = 1" },
+  },
+  prot2: {
+    visibility: "protected",
+    tokens: { phone: tokenHash(TEST_TOKEN_B) },
+    queries: { q: "SELECT 1" },
+    mutations: { m: "UPDATE t SET x = 1" },
+  },
+  pub: { visibility: "public", queries: { q: "SELECT 1" }, mutations: { m: "UPDATE t SET x = 1" } },
+};
+
+describe("page access rules", () => {
+  it("restricts a protected page to its own token and gives it a page-specific realm", async () => {
+    const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));
+    try {
+      const realm = protectedPageRealm("prot");
+      expect(realm).not.toBe(protectedPageRealm("prot2"));
+
+      const noAuth = await sendRawRequest(server, "GET /pages/prot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(noAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(noAuth).toContain(`WWW-Authenticate: Basic realm="${realm}"`);
+
+      // The main password must not open a protected page.
+      const mainPassword = await sendRawRequest(server, `GET /pages/prot HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Connection: close\r\n\r\n`);
+      expect(mainPassword.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(mainPassword).toContain(`realm="${realm}"`);
+
+      const wrongToken = await sendRawRequest(server, `GET /pages/prot HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", "wrong")}Connection: close\r\n\r\n`);
+      expect(wrongToken.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const valid = await sendRawRequest(server, `GET /pages/prot HTTP/1.1\r\nHost: localhost\r\n${basicHeader("anything", TEST_TOKEN_A)}Connection: close\r\n\r\n`);
+      expect(valid.startsWith("HTTP/1.1 200 ")).toBe(true);
+      expect(valid).toContain("<h1>Page</h1>");
+
+      // A token never works on another page, and a Bearer header is refused.
+      const otherPage = await sendRawRequest(server, `GET /pages/prot2 HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", TEST_TOKEN_A)}Connection: close\r\n\r\n`);
+      expect(otherPage.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(otherPage).toContain(`realm="${protectedPageRealm("prot2")}"`);
+
+      const bearer = await sendRawRequest(server, `GET /pages/prot HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${TEST_TOKEN_A}\r\nConnection: close\r\n\r\n`);
+      expect(bearer.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      // A page token never works on any other route.
+      const otherRoute = await sendRawRequest(server, `GET /settings HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", TEST_TOKEN_A)}Connection: close\r\n\r\n`);
+      expect(otherRoute.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(otherRoute).toContain('realm="stavrobot"');
+    } finally {
+      server.close();
+    }
+  });
+
+  it("applies the same protected token rule to queries and mutations", async () => {
+    const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));
+    try {
+      const realm = protectedPageRealm("prot");
+      const queryNoAuth = await sendRawRequest(server, "GET /api/pages/prot/queries/q HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(queryNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(queryNoAuth).toContain(`realm="${realm}"`);
+
+      const queryMain = await sendRawRequest(server, `GET /api/pages/prot/queries/q HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Connection: close\r\n\r\n`);
+      expect(queryMain.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const queryToken = await sendRawRequest(server, `GET /api/pages/prot/queries/q HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", TEST_TOKEN_A)}Connection: close\r\n\r\n`);
+      expect(queryToken.startsWith("HTTP/1.1 200 ")).toBe(true);
+      expect(queryToken).toContain('[{"value":1}]');
+
+      const queryOtherPage = await sendRawRequest(server, `GET /api/pages/prot2/queries/q HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", TEST_TOKEN_A)}Connection: close\r\n\r\n`);
+      expect(queryOtherPage.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const mutationNoAuth = await sendRawRequest(server, "POST /api/pages/prot/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: file://\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(mutationNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(mutationNoAuth).toContain(`realm="${realm}"`);
+
+      const mutationMain = await sendRawRequest(server, `POST /api/pages/prot/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: file://\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(mutationMain.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      // A protected mutation accepts the token despite Origin: file://, which the
+      // cross-site check would refuse on any non-protected write route.
+      const mutationToken = await sendRawRequest(server, `POST /api/pages/prot/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: file://\r\n${basicHeader("watch", TEST_TOKEN_A)}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(mutationToken.startsWith("HTTP/1.1 200 ")).toBe(true);
+
+      // The JSON content-type requirement stays in force: it is the only CSRF
+      // protection left on a protected mutation once the Origin check is skipped.
+      const mutationForm = await sendRawRequest(server, `POST /api/pages/prot/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: file://\r\n${basicHeader("watch", TEST_TOKEN_A)}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(mutationForm.startsWith("HTTP/1.1 415 ")).toBe(true);
+
+      const mutationOtherPage = await sendRawRequest(server, `POST /api/pages/prot2/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: file://\r\n${basicHeader("watch", TEST_TOKEN_A)}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(mutationOtherPage.startsWith("HTTP/1.1 401 ")).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("authenticates before revealing unknown query or mutation names on a protected page", async () => {
+    const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));
+    try {
+      const realm = protectedPageRealm("prot");
+
+      const queryNoAuth = await sendRawRequest(server, "GET /api/pages/prot/queries/unknown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(queryNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(queryNoAuth).toContain(`realm="${realm}"`);
+
+      const queryMain = await sendRawRequest(server, `GET /api/pages/prot/queries/unknown HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Connection: close\r\n\r\n`);
+      expect(queryMain.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(queryMain).toContain(`realm="${realm}"`);
+
+      const queryToken = await sendRawRequest(server, `GET /api/pages/prot/queries/unknown HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", TEST_TOKEN_A)}Connection: close\r\n\r\n`);
+      expect(queryToken.startsWith("HTTP/1.1 404 ")).toBe(true);
+
+      const mutationNoAuth = await sendRawRequest(server, "POST /api/pages/prot/mutations/unknown HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(mutationNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(mutationNoAuth).toContain(`realm="${realm}"`);
+
+      const mutationMain = await sendRawRequest(server, `POST /api/pages/prot/mutations/unknown HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(mutationMain.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(mutationMain).toContain(`realm="${realm}"`);
+
+      const mutationToken = await sendRawRequest(server, `POST /api/pages/prot/mutations/unknown HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", TEST_TOKEN_A)}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(mutationToken.startsWith("HTTP/1.1 404 ")).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("keeps private and public unknown query and mutation answers as at HEAD", async () => {
+    const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));
+    try {
+      const privateQuery = await sendRawRequest(server, "GET /api/pages/priv/queries/unknown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(privateQuery.startsWith("HTTP/1.1 404 ")).toBe(true);
+
+      const publicQuery = await sendRawRequest(server, "GET /api/pages/pub/queries/unknown HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(publicQuery.startsWith("HTTP/1.1 404 ")).toBe(true);
+
+      const privateMutationNoAuth = await sendRawRequest(server, "POST /api/pages/priv/mutations/unknown HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(privateMutationNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const privateMutationMain = await sendRawRequest(server, `POST /api/pages/priv/mutations/unknown HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(privateMutationMain.startsWith("HTTP/1.1 404 ")).toBe(true);
+
+      const publicMutationMain = await sendRawRequest(server, `POST /api/pages/pub/mutations/unknown HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(publicMutationMain.startsWith("HTTP/1.1 404 ")).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("loads a mutation page once for the Origin decision, auth, and execution", async () => {
+    const pool = makePageServerPool(pageAccessFixtures);
+    const queryMock = (pool as unknown as { query: ReturnType<typeof vi.fn> }).query;
+    const server = await startServer({ password: "secret" } as unknown as Config, pool);
+    try {
+      const response = await sendRawRequest(server, `POST /api/pages/prot/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: file://\r\n${basicHeader("watch", TEST_TOKEN_A)}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(response.startsWith("HTTP/1.1 200 ")).toBe(true);
+      const pageLookups = queryMock.mock.calls.filter((call: unknown[]) => typeof call[0] === "string" && call[0].includes("FROM pages"));
+      expect(pageLookups).toHaveLength(1);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("rejects a protected page without a token even when no main password is configured", async () => {
+    const server = await startServer({} as unknown as Config, makePageServerPool(pageAccessFixtures));
+    try {
+      const noAuth = await sendRawRequest(server, "GET /pages/prot HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(noAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const queryNoAuth = await sendRawRequest(server, "GET /api/pages/prot/queries/q HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(queryNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const mutationNoAuth = await sendRawRequest(server, "POST /api/pages/prot/mutations/m HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(mutationNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const valid = await sendRawRequest(server, `GET /pages/prot HTTP/1.1\r\nHost: localhost\r\n${basicHeader("watch", TEST_TOKEN_A)}Connection: close\r\n\r\n`);
+      expect(valid.startsWith("HTTP/1.1 200 ")).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("keeps private and public rules and their cross-site write check unchanged", async () => {
+    const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));
+    try {
+      const privateNoAuth = await sendRawRequest(server, "GET /pages/priv HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(privateNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(privateNoAuth).toContain('realm="stavrobot"');
+
+      const privateMain = await sendRawRequest(server, `GET /pages/priv HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Connection: close\r\n\r\n`);
+      expect(privateMain.startsWith("HTTP/1.1 200 ")).toBe(true);
+
+      const publicPage = await sendRawRequest(server, "GET /pages/pub HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(publicPage.startsWith("HTTP/1.1 200 ")).toBe(true);
+
+      const publicQuery = await sendRawRequest(server, "GET /api/pages/pub/queries/q HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(publicQuery.startsWith("HTTP/1.1 200 ")).toBe(true);
+
+      // Mutations always need the main password, even on a public page.
+      const publicMutationNoAuth = await sendRawRequest(server, "POST /api/pages/pub/mutations/m HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(publicMutationNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const publicMutationAuth = await sendRawRequest(server, `POST /api/pages/pub/mutations/m HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(publicMutationAuth.startsWith("HTTP/1.1 200 ")).toBe(true);
+
+      // A foreign Origin is still refused on private and public mutations.
+      const publicMutationForeignOrigin = await sendRawRequest(server, `POST /api/pages/pub/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(publicMutationForeignOrigin.startsWith("HTTP/1.1 403 ")).toBe(true);
+
+      const privateMutationForeignOrigin = await sendRawRequest(server, `POST /api/pages/priv/mutations/m HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(privateMutationForeignOrigin.startsWith("HTTP/1.1 403 ")).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("keeps unknown and deleted pages unreachable and answers them as before", async () => {
+    const fixtures: Record<string, PageFixture> = {
+      deleted: { visibility: "private", data: Buffer.alloc(0), queries: { q: "SELECT 1" }, mutations: { m: "UPDATE t SET x = 1" } },
+    };
+    const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(fixtures));
+    try {
+      for (const pathname of ["/pages/missing", "/pages/deleted", "/api/pages/missing/queries/q", "/api/pages/deleted/queries/q"]) {
+        const response = await sendRawRequest(server, `GET ${pathname} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+        expect(response.startsWith("HTTP/1.1 404 ")).toBe(true);
+      }
+
+      const missingMutationNoAuth = await sendRawRequest(server, "POST /api/pages/missing/mutations/m HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(missingMutationNoAuth.startsWith("HTTP/1.1 401 ")).toBe(true);
+
+      const missingMutationAuth = await sendRawRequest(server, `POST /api/pages/missing/mutations/m HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(missingMutationAuth.startsWith("HTTP/1.1 404 ")).toBe(true);
+
+      const deletedMutationAuth = await sendRawRequest(server, `POST /api/pages/deleted/mutations/m HTTP/1.1\r\nHost: localhost\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(deletedMutationAuth.startsWith("HTTP/1.1 404 ")).toBe(true);
     } finally {
       server.close();
     }
@@ -864,6 +1189,16 @@ describe("createAppServer cross-site write refusal", () => {
     {
       label: "a null Origin on an authenticated POST",
       method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: null"], expectedStatus: 403,
+    },
+    {
+      label: "a file: Origin with an empty host on an authenticated POST",
+      method: "POST", pathname: "/chat", headers: ["Host: localhost", "Origin: file://"], expectedStatus: 403,
+    },
+    {
+      label: "a file: Origin with an empty host even with X-Forwarded-Host",
+      method: "POST", pathname: "/chat",
+      headers: ["Host: localhost", "X-Forwarded-Host: public.example.com", "Origin: file://"],
+      expectedStatus: 403,
     },
     {
       label: "an Origin that does not parse as a URL on an authenticated POST",

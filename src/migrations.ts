@@ -415,6 +415,23 @@ const migrations: Migration[] = [
     await client.query(`ALTER TABLE cron_entries ADD COLUMN script TEXT NOT NULL DEFAULT ''`);
     await client.query(`ALTER TABLE cron_entries ADD COLUMN timeout_seconds INTEGER NOT NULL DEFAULT 30`);
   },
+
+  // Migration 8: pages get a three-state visibility in place of is_public, and
+  // protected pages authenticate clients with per-page tokens. The token column
+  // maps a token name to the sha256 hex digest of the token, so the database
+  // never holds a usable token. Existing public pages become public and all
+  // others private, except tombstones (empty data), which are always private so
+  // restoring a page deleted before the upgrade cannot make it public.
+  async (client) => {
+    await client.query(`
+      ALTER TABLE pages
+      ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'
+      CHECK (visibility IN ('private', 'protected', 'public'))
+    `);
+    await client.query(`UPDATE pages SET visibility = CASE WHEN is_public AND length(data) > 0 THEN 'public' ELSE 'private' END`);
+    await client.query(`ALTER TABLE pages DROP COLUMN is_public`);
+    await client.query(`ALTER TABLE pages ADD COLUMN tokens JSONB NOT NULL DEFAULT '{}'`);
+  },
 ];
 
 export async function runMigrations(pool: pg.Pool): Promise<void> {

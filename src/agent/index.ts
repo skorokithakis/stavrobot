@@ -536,7 +536,7 @@ function truncate(text: string, maxLength: number): string {
   return text.length > maxLength ? `${text.slice(0, maxLength)}...` : text;
 }
 
-function wrapToolWithLogging(tool: AgentTool): AgentTool {
+export function wrapToolWithLogging(tool: AgentTool): AgentTool {
   const originalExecute = tool.execute;
   return {
     ...tool,
@@ -545,7 +545,11 @@ function wrapToolWithLogging(tool: AgentTool): AgentTool {
       log.info(`[stavrobot] tool: ${tool.name}(${compactParams})`);
       const result = await originalExecute(toolCallId, params, signal, onUpdate);
       const textBlock = result.content.find((block): block is { type: "text"; text: string } => block.type === "text");
-      const compactResult = truncate(textBlock !== undefined ? textBlock.text : "(no text content)", 200);
+      const details = result.details as { logMessage?: unknown } | null | undefined;
+      const logMessage = typeof details === "object" && details !== null && typeof details.logMessage === "string"
+        ? details.logMessage
+        : undefined;
+      const compactResult = truncate(logMessage ?? (textBlock !== undefined ? textBlock.text : "(no text content)"), 200);
       log.info(`[stavrobot] tool: ${tool.name} -> ${compactResult}`);
       return result;
     },

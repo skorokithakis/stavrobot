@@ -14,7 +14,7 @@ vi.mock("./toon.js", () => ({
 vi.mock("fs");
 
 import fs from "fs";
-import { resolveInterlocutor, seedOwner, seedCronEntries, upsertPage, deletePage, getPageByPath, getPageQueryByPath, getPageMutationByPath, readPage, listPageVersions, restorePageVersion, readScratchpad, loadAllMemories, upsertMemory, deleteMemory, loadAllScratchpadTitles, upsertScratchpad, deleteScratchpad, saveCompaction, createCronEntry, listCronEntryIdsByScript } from "./database.js";
+import { resolveInterlocutor, seedOwner, seedCronEntries, upsertPage, deletePage, getPageByPath, getPageQueryByPath, getPageMutationByPath, readPage, listPageVersions, restorePageVersion, createPageToken, deletePageToken, readScratchpad, loadAllMemories, upsertMemory, deleteMemory, loadAllScratchpadTitles, upsertScratchpad, deleteScratchpad, saveCompaction, createCronEntry, listCronEntryIdsByScript } from "./database.js";
 import type { OwnerConfig } from "./config.js";
 
 // Seed the owner so getOwnerInterlocutorId() doesn't throw. The mock pool
@@ -394,7 +394,7 @@ describe("upsertPage — versioned inserts", () => {
       queries.push({ text, values: values ?? [] });
       if (text.includes("SELECT")) {
         return Promise.resolve({
-          rows: [{ version: 3, mimetype: "text/html", data: Buffer.from("old"), is_public: false, queries: null }],
+          rows: [{ version: 3, mimetype: "text/html", data: Buffer.from("old"), visibility: "private", tokens: {}, queries: null }],
           rowCount: 1,
         } as unknown as QueryResult);
       }
@@ -410,8 +410,9 @@ describe("upsertPage — versioned inserts", () => {
     expect(insertQuery?.values[insertQuery.values.length - 1]).toBe(4);
   });
 
-  it("carries forward mimetype, is_public, and mutations when not provided on update", async () => {
+  it("carries forward mimetype, visibility, tokens, and mutations when not provided on update", async () => {
     const queries: Array<{ text: string; values: unknown[] }> = [];
+    const tokens = { watch: "a".repeat(64) };
     const pool = makeMockPool((text, values) => {
       queries.push({ text, values: values ?? [] });
       if (text.includes("SELECT")) {
@@ -420,7 +421,8 @@ describe("upsertPage — versioned inserts", () => {
             version: 1,
             mimetype: "text/css",
             data: Buffer.from("body{}"),
-            is_public: true,
+            visibility: "protected",
+            tokens,
             queries: null,
             mutations: { m: "UPDATE t SET x = 1" },
           }],
@@ -434,21 +436,98 @@ describe("upsertPage — versioned inserts", () => {
 
     const insertQuery = queries.find((q) => q.text.includes("INSERT INTO pages"));
     expect(insertQuery).toBeDefined();
-    // Parameter order: path, mimetype, data, is_public, queries, mutations, version.
+    // Parameter order: path, mimetype, data, visibility, tokens, queries, mutations, headers, version.
     expect(insertQuery?.values[1]).toBe("text/css");
-    expect(insertQuery?.values[3]).toBe(true);
-    expect(insertQuery?.values[5]).toBe(JSON.stringify({ m: "UPDATE t SET x = 1" }));
+    expect(insertQuery?.values[3]).toBe("protected");
+    expect(insertQuery?.values[4]).toBe(JSON.stringify(tokens));
+    expect(insertQuery?.values[6]).toBe(JSON.stringify({ m: "UPDATE t SET x = 1" }));
   });
-});
 
-describe("deletePage — tombstone inserts", () => {
-  it("inserts a tombstone with empty data when the page exists", async () => {
+  it.each(["private", "public"] as const)("clears tokens when visibility changes to %s", async (visibility) => {
     const queries: Array<{ text: string; values: unknown[] }> = [];
     const pool = makeMockPool((text, values) => {
       queries.push({ text, values: values ?? [] });
       if (text.includes("SELECT")) {
         return Promise.resolve({
-          rows: [{ version: 2, mimetype: "text/html", data: Buffer.from("content"), is_public: false, queries: null }],
+          rows: [{
+            version: 1,
+            mimetype: "text/html",
+            data: Buffer.from("content"),
+            visibility: "protected",
+            tokens: { watch: "a".repeat(64) },
+            queries: null,
+            mutations: null,
+            headers: null,
+          }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [], rowCount: 1 } as unknown as QueryResult);
+    });
+
+    await upsertPage(pool, "map", undefined, undefined, visibility);
+
+    const insertQuery = queries.find((q) => q.text.includes("INSERT INTO pages"));
+    expect(insertQuery?.values[3]).toBe(visibility);
+    expect(insertQuery?.values[4]).toBe("{}");
+  });
+});
+
+describe("upsertPage — empty data tombstones", () => {
+  it("writes empty content as a private tombstone with no tokens", async () => {
+    const queries: Array<{ text: string; values: unknown[] }> = [];
+    const pool = makeMockPool((text, values) => {
+      queries.push({ text, values: values ?? [] });
+      if (text.includes("SELECT")) {
+        return Promise.resolve({
+          rows: [{
+            version: 1,
+            mimetype: "text/html",
+            data: Buffer.from("content"),
+            visibility: "protected",
+            tokens: { watch: "a".repeat(64) },
+            queries: null,
+            mutations: null,
+            headers: null,
+          }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [], rowCount: 1 } as unknown as QueryResult);
+    });
+
+    await upsertPage(pool, "map", undefined, "", "protected");
+
+    const insertQuery = queries.find((q) => q.text.includes("INSERT INTO pages"));
+    expect(insertQuery?.values[3]).toBe("private");
+    expect(insertQuery?.values[4]).toBe("{}");
+  });
+
+  it("forces a new page with empty content private even when visibility is protected", async () => {
+    const queries: Array<{ text: string; values: unknown[] }> = [];
+    const pool = makeMockPool((text, values) => {
+      queries.push({ text, values: values ?? [] });
+      if (text.includes("SELECT")) {
+        return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [], rowCount: 1 } as unknown as QueryResult);
+    });
+
+    await upsertPage(pool, "map", "text/html", "", "protected");
+
+    const insertQuery = queries.find((q) => q.text.includes("INSERT INTO pages"));
+    expect(insertQuery?.values[3]).toBe("private");
+  });
+});
+
+describe("deletePage — tombstone inserts", () => {
+  it("inserts a tombstone with empty data and no tokens when the page exists", async () => {
+    const queries: Array<{ text: string; values: unknown[] }> = [];
+    const pool = makeMockPool((text, values) => {
+      queries.push({ text, values: values ?? [] });
+      if (text.includes("SELECT")) {
+        return Promise.resolve({
+          rows: [{ version: 2, mimetype: "text/html", data: Buffer.from("content"), visibility: "protected", tokens: { watch: "a".repeat(64) }, queries: null }],
           rowCount: 1,
         } as unknown as QueryResult);
       }
@@ -460,6 +539,7 @@ describe("deletePage — tombstone inserts", () => {
     expect(deleted).toBe(true);
     const insertQuery = queries.find((q) => q.text.includes("INSERT INTO pages"));
     expect(insertQuery).toBeDefined();
+    expect(insertQuery?.text).toContain("'private', '{}'");
     // version = 3 (max 2 + 1).
     expect(insertQuery?.values[insertQuery.values.length - 1]).toBe(3);
   });
@@ -470,7 +550,7 @@ describe("deletePage — tombstone inserts", () => {
       queries.push({ text, values: values ?? [] });
       if (text.includes("SELECT")) {
         return Promise.resolve({
-          rows: [{ version: 3, mimetype: "text/html", data: Buffer.alloc(0), is_public: false, queries: null }],
+          rows: [{ version: 3, mimetype: "text/html", data: Buffer.alloc(0), visibility: "private", tokens: {}, queries: null }],
           rowCount: 1,
         } as unknown as QueryResult);
       }
@@ -489,7 +569,7 @@ describe("getPageByPath — versioned reads", () => {
   it("returns null when the latest version is a tombstone (empty data)", async () => {
     const pool = makeMockPool(() =>
       Promise.resolve({
-        rows: [{ mimetype: "text/html", data: Buffer.alloc(0), is_public: false, queries: null }],
+        rows: [{ mimetype: "text/html", data: Buffer.alloc(0), visibility: "private", tokens: {}, queries: null }],
         rowCount: 1,
       } as unknown as QueryResult),
     );
@@ -502,7 +582,7 @@ describe("getPageByPath — versioned reads", () => {
   it("returns the page when the latest version has non-empty data", async () => {
     const pool = makeMockPool(() =>
       Promise.resolve({
-        rows: [{ mimetype: "text/html", data: Buffer.from("<h1>Hi</h1>"), is_public: true, queries: null }],
+        rows: [{ mimetype: "text/html", data: Buffer.from("<h1>Hi</h1>"), visibility: "public", tokens: {}, queries: null }],
         rowCount: 1,
       } as unknown as QueryResult),
     );
@@ -511,7 +591,7 @@ describe("getPageByPath — versioned reads", () => {
 
     expect(page).not.toBeNull();
     expect(page?.mimetype).toBe("text/html");
-    expect(page?.isPublic).toBe(true);
+    expect(page?.visibility).toBe("public");
   });
 });
 
@@ -519,7 +599,7 @@ describe("getPageQueryByPath — versioned reads", () => {
   it("returns null when the latest version is a tombstone (empty data)", async () => {
     const pool = makeMockPool(() =>
       Promise.resolve({
-        rows: [{ query: "SELECT 1", is_public: false, data: Buffer.alloc(0) }],
+        rows: [{ query: "SELECT 1", visibility: "private", tokens: {}, data: Buffer.alloc(0) }],
         rowCount: 1,
       } as unknown as QueryResult),
     );
@@ -532,7 +612,7 @@ describe("getPageQueryByPath — versioned reads", () => {
   it("returns the query when the latest version has non-empty data", async () => {
     const pool = makeMockPool(() =>
       Promise.resolve({
-        rows: [{ query: "SELECT 1", is_public: true, data: Buffer.from("content") }],
+        rows: [{ query: "SELECT 1", visibility: "public", tokens: {}, data: Buffer.from("content") }],
         rowCount: 1,
       } as unknown as QueryResult),
     );
@@ -541,7 +621,22 @@ describe("getPageQueryByPath — versioned reads", () => {
 
     expect(result).not.toBeNull();
     expect(result?.query).toBe("SELECT 1");
-    expect(result?.isPublic).toBe(true);
+    expect(result?.visibility).toBe("public");
+  });
+
+  it("returns the page row with a null query so the handler can authenticate first", async () => {
+    const pool = makeMockPool(() =>
+      Promise.resolve({
+        rows: [{ query: null, visibility: "protected", tokens: { watch: "hash" }, data: Buffer.from("content") }],
+        rowCount: 1,
+      } as unknown as QueryResult),
+    );
+
+    const result = await getPageQueryByPath(pool, "about", "missing");
+
+    expect(result).not.toBeNull();
+    expect(result?.query).toBeNull();
+    expect(result?.visibility).toBe("protected");
   });
 });
 
@@ -549,7 +644,7 @@ describe("getPageMutationByPath — versioned reads", () => {
   it("returns null when the latest version is a tombstone (empty data)", async () => {
     const pool = makeMockPool(() =>
       Promise.resolve({
-        rows: [{ mutation: "UPDATE t SET x = 1", is_public: false, data: Buffer.alloc(0) }],
+        rows: [{ mutation: "UPDATE t SET x = 1", visibility: "private", tokens: {}, data: Buffer.alloc(0) }],
         rowCount: 1,
       } as unknown as QueryResult),
     );
@@ -559,23 +654,25 @@ describe("getPageMutationByPath — versioned reads", () => {
     expect(result).toBeNull();
   });
 
-  it("returns null when the named mutation is not defined", async () => {
+  it("returns the page row with a null mutation so the handler can authenticate first", async () => {
     const pool = makeMockPool(() =>
       Promise.resolve({
-        rows: [{ mutation: null, is_public: false, data: Buffer.from("content") }],
+        rows: [{ mutation: null, visibility: "protected", tokens: { watch: "hash" }, data: Buffer.from("content") }],
         rowCount: 1,
       } as unknown as QueryResult),
     );
 
     const result = await getPageMutationByPath(pool, "about", "mymutation");
 
-    expect(result).toBeNull();
+    expect(result).not.toBeNull();
+    expect(result?.mutation).toBeNull();
+    expect(result?.visibility).toBe("protected");
   });
 
-  it("returns the mutation when the latest version has non-empty data", async () => {
+  it("returns the mutation and visibility when the latest version has non-empty data", async () => {
     const pool = makeMockPool(() =>
       Promise.resolve({
-        rows: [{ mutation: "UPDATE t SET x = 1", data: Buffer.from("content") }],
+        rows: [{ mutation: "UPDATE t SET x = 1", visibility: "protected", tokens: {}, data: Buffer.from("content") }],
         rowCount: 1,
       } as unknown as QueryResult),
     );
@@ -584,13 +681,15 @@ describe("getPageMutationByPath — versioned reads", () => {
 
     expect(result).not.toBeNull();
     expect(result?.mutation).toBe("UPDATE t SET x = 1");
+    expect(result?.visibility).toBe("protected");
   });
 });
 
 describe("readPage", () => {
-  it("returns the latest version when no version is specified", async () => {
+  it("returns the latest version and token names without token hashes", async () => {
     const queries: Array<{ text: string; values: unknown[] }> = [];
     const createdAt = new Date("2026-01-01T00:00:00Z");
+    const hash = "b".repeat(64);
     const pool = makeMockPool((text, values) => {
       queries.push({ text, values: values ?? [] });
       return Promise.resolve({
@@ -599,7 +698,8 @@ describe("readPage", () => {
           version: 3,
           mimetype: "text/html",
           data: "<h1>About</h1>",
-          is_public: false,
+          visibility: "protected",
+          tokens: { watch: hash },
           queries: null,
           created_at: createdAt,
         }],
@@ -613,7 +713,9 @@ describe("readPage", () => {
     expect(result?.version).toBe(3);
     expect(result?.data).toBe("<h1>About</h1>");
     expect(result?.mimetype).toBe("text/html");
-    expect(result?.isPublic).toBe(false);
+    expect(result?.visibility).toBe("protected");
+    expect(result?.tokenNames).toEqual(["watch"]);
+    expect(JSON.stringify(result)).not.toContain(hash);
     expect(result?.createdAt).toBe(createdAt);
     // Should use ORDER BY version DESC LIMIT 1 (no version filter).
     const query = queries[0];
@@ -631,7 +733,8 @@ describe("readPage", () => {
           version: 2,
           mimetype: "text/html",
           data: "<h1>Old</h1>",
-          is_public: true,
+          visibility: "public",
+          tokens: {},
           queries: null,
           created_at: new Date(),
         }],
@@ -657,7 +760,8 @@ describe("readPage", () => {
           version: 4,
           mimetype: "text/html",
           data: "",
-          is_public: false,
+          visibility: "private",
+          tokens: {},
           queries: null,
           created_at: new Date(),
         }],
@@ -712,18 +816,19 @@ describe("restorePageVersion", () => {
     expect(result).toMatch(/version 99/);
   });
 
-  it("inserts a new row copying data from the specified version", async () => {
+  it("keeps the current visibility and tokens while restoring other fields", async () => {
     const insertedRows: Array<{ text: string; values: unknown[] }> = [];
+    const tokens = { watch: "c".repeat(64) };
     const pool = makeMockPool((text, values) => {
       if (text.includes("SELECT mimetype")) {
         return Promise.resolve({
-          rows: [{ mimetype: "text/html", data: Buffer.from("<h1>Old</h1>"), is_public: true, queries: null }],
+          rows: [{ mimetype: "text/html", data: Buffer.from("<h1>Old</h1>"), queries: null }],
           rowCount: 1,
         } as unknown as QueryResult);
       }
-      if (text.includes("MAX(version)")) {
+      if (text.includes("SELECT version, visibility, tokens")) {
         return Promise.resolve({
-          rows: [{ max_version: 3 }],
+          rows: [{ version: 3, visibility: "protected", tokens }],
           rowCount: 1,
         } as unknown as QueryResult);
       }
@@ -738,24 +843,27 @@ describe("restorePageVersion", () => {
 
     expect(result).toMatch(/restored from version 2 as version 4/);
     expect(insertedRows).toHaveLength(1);
-    // version = max(3) + 1 = 4 is the last positional parameter.
+    // version = latest(3) + 1 = 4 is the last positional parameter.
     expect(insertedRows[0].values[insertedRows[0].values.length - 1]).toBe(4);
     // mimetype carried from source.
     expect(insertedRows[0].values[1]).toBe("text/html");
+    // Current visibility and tokens are kept rather than taken from the source.
+    expect(insertedRows[0].values[3]).toBe("protected");
+    expect(insertedRows[0].values[4]).toBe(JSON.stringify(tokens));
   });
 
-  it("handles null max_version (no existing rows) by starting at version 1", async () => {
+  it("restores a deleted page as private with no tokens", async () => {
     const insertedRows: Array<{ text: string; values: unknown[] }> = [];
     const pool = makeMockPool((text, values) => {
       if (text.includes("SELECT mimetype")) {
         return Promise.resolve({
-          rows: [{ mimetype: "text/html", data: Buffer.from("content"), is_public: false, queries: null }],
+          rows: [{ mimetype: "text/html", data: Buffer.from("content"), queries: null }],
           rowCount: 1,
         } as unknown as QueryResult);
       }
-      if (text.includes("MAX(version)")) {
+      if (text.includes("SELECT version, visibility, tokens")) {
         return Promise.resolve({
-          rows: [{ max_version: null }],
+          rows: [{ version: 4, visibility: "private", tokens: {} }],
           rowCount: 1,
         } as unknown as QueryResult);
       }
@@ -769,7 +877,161 @@ describe("restorePageVersion", () => {
     const result = await restorePageVersion(pool, "about", 1);
 
     expect(result).toMatch(/version 1/);
-    expect(insertedRows[0].values[insertedRows[0].values.length - 1]).toBe(1);
+    expect(insertedRows[0].values[3]).toBe("private");
+    expect(insertedRows[0].values[4]).toBe("{}");
+    expect(insertedRows[0].values[insertedRows[0].values.length - 1]).toBe(5);
+  });
+
+  it("restoring a tombstone version leaves the page private with no tokens", async () => {
+    const insertedRows: Array<{ text: string; values: unknown[] }> = [];
+    const pool = makeMockPool((text, values) => {
+      if (text.includes("SELECT mimetype")) {
+        return Promise.resolve({
+          rows: [{ mimetype: "text/html", data: Buffer.alloc(0), queries: null }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      if (text.includes("SELECT version, visibility, tokens")) {
+        return Promise.resolve({
+          rows: [{ version: 5, visibility: "protected", tokens: { watch: "a".repeat(64) } }],
+          rowCount: 1,
+        } as unknown as QueryResult);
+      }
+      if (text.includes("INSERT INTO pages")) {
+        insertedRows.push({ text, values: values ?? [] });
+        return Promise.resolve({ rows: [], rowCount: 1 } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+    });
+
+    const result = await restorePageVersion(pool, "about", 4);
+
+    expect(result).toMatch(/version 4/);
+    expect(insertedRows[0].values[3]).toBe("private");
+    expect(insertedRows[0].values[4]).toBe("{}");
+  });
+});
+
+describe("page token storage", () => {
+  interface LatestPage {
+    version: number;
+    mimetype: string;
+    data: Buffer;
+    visibility: "private" | "protected" | "public";
+    tokens: Record<string, string>;
+    queries: Record<string, string> | null;
+    mutations: Record<string, string> | null;
+    headers: Record<string, string> | null;
+  }
+
+  function makeTokenPool(initial: LatestPage): { pool: Pool; inserts: Array<{ text: string; values: unknown[] }>; getLatest: () => LatestPage } {
+    const inserts: Array<{ text: string; values: unknown[] }> = [];
+    let latest = initial;
+    const pool = makeMockPool((text, values) => {
+      if (text.includes("SELECT version, mimetype, data, visibility, tokens")) {
+        return Promise.resolve({ rows: [latest], rowCount: 1 } as unknown as QueryResult);
+      }
+      if (text.includes("INSERT INTO pages")) {
+        const insertValues = values ?? [];
+        inserts.push({ text, values: insertValues });
+        latest = {
+          version: insertValues[8] as number,
+          mimetype: insertValues[1] as string,
+          data: insertValues[2] as Buffer,
+          visibility: insertValues[3] as "private" | "protected" | "public",
+          tokens: JSON.parse(insertValues[4] as string) as Record<string, string>,
+          queries: insertValues[5] === null ? null : JSON.parse(insertValues[5] as string) as Record<string, string>,
+          mutations: insertValues[6] === null ? null : JSON.parse(insertValues[6] as string) as Record<string, string>,
+          headers: insertValues[7] === null ? null : JSON.parse(insertValues[7] as string) as Record<string, string>,
+        };
+        return Promise.resolve({ rows: [], rowCount: 1 } as unknown as QueryResult);
+      }
+      return Promise.resolve({ rows: [], rowCount: 0 } as unknown as QueryResult);
+    });
+    return { pool, inserts, getLatest: () => latest };
+  }
+
+  it("inserts a new version copying the latest page with the new token map and refuses duplicates", async () => {
+    const initial: LatestPage = {
+      version: 2,
+      mimetype: "text/html",
+      data: Buffer.from("content"),
+      visibility: "protected",
+      tokens: {},
+      queries: { q: "SELECT 1" },
+      mutations: { m: "UPDATE t SET x = 1" },
+      headers: { "X-Test": "1" },
+    };
+    const { pool, inserts } = makeTokenPool(initial);
+
+    expect(await createPageToken(pool, "map", "watch", "a".repeat(64))).toBe("created");
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0].values).toEqual([
+      "map",
+      "text/html",
+      initial.data,
+      "protected",
+      JSON.stringify({ watch: "a".repeat(64) }),
+      JSON.stringify({ q: "SELECT 1" }),
+      JSON.stringify({ m: "UPDATE t SET x = 1" }),
+      JSON.stringify({ "X-Test": "1" }),
+      3,
+    ]);
+    expect(await createPageToken(pool, "map", "watch", "b".repeat(64))).toBe("token_exists");
+    expect(inserts).toHaveLength(1);
+  });
+
+  it("refuses to create a token unless the page exists and is protected", async () => {
+    const { pool } = makeTokenPool({
+      version: 1,
+      mimetype: "text/html",
+      data: Buffer.from("content"),
+      visibility: "private",
+      tokens: {},
+      queries: null,
+      mutations: null,
+      headers: null,
+    });
+
+    expect(await createPageToken(pool, "map", "watch", "a".repeat(64))).toBe("not_protected");
+
+    const missingPool = makeMockPool(() =>
+      Promise.resolve({
+        rows: [{
+          version: 1,
+          mimetype: "text/html",
+          data: Buffer.alloc(0),
+          visibility: "protected",
+          tokens: {},
+          queries: null,
+          mutations: null,
+          headers: null,
+        }],
+        rowCount: 1,
+      } as unknown as QueryResult),
+    );
+    expect(await createPageToken(missingPool, "map", "watch", "a".repeat(64))).toBe("page_not_found");
+  });
+
+  it("deletes a token by inserting a new version and reports an unknown name", async () => {
+    const initial: LatestPage = {
+      version: 3,
+      mimetype: "text/html",
+      data: Buffer.from("content"),
+      visibility: "protected",
+      tokens: { watch: "a".repeat(64), phone: "b".repeat(64) },
+      queries: null,
+      mutations: null,
+      headers: null,
+    };
+    const { pool, inserts } = makeTokenPool(initial);
+
+    expect(await deletePageToken(pool, "map", "missing")).toBe("token_not_found");
+    expect(inserts).toHaveLength(0);
+    expect(await deletePageToken(pool, "map", "watch")).toBe("deleted");
+    expect(inserts).toHaveLength(1);
+    expect(inserts[0].values[4]).toBe(JSON.stringify({ phone: "b".repeat(64) }));
+    expect(inserts[0].values[8]).toBe(4);
   });
 });
 
