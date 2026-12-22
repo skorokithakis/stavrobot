@@ -888,6 +888,20 @@ const pageAccessFixtures: Record<string, PageFixture> = {
   pub: { visibility: "public", queries: { q: "SELECT 1" }, mutations: { m: "UPDATE t SET x = 1" } },
 };
 
+describe("agents page access", () => {
+  it("returns 401 without the main password, without querying", async () => {
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const server = await startServer({ password: "secret" } as unknown as Config, pool);
+    try {
+      const response = await sendRawRequest(server, "GET /settings/agents HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(response.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(vi.mocked(pool.query)).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe("page access rules", () => {
   it("restricts a protected page to its own token and gives it a page-specific realm", async () => {
     const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));

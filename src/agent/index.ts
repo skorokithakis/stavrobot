@@ -57,6 +57,7 @@ import {
 } from "./compaction.js";
 import {
   filterToolsForSubagent,
+  allowsAllTools,
   buildPluginAccessMap,
   fetchPluginList,
   fetchPluginDetails,
@@ -556,6 +557,35 @@ export function wrapToolWithLogging(tool: AgentTool): AgentTool {
   };
 }
 
+export function buildAgentTools(config: Config, pool: pg.Pool): AgentTool[] {
+  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createManageScriptsTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createManageStoredFilesTool(pool), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
+  tools.push(
+    createManagePluginsTool({ coderEnabled: config.coder !== undefined }),
+    createRunPluginToolTool(pool, () => currentAgentId),
+  );
+  if (config.coder !== undefined) {
+    tools.push(
+      createRequestCodingTaskTool(),
+    );
+  }
+  if (config.signal !== undefined) {
+    tools.push(createSendSignalMessageTool(pool, config));
+  }
+  if (config.telegram !== undefined) {
+    tools.push(createSendTelegramMessageTool(pool, config));
+  }
+  if (config.whatsapp !== undefined) {
+    tools.push(createSendWhatsappMessageTool(pool, config));
+  }
+  if (config.email !== undefined && config.email.smtpHost !== undefined) {
+    tools.push(createSendEmailTool(pool, config));
+  }
+  // Registered unconditionally: it needs no channel configuration of its own,
+  // and it reports an unusable set-up (an http publicHostname) as a tool error.
+  tools.push(createSendBotMessageTool(pool, config));
+  return tools;
+}
+
 export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent> {
   const DEFAULT_CONTEXT_WINDOW = 200000;
   const DEFAULT_MAX_TOKENS = 8192;
@@ -590,32 +620,6 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
   if (knownModel === undefined && config.baseUrl === undefined) {
     log.warn(`[stavrobot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
   }
-  const tools = [createExecuteSqlTool(pool), createManageKnowledgeTool(pool, () => currentAgentId), createManageCronTool(pool, () => currentAgentId), createManageScriptsTool(pool, () => currentAgentId), createRunPythonTool(), createManagePagesTool(pool), createManageUploadsTool(), createManageStoredFilesTool(pool), createSearchTool(pool, () => currentAgentId, config.embeddings), createManageFilesTool(), createManageInterlocutorsTool(pool), createManageAgentsTool(pool), createSendAgentMessageTool(pool, () => currentAgentId)];
-  tools.push(
-    createManagePluginsTool({ coderEnabled: config.coder !== undefined }),
-    createRunPluginToolTool(pool, () => currentAgentId),
-  );
-  if (config.coder !== undefined) {
-    tools.push(
-      createRequestCodingTaskTool(),
-    );
-  }
-  if (config.signal !== undefined) {
-    tools.push(createSendSignalMessageTool(pool, config));
-  }
-  if (config.telegram !== undefined) {
-    tools.push(createSendTelegramMessageTool(pool, config));
-  }
-  if (config.whatsapp !== undefined) {
-    tools.push(createSendWhatsappMessageTool(pool, config));
-  }
-  if (config.email !== undefined && config.email.smtpHost !== undefined) {
-    tools.push(createSendEmailTool(pool, config));
-  }
-  // Registered unconditionally: it needs no channel configuration of its own,
-  // and it reports an unusable set-up (an http publicHostname) as a tool error.
-  tools.push(createSendBotMessageTool(pool, config));
-
   const effectiveBasePrompt = (config.customPrompt !== undefined
     ? `${config.baseSystemPrompt}\n\n${config.customPrompt}`
     : config.baseSystemPrompt) + buildPromptSuffix(config.publicHostname);
@@ -644,7 +648,7 @@ export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent>
       systemPrompt: effectiveBasePrompt,
       model,
       thinkingLevel: (config.thinkingLevel ?? "high") as ThinkingLevel,
-      tools: tools.map(wrapToolWithLogging),
+      tools: buildAgentTools(config, pool).map(wrapToolWithLogging),
       messages: [],
     },
     streamFn,
@@ -1102,7 +1106,7 @@ async function runHandlePrompt(
       const allowedTools = subagentRow?.allowedTools ?? [];
       const allowedPlugins = subagentRow?.allowedPlugins ?? [];
       // A wildcard means all tools are allowed (should only be the main agent in practice).
-      if (!allowedTools.includes("*")) {
+      if (!allowsAllTools(allowedTools)) {
         const filteredTools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins);
         agent.state.tools = filteredTools;
         toolsWereSwapped = true;

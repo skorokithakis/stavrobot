@@ -487,6 +487,21 @@ html,body{margin:0;padding:0}
 .sb-centered{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:40px 16px}
 .sb-auth-card{width:100%;max-width:480px}
 
+/* ---------- Agents ---------- */
+.sb-agent{overflow-wrap:anywhere}
+.sb-agent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 24px}
+.sb-item-group{display:flex;flex-direction:column;gap:8px;min-width:0}
+.sb-item-group > h3{margin:0}
+.sb-agent .sb-card-h > span{white-space:nowrap}
+.sb-item{display:flex;flex-direction:column;gap:2px;font-size:14px}
+.sb-item-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.sb-pre{white-space:pre-wrap}
+.sb-agent summary{cursor:pointer}
+.sb-agent details > .sb-value-block{margin-top:8px}
+@media (max-width:768px){
+.sb-agent-grid{grid-template-columns:minmax(0,1fr)}
+}
+
 /* ---------- Config editor ---------- */
 .sb-config-save-mobile{display:none}
 

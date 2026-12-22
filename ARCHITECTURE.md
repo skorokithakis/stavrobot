@@ -256,15 +256,18 @@ first (`ON CONFLICT (id) DO NOTHING`) so the backfill satisfies the foreign key;
 
 ### Tool filtering for subagents
 Subagents have `allowed_tools TEXT[]` and `allowed_plugins TEXT[]` in the DB.
+A `*` entry in `allowed_tools` skips the filtering (`allowsAllTools()`), so such an agent
+gets every tool. Otherwise `buildToolAccessMap()` parses the list and
 `filterToolsForSubagent()` wraps tool `execute` functions to enforce action-level
 restrictions (e.g. `"manage_interlocutors.list"` allows only the `list` action).
-`run_plugin_tool` visibility is controlled by `allowed_plugins`, not `allowed_tools`: the
-tool is hidden when `allowed_plugins` is empty. The actual plugin and tool allow-list
+In a filtered list, `run_plugin_tool` visibility is controlled by `allowed_plugins`, not
+`allowed_tools`: the tool is hidden when `allowed_plugins` is empty. With `*` in
+`allowed_tools` it is present even without plugin grants. In both cases the actual plugin and tool allow-list
 is enforced at call time by the shared `preparePluginToolCall` and
 `runPreparedPluginTool` functions, the same way for the main agent and subagents.
 The main agent (id=1) always has `allowed_tools = '{*}'` and `allowed_plugins = '{*}'`.
-Subagents never get `send_agent_message` or `manage_scripts`, even if `allowed_tools`
-lists them. They report to the main agent through their final text response (see
+A filtered list never includes `send_agent_message` or `manage_scripts`, even if
+`allowed_tools` names them; with `*` in `allowed_tools` the subagent gets both. Subagents report to the main agent through their final text response (see
 "Subagent reports" below).
 `manage_knowledge` is always granted to every subagent in full, regardless of
 `allowed_tools`, so each agent can keep private memories and a scratchpad.
@@ -1558,9 +1561,18 @@ public.
 ### Pages
 
 - `GET /` is the Overview (chat) page. `GET /settings` is the Settings screen, which
-  links to Config, Approvals, provider login, and the Signal captcha; the desktop
+  links to Config, Agents, Approvals, provider login, and the Signal captcha; the desktop
   sidebar reaches the same destinations directly, except Approvals, which is linked
   from the Settings screen only.
+- `GET /settings/agents` is a read-only, server-rendered page (no page script, no JSON
+  API) listing each subagent with its effective tools and plugins, contacts, cron entries,
+  last message time and system prompt. It shares `buildToolAccessMap`,
+  `allowsAllTools` and `buildPluginAccessMap` with enforcement, and runs four queries
+  whatever the number of agents. It does not ask plugin-runner whether a listed plugin is
+  installed. A granted core tool that `buildAgentTools()` does not register (for example a
+  send tool for a channel that is not configured) is listed as not available. Times are in
+  the server's time zone. On mobile it has no tab of its own and
+  keeps the Settings tab active.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
   `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
   remaining pages. `GET /plugins` redirects to `/settings/plugins`.
@@ -2173,6 +2185,7 @@ its notification. The app and the bridge share the work:
 | `src/stored-files-tool.ts` | `manage_stored_files` tool (save, list, get, delete) |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |
 | `src/approvals.ts` | Approval check before `run_plugin_tool` reaches plugin-runner; pending requests with their secrets (in memory) and grants (JSON file); `approve()` (Telegram, by request ID), `approveWithSecret()` (web, by secret) and `revoke()` |
+| `src/agents-page.ts` | `GET /settings/agents` read-only subagent page |
 | `src/approvals-page.ts` | `GET /approvals` page and the `/api/approvals` endpoints |
 | `src/approval-notifier.ts` | Text of an approval request and its delivery to the owner on one channel |
 | `src/owner-channel.ts` | Choice of the channel used to reach the owner |

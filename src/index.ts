@@ -55,6 +55,7 @@ import {
 import { serveSignalCaptchaPage, handleSignalCaptchaSubmit } from "./signal-captcha.js";
 import { initializeWhatsApp } from "./whatsapp.js";
 import { serveHomePage } from "./home.js";
+import { serveAgentsPage } from "./agents-page.js";
 import { serveSharedStylesheet, serveFontFile } from "./assets.js";
 import { handleEmailWebhookRequest } from "./email.js";
 import { handlePebbleIndexWebhookRequest } from "./pebble-index.js";
@@ -1058,6 +1059,8 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handlePluginRemoveRequest(request, response);
     } else if (request.method === "POST" && pathname === "/api/settings/plugins/configure") {
       void handlePluginConfigureRequest(request, response);
+    } else if (request.method === "GET" && pathname === "/settings/agents") {
+      void serveAgentsPage(response, config, pool);
     } else if (request.method === "GET" && pathname === "/settings/config") {
       serveConfigSettingsPage(response, config);
     } else if (request.method === "GET" && pathname === "/approvals") {

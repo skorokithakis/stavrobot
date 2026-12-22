@@ -5,19 +5,39 @@ import { toolError } from "../tool-result.js";
 
 const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
 
+// A wildcard in allowed_tools skips subagent tool filtering altogether, so the
+// agent also gets the tools buildToolAccessMap never grants.
+export function allowsAllTools(allowedTools: string[]): boolean {
+  return allowedTools.includes("*");
+}
+
 /**
- * Parses an allowed_tools list and returns the filtered (and possibly wrapped)
- * tool list for a subagent. `send_agent_message` is always excluded, even if
- * `allowedTools` lists it: a subagent's final text response is delivered to the
- * main agent automatically, so the tool would only produce duplicate reports.
- * `manage_scripts` is also always excluded: scripts are main-agent-only.
- * `manage_knowledge` is always included unscoped, because every agent needs
- * private memory and a scratchpad.
+ * Parses a subagent's allowed_tools list into the core tools it is granted: a
+ * map of toolName -> Set<action> | "*".
  *
  * Entries without a dot grant full access to that tool. Entries with a dot
  * (e.g. "manage_interlocutors.list") restrict the tool to only the named
  * action. Multiple dotted entries for the same tool combine. A bare name
  * takes precedence over any dotted entries for the same tool.
+ *
+ * `send_agent_message` is never granted: a subagent's final text response is
+ * delivered to the main agent automatically, so the tool would only produce
+ * duplicate reports. `manage_scripts` is never granted: scripts are
+ * main-agent-only. `manage_knowledge` is always granted unscoped, because every
+ * agent needs private memory and a scratchpad. `run_plugin_tool` is not part of
+ * the map because its visibility is controlled by allowed_plugins.
+ */
+export function buildToolAccessMap(allowedTools: string[]): Map<string, Set<string> | "*"> {
+  const map = buildPluginAccessMap(allowedTools);
+  map.delete("send_agent_message");
+  map.delete("manage_scripts");
+  map.delete("run_plugin_tool");
+  map.set("manage_knowledge", "*");
+  return map;
+}
+
+/**
+ * Returns the filtered (and possibly wrapped) tool list for a subagent.
  *
  * `run_plugin_tool` visibility is controlled exclusively by `allowedPlugins`, not
  * by `allowedTools`: it is hidden when `allowedPlugins` is empty. Access
@@ -25,64 +45,24 @@ const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
  * (and for the main agent alike), not here.
  */
 export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[], allowedPlugins: string[]): AgentTool[] {
-  const fullyAllowed = new Set<string>();
-  const actionMap = new Map<string, Set<string>>();
-
-  for (const entry of allowedTools) {
-    const dotIndex = entry.indexOf(".");
-    if (dotIndex === -1) {
-      // run_plugin_tool is controlled by allowedPlugins, not allowedTools.
-      if (entry !== "run_plugin_tool") {
-        fullyAllowed.add(entry);
-      }
-    } else {
-      const toolName = entry.slice(0, dotIndex);
-      const action = entry.slice(dotIndex + 1);
-      if (!actionMap.has(toolName)) {
-        actionMap.set(toolName, new Set());
-      }
-      actionMap.get(toolName)!.add(action);
-    }
-  }
-
+  const toolAccess = buildToolAccessMap(allowedTools);
   const result: AgentTool[] = [];
 
   for (const tool of tools) {
-    if (tool.name === "send_agent_message") {
-      // Subagents never get send_agent_message, even if allowedTools lists it.
-      continue;
-    }
-    if (tool.name === "manage_scripts") {
-      // Scripts are managed by the main agent only, never by subagents.
-      continue;
-    }
-
-    if (tool.name === "manage_knowledge") {
-      // Every agent needs private memory and a scratchpad, so this tool is
-      // always granted in full, regardless of allowedTools.
-      result.push(tool);
-      continue;
-    }
-
     if (tool.name === "run_plugin_tool") {
-      // run_plugin_tool is visible when the agent has any plugin access; the
-      // per-plugin and per-tool check runs in the shared call function.
-      if (allowedPlugins.length === 0) {
-        continue;
+      if (allowedPlugins.length > 0) {
+        result.push(tool);
       }
-      result.push(tool);
       continue;
     }
 
-    if (fullyAllowed.has(tool.name)) {
-      // Bare name entry: include as-is, all actions allowed.
+    const access = toolAccess.get(tool.name);
+    if (access === "*") {
       result.push(tool);
-    } else if (actionMap.has(tool.name)) {
-      // Dotted entries only: wrap execute to enforce action-level filtering.
-      const allowedActions = actionMap.get(tool.name)!;
+    } else if (access !== undefined) {
       const toolName = tool.name;
       const originalExecute = tool.execute;
-      const list = [...allowedActions].sort().join(", ");
+      const list = [...access].sort().join(", ");
       const wrappedTool: AgentTool = {
         ...tool,
         description: `${tool.description} (Restricted to actions: ${list}.)`,
@@ -91,7 +71,7 @@ export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[
           if (typeof action !== "string") {
             return toolError(`Tool "${toolName}" requires an action parameter because it is scoped to specific actions. Allowed actions: ${list}.`);
           }
-          if (!allowedActions.has(action)) {
+          if (!access.has(action)) {
             return toolError(`Action "${action}" is not allowed on tool "${toolName}". Allowed actions: ${list}.`);
           }
           return originalExecute(toolCallId, params, signal, onUpdate);
@@ -99,7 +79,6 @@ export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[
       };
       result.push(wrappedTool);
     }
-    // Otherwise: tool is not in the whitelist, exclude it.
   }
 
   return result;

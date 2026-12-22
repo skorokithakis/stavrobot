@@ -528,9 +528,10 @@ These require auth.
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
-`/settings/plugins`, `/settings/allowlist`, `/approvals` (reached from the Settings
-screen), and `/signal/captcha` serve the HTML pages that
-use the endpoints above. `/plugins` redirects to `/settings/plugins`. The web chat on the
+`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` (reached from the
+Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
+endpoints above; that one is a read-only, server-rendered list of subagents with their tools,
+plugins, contacts, scheduled jobs and instructions. `/plugins` redirects to `/settings/plugins`. The web chat on the
 overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
 10 MB limit per file and an 18 MB limit per message.
 

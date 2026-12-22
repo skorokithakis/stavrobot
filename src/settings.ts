@@ -1226,6 +1226,9 @@ export function serveAllowlistPage(response: http.ServerResponse, config: Config
 const CONFIG_ICON =
   '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"></path><circle cx="15" cy="6" r="2"></circle><circle cx="9" cy="12" r="2"></circle><circle cx="17" cy="18" r="2"></circle></svg>';
 
+const AGENTS_ICON =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><circle cx="9" cy="8" r="4"></circle><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M18 14.5a7 7 0 0 1 4 6.5"></path></svg>';
+
 const APPROVALS_ICON =
   '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><path d="M9 12l2 2 4-5"></path><rect x="4" y="4" width="16" height="16" rx="4"></rect></svg>';
 
@@ -1250,6 +1253,7 @@ export function serveSettingsHubPage(response: http.ServerResponse, config: Conf
     <span class="sb-label" id="settings-bot" style="padding-left:4px">Bot</span>
     <div class="sb-card" style="overflow:hidden">
       ${renderSettingsLink("/settings/config", CONFIG_ICON, "Config", "Edit config.toml. Saving restarts the bot.")}
+      ${renderSettingsLink("/settings/agents", AGENTS_ICON, "Agents", "See what each subagent can use.")}
       ${renderSettingsLink("/approvals", APPROVALS_ICON, "Approvals", "See plugin tool calls that are waiting, or revoke an approval.")}
     </div>
   </section>

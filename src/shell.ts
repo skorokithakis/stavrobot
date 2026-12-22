@@ -2,6 +2,7 @@ export type NavKey =
   | "overview"
   | "allowlist"
   | "plugins"
+  | "agents"
   | "database"
   | "config"
   | "settings";
@@ -16,6 +17,7 @@ const DESKTOP_NAV_ITEMS: NavItem[] = [
   { key: "overview", label: "Overview", href: "/" },
   { key: "allowlist", label: "Allowlist", href: "/settings/allowlist" },
   { key: "plugins", label: "Plugins", href: "/settings/plugins" },
+  { key: "agents", label: "Agents", href: "/settings/agents" },
   { key: "database", label: "Database", href: "/explorer" },
   { key: "config", label: "Config", href: "/settings/config" },
   { key: "settings", label: "Settings", href: "/settings" },
@@ -34,6 +36,8 @@ const ICON_PATHS: Record<NavKey, string> = {
   allowlist: '<path d="M12 3 4 6v6c0 4.5 3.4 8.2 8 9 4.6-.8 8-4.5 8-9V6z"></path>',
   plugins:
     '<path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"></path>',
+  agents:
+    '<circle cx="9" cy="8" r="4"></circle><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M18 14.5a7 7 0 0 1 4 6.5"></path>',
   database:
     '<ellipse cx="12" cy="5" rx="8" ry="3"></ellipse><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"></path>',
   config:
@@ -82,12 +86,12 @@ function renderDesktopNav(active: NavKey): string {
   }).join("\n");
 }
 
-// On mobile, Config is a sub-page of Settings, so it keeps the Settings tab active.
+// On mobile, Agents and Config are sub-pages of Settings, so they keep the Settings tab active.
 function isMobileTabActive(item: NavItem, active: NavKey): boolean {
   if (item.key === active) {
     return true;
   }
-  return item.key === "settings" && active === "config";
+  return item.key === "settings" && (active === "agents" || active === "config");
 }
 
 function renderMobileTabs(active: NavKey): string {
