@@ -57,7 +57,6 @@ import {
 } from "./compaction.js";
 import {
   filterToolsForSubagent,
-  allowsAllTools,
   buildPluginAccessMap,
   fetchPluginList,
   fetchPluginDetails,
@@ -1105,12 +1104,8 @@ async function runHandlePrompt(
     if (!isMainAgent) {
       const allowedTools = subagentRow?.allowedTools ?? [];
       const allowedPlugins = subagentRow?.allowedPlugins ?? [];
-      // A wildcard means all tools are allowed (should only be the main agent in practice).
-      if (!allowsAllTools(allowedTools)) {
-        const filteredTools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins);
-        agent.state.tools = filteredTools;
-        toolsWereSwapped = true;
-      }
+      agent.state.tools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins);
+      toolsWereSwapped = true;
     }
 
     // Extra tools belong to this turn only, and they are appended after the

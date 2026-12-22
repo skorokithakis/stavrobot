@@ -1,7 +1,7 @@
 import http from "http";
 import type pg from "pg";
 import { buildAgentTools } from "./agent/index.js";
-import { allowsAllTools, buildPluginAccessMap, buildToolAccessMap } from "./agent/plugins.js";
+import { buildPluginAccessMap, buildToolAccessMap } from "./agent/plugins.js";
 import type { Config } from "./config.js";
 import { getMainAgentId, listAgents, listCronEntries, type Agent, type CronEntry } from "./database.js";
 import { log } from "./log.js";
@@ -64,9 +64,6 @@ function renderGrant(name: string, access: Set<string> | "*", allText: string, n
 }
 
 function renderTools(allowedTools: string[], registeredTools: Set<string>): string {
-  if (allowsAllTools(allowedTools)) {
-    return renderGroup("Tools", [renderItem("All tools", ["Includes send_agent_message and manage_scripts"])]);
-  }
   const grants = [...buildToolAccessMap(allowedTools)].sort(([first], [second]) => first.localeCompare(second));
   return renderGroup(
     "Tools",

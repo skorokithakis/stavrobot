@@ -1,6 +1,8 @@
 import type http from "http";
 import type pg from "pg";
 import { describe, expect, it, vi } from "vitest";
+import { buildAgentTools } from "./agent/index.js";
+import { filterToolsForSubagent } from "./agent/plugins.js";
 import { serveAgentsPage } from "./agents-page.js";
 import type { Config } from "./config.js";
 
@@ -96,12 +98,17 @@ describe("serveAgentsPage — effective permissions", (): void => {
     );
   });
 
-  it("treats a wildcard mixed with other entries as access to everything", async (): Promise<void> => {
+  it("lists the same tools as enforcement for wildcard and forbidden grants", async (): Promise<void> => {
+    const allowedTools = [null, "*", "execute_sql", "manage_scripts", "db_search", "manage_uploads.read"] as unknown as string[];
     const html = await render({
-      agents: [makeAgentRow({ allowed_tools: ["db_search", "*"], allowed_plugins: ["weather.get_forecast", "*"] })],
+      agents: [makeAgentRow({ allowed_tools: allowedTools, allowed_plugins: ["weather.get_forecast", "*"] })],
     });
+    const enforced = filterToolsForSubagent(buildAgentTools({} as Config, makePool({})), allowedTools, []);
 
-    expect(groupText(html, "Tools")).toBe("Tools All tools Includes send_agent_message and manage_scripts");
+    expect(groupText(html, "Tools")).toBe(
+      "Tools db_search All actions manage_knowledge All actions manage_uploads Only read",
+    );
+    expect(enforced.map((tool) => tool.name).sort()).toEqual(["db_search", "manage_knowledge", "manage_uploads"]);
     expect(groupText(html, "Plugins")).toBe("Plugins All plugins");
   });
 });
@@ -127,7 +134,7 @@ describe("serveAgentsPage — escaping", (): void => {
     });
 
     expect(html).not.toContain("<img");
-    for (const field of ["name", "prompt", "tool", "action", "plugin", "plugintool", "contact", "identifier", "schedule", "note", "script"]) {
+    for (const field of ["name", "prompt", "action", "plugin", "plugintool", "contact", "identifier", "schedule", "note", "script"]) {
       expect(html).toContain(`alt=&quot;${field}&quot;`);
     }
   });

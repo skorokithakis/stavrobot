@@ -478,41 +478,63 @@ describe("buildPluginAccessMap (properties)", () => {
 
 describe("filterToolsForSubagent", () => {
   it("excludes tools not in the allowed list", () => {
-    const tools = [makeTool("execute_sql"), makeTool("manage_cron"), makeTool("send_agent_message")];
-    const result = filterToolsForSubagent(tools, ["execute_sql"], []);
-    expect(result.map((t) => t.name)).toEqual(["execute_sql"]);
+    const tools = [makeTool("db_search"), makeTool("manage_cron"), makeTool("send_agent_message")];
+    const result = filterToolsForSubagent(tools, ["db_search"], []);
+    expect(result.map((t) => t.name)).toEqual(["db_search"]);
   });
 
   it.each([
-    { label: "allowedTools lists it", allowedTools: ["execute_sql", "send_agent_message"], expected: ["execute_sql"] },
+    "execute_sql",
+    "manage_interlocutors",
+    "manage_pages",
+    "manage_agents",
+    "manage_plugins",
+    "request_coding_task",
+    "send_agent_message",
+    "manage_scripts",
+  ])("does not grant %s by name or by action without a wildcard", (name) => {
+    const result = filterToolsForSubagent([makeTool(name)], [name, `${name}.list`], []);
+    expect(result).toEqual([]);
+  });
+
+  it("keeps action restrictions when a wildcard and forbidden entries are listed too", async () => {
+    const tools = [makeTool("execute_sql"), makeTool("manage_uploads"), makeTool("db_search")];
+    const result = filterToolsForSubagent(tools, ["*", "execute_sql", "manage_uploads.read"], []);
+    expect(result.map((t) => t.name)).toEqual(["manage_uploads"]);
+    await result[0].execute("id1", { action: "delete" });
+    expect(tools[1].execute).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "allowedTools lists it", allowedTools: ["db_search", "send_agent_message"], expected: ["db_search"] },
     { label: "it is the only allowed tool", allowedTools: ["send_agent_message"], expected: [] },
     { label: "allowedTools is empty", allowedTools: [], expected: [] },
   ])("excludes send_agent_message when $label", ({ allowedTools, expected }) => {
-    const tools = [makeTool("execute_sql"), makeTool("send_agent_message")];
+    const tools = [makeTool("db_search"), makeTool("send_agent_message")];
     const result = filterToolsForSubagent(tools, allowedTools, []);
     expect(result.map((t) => t.name)).toEqual(expected);
   });
 
   it.each([
-    { label: "allowedTools lists it", allowedTools: ["execute_sql", "manage_scripts"], expected: ["execute_sql"] },
+    { label: "allowedTools lists it", allowedTools: ["db_search", "manage_scripts"], expected: ["db_search"] },
     { label: "a dotted entry names it", allowedTools: ["manage_scripts.run"], expected: [] },
     { label: "allowedTools is empty", allowedTools: [], expected: [] },
   ])("excludes manage_scripts when $label", ({ allowedTools, expected }) => {
-    const tools = [makeTool("execute_sql"), makeTool("manage_scripts")];
+    const tools = [makeTool("db_search"), makeTool("manage_scripts")];
     const result = filterToolsForSubagent(tools, allowedTools, []);
     expect(result.map((t) => t.name)).toEqual(expected);
   });
 
   it("includes a tool as-is when a bare name is given", async () => {
-    const tool = makeTool("manage_interlocutors");
-    const result = filterToolsForSubagent([tool], ["manage_interlocutors"], []);
+    const tool = makeTool("manage_uploads");
+    const result = filterToolsForSubagent([tool], ["manage_uploads"], []);
     expect(result[0]).toBe(tool);
   });
 
   it("wraps execute for dotted entries and allows the listed action", async () => {
-    const tool = makeTool("manage_interlocutors");
-    const result = filterToolsForSubagent([tool], ["manage_interlocutors.list"], []);
-    const wrapped = result.find((t) => t.name === "manage_interlocutors");
+    const tool = makeTool("manage_uploads");
+    const result = filterToolsForSubagent([tool], ["manage_uploads.list"], []);
+    const wrapped = result.find((t) => t.name === "manage_uploads");
     expect(wrapped).toBeDefined();
     // The wrapped tool should not be the original object.
     expect(wrapped).not.toBe(tool);
@@ -522,9 +544,9 @@ describe("filterToolsForSubagent", () => {
   });
 
   it("wraps execute and rejects a disallowed action", async () => {
-    const tool = makeTool("manage_interlocutors");
-    const result = filterToolsForSubagent([tool], ["manage_interlocutors.list"], []);
-    const wrapped = result.find((t) => t.name === "manage_interlocutors");
+    const tool = makeTool("manage_uploads");
+    const result = filterToolsForSubagent([tool], ["manage_uploads.list"], []);
+    const wrapped = result.find((t) => t.name === "manage_uploads");
     const response = await wrapped!.execute("id1", { action: "create" }) as AgentToolResult<{ message: string }>;
     expect(response.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("not allowed") });
     expect(response.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("create") });
@@ -532,9 +554,9 @@ describe("filterToolsForSubagent", () => {
   });
 
   it("combines multiple dotted entries for the same tool", async () => {
-    const tool = makeTool("manage_interlocutors");
-    const result = filterToolsForSubagent([tool], ["manage_interlocutors.list", "manage_interlocutors.create"], []);
-    const wrapped = result.find((t) => t.name === "manage_interlocutors");
+    const tool = makeTool("manage_uploads");
+    const result = filterToolsForSubagent([tool], ["manage_uploads.list", "manage_uploads.create"], []);
+    const wrapped = result.find((t) => t.name === "manage_uploads");
     // Both allowed actions should pass through.
     await wrapped!.execute("id1", { action: "list" });
     await wrapped!.execute("id2", { action: "create" });
@@ -545,10 +567,10 @@ describe("filterToolsForSubagent", () => {
   });
 
   it("bare name takes precedence over dotted entries for the same tool", async () => {
-    const tool = makeTool("manage_interlocutors");
+    const tool = makeTool("manage_uploads");
     // Both a bare name and a dotted entry are present.
-    const result = filterToolsForSubagent([tool], ["manage_interlocutors", "manage_interlocutors.list"], []);
-    const included = result.find((t) => t.name === "manage_interlocutors");
+    const result = filterToolsForSubagent([tool], ["manage_uploads", "manage_uploads.list"], []);
+    const included = result.find((t) => t.name === "manage_uploads");
     // The bare name wins: the original tool object is returned unchanged.
     expect(included).toBe(tool);
   });
@@ -557,25 +579,25 @@ describe("filterToolsForSubagent", () => {
     { label: "no action param", params: { query: "SELECT 1" } },
     { label: "action: undefined", params: { action: undefined } },
   ])("rejects calls with $label when tool is action-scoped", async ({ params }) => {
-    const tool = makeTool("some_tool");
-    const result = filterToolsForSubagent([tool], ["some_tool.list"], []);
-    const wrapped = result.find((t) => t.name === "some_tool");
+    const tool = makeTool("run_python");
+    const result = filterToolsForSubagent([tool], ["run_python.list"], []);
+    const wrapped = result.find((t) => t.name === "run_python");
     const response = await wrapped!.execute("id1", params) as AgentToolResult<{ message: string }>;
     expect(response.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("requires an action parameter") });
-    expect(response.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("some_tool") });
+    expect(response.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("run_python") });
     expect(response.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("list") });
     expect(tool.execute).not.toHaveBeenCalled();
   });
 
   it("returns an empty list when allowed list is empty", () => {
-    const tools = [makeTool("execute_sql"), makeTool("manage_cron")];
+    const tools = [makeTool("db_search"), makeTool("manage_cron")];
     const result = filterToolsForSubagent(tools, [], []);
     expect(result).toHaveLength(0);
   });
 
   it("always includes manage_knowledge even when the allowed list is empty", () => {
     const manageKnowledge = makeTool("manage_knowledge");
-    const tools = [makeTool("execute_sql"), manageKnowledge];
+    const tools = [makeTool("db_search"), manageKnowledge];
     const result = filterToolsForSubagent(tools, [], []);
     expect(result).toEqual([manageKnowledge]);
   });
@@ -588,10 +610,10 @@ describe("filterToolsForSubagent", () => {
   });
 
   it("wrapped tool description includes restriction notice with sorted actions", () => {
-    const tool = makeTool("manage_interlocutors");
-    const result = filterToolsForSubagent([tool], ["manage_interlocutors.update", "manage_interlocutors.list"], []);
-    const wrapped = result.find((t) => t.name === "manage_interlocutors");
-    expect(wrapped!.description).toBe("Tool manage_interlocutors (Restricted to actions: list, update.)");
+    const tool = makeTool("manage_uploads");
+    const result = filterToolsForSubagent([tool], ["manage_uploads.update", "manage_uploads.list"], []);
+    const wrapped = result.find((t) => t.name === "manage_uploads");
+    expect(wrapped!.description).toBe("Tool manage_uploads (Restricted to actions: list, update.)");
   });
 
   // run_plugin_tool enforcement via allowedPlugins
@@ -646,23 +668,23 @@ describe("filterToolsForSubagent", () => {
 
   it("prop: an action-scoped tool reaches its execute only when allowedTools permits the action", async () => {
     const actionEntry = fc.oneof(
-      fc.constant("manage_interlocutors"),
-      fc.constantFrom("list", "create", "delete").map((action) => `manage_interlocutors.${action}`),
+      fc.constantFrom("manage_uploads", "*", "execute_sql"),
+      fc.constantFrom("list", "create", "delete").map((action) => `manage_uploads.${action}`),
     );
     const actionParams: fc.Arbitrary<Record<string, unknown>> = fc.oneof(
       fc.constant({}), fc.record({ action: callValue }), fc.record({ action: callValue, query: callValue }),
     );
     await fc.assert(
       fc.asyncProperty(fc.array(actionEntry, { maxLength: 4 }), actionParams, async (allowedTools, params) => {
-        const tool = makeTool("manage_interlocutors");
-        const wrapped = filterToolsForSubagent([tool], allowedTools, []).find((entry) => entry.name === "manage_interlocutors");
-        if (!allowedTools.some((entry) => entry.startsWith("manage_interlocutors"))) {
+        const tool = makeTool("manage_uploads");
+        const wrapped = filterToolsForSubagent([tool], allowedTools, []).find((entry) => entry.name === "manage_uploads");
+        if (!allowedTools.some((entry) => entry.startsWith("manage_uploads"))) {
           expect(wrapped).toBeUndefined();
           return;
         }
         const action = params["action"];
-        const permitted = allowedTools.includes("manage_interlocutors") ||
-          (typeof action === "string" && allowedTools.includes(`manage_interlocutors.${action}`));
+        const permitted = allowedTools.includes("manage_uploads") ||
+          (typeof action === "string" && allowedTools.includes(`manage_uploads.${action}`));
         await wrapped!.execute("call", params);
         expect(tool.execute).toHaveBeenCalledTimes(permitted ? 1 : 0);
       }),
@@ -2473,7 +2495,10 @@ describe("handlePrompt — subagent tool restoration", () => {
     expect(fakeAgent.state.tools).toBe(fullTools);
   });
 
-  it("does not swap tools for a subagent with wildcard allowedTools", async () => {
+  it.each([
+    { allowedPlugins: [], expected: ["manage_knowledge", "manage_cron"] },
+    { allowedPlugins: ["weather"], expected: ["manage_knowledge", "manage_cron", "run_plugin_tool"] },
+  ])("filters a wildcard subagent's tools during the prompt with plugins $allowedPlugins", async ({ allowedPlugins, expected }) => {
     setupCommonMocks();
 
     const agent = await createAgent(minimalConfig, makePool());
@@ -2484,11 +2509,18 @@ describe("handlePrompt — subagent tool restoration", () => {
       id: 2,
       name: "wildcard",
       systemPrompt: "You are a wildcard subagent.",
-      allowedTools: ["*"],
-      allowedPlugins: [],
+      allowedTools: ["*", "execute_sql", "manage_cron"],
+      allowedPlugins,
       createdAt: new Date(),
     });
     vi.mocked(getApiKey).mockResolvedValue("test-key");
+
+    let toolNamesDuringPrompt: string[] = [];
+    const prompt = fakeAgent.prompt.bind(fakeAgent);
+    vi.spyOn(fakeAgent, "prompt").mockImplementation(async (message) => {
+      toolNamesDuringPrompt = (fakeAgent.state.tools as AgentTool[]).map((tool) => tool.name);
+      await prompt(message);
+    });
 
     const subagentRouting = {
       agentId: 2,
@@ -2500,7 +2532,7 @@ describe("handlePrompt — subagent tool restoration", () => {
 
     await handlePrompt(agent, makePool(), "hello", minimalConfig, subagentRouting);
 
-    // Wildcard means no swap happened, so the list is unchanged throughout.
+    expect(toolNamesDuringPrompt).toEqual(expected);
     expect(fakeAgent.state.tools).toBe(fullTools);
   });
 });

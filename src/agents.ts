@@ -9,24 +9,8 @@ import {
 } from "./database.js";
 import { encodeToToon } from "./toon.js";
 import { log } from "./log.js";
+import { SUBAGENT_TOOL_ALLOWLIST } from "./agent/plugins.js";
 import { toolError, toolSuccess } from "./tool-result.js";
-
-// The send tool names are written out here instead of being read from the channel
-// table in channels.ts. This is a permission list, so a new channel's send tool
-// must become available to subagents by a deliberate edit, not automatically.
-const SUBAGENT_TOOL_ALLOWLIST = new Set([
-  "send_signal_message",
-  "send_telegram_message",
-  "send_whatsapp_message",
-  "send_email",
-  "send_bot_message",
-  "manage_files",
-  "manage_uploads",
-  "manage_stored_files",
-  "run_python",
-  "db_search",
-  "manage_cron",
-]);
 
 function buildHelpText(): string {
   const mainAgentId = getMainAgentId();

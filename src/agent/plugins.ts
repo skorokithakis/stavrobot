@@ -5,33 +5,48 @@ import { toolError } from "../tool-result.js";
 
 const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
 
-// A wildcard in allowed_tools skips subagent tool filtering altogether, so the
-// agent also gets the tools buildToolAccessMap never grants.
-export function allowsAllTools(allowedTools: string[]): boolean {
-  return allowedTools.includes("*");
-}
+// The send tool names are written out here instead of being read from the channel
+// table in channels.ts. This is a permission list, so a new channel's send tool
+// must become available to subagents by a deliberate edit, not automatically.
+export const SUBAGENT_TOOL_ALLOWLIST = new Set([
+  "send_signal_message",
+  "send_telegram_message",
+  "send_whatsapp_message",
+  "send_email",
+  "send_bot_message",
+  "manage_files",
+  "manage_uploads",
+  "manage_stored_files",
+  "run_python",
+  "db_search",
+  "manage_cron",
+]);
 
 /**
  * Parses a subagent's allowed_tools list into the core tools it is granted: a
  * map of toolName -> Set<action> | "*".
  *
  * Entries without a dot grant full access to that tool. Entries with a dot
- * (e.g. "manage_interlocutors.list") restrict the tool to only the named
+ * (e.g. "manage_uploads.read") restrict the tool to only the named
  * action. Multiple dotted entries for the same tool combine. A bare name
  * takes precedence over any dotted entries for the same tool.
  *
- * `send_agent_message` is never granted: a subagent's final text response is
- * delivered to the main agent automatically, so the tool would only produce
- * duplicate reports. `manage_scripts` is never granted: scripts are
- * main-agent-only. `manage_knowledge` is always granted unscoped, because every
- * agent needs private memory and a scratchpad. `run_plugin_tool` is not part of
- * the map because its visibility is controlled by allowed_plugins.
+ * Only tools in `SUBAGENT_TOOL_ALLOWLIST` can be granted. Every other entry,
+ * including `*`, is ignored, because stored rows are not guaranteed to have
+ * passed the current write validation. `manage_knowledge` is always granted
+ * unscoped, because every agent needs private memory and a scratchpad.
+ * `run_plugin_tool` is not part of the map because its visibility is controlled
+ * by allowed_plugins.
  */
 export function buildToolAccessMap(allowedTools: string[]): Map<string, Set<string> | "*"> {
-  const map = buildPluginAccessMap(allowedTools);
-  map.delete("send_agent_message");
-  map.delete("manage_scripts");
-  map.delete("run_plugin_tool");
+  // A Postgres TEXT[] can hold NULL elements and nested arrays, and the database
+  // layer passes both through despite the string[] type.
+  const map = buildPluginAccessMap(allowedTools.filter((entry) => typeof entry === "string"));
+  for (const toolName of map.keys()) {
+    if (!SUBAGENT_TOOL_ALLOWLIST.has(toolName)) {
+      map.delete(toolName);
+    }
+  }
   map.set("manage_knowledge", "*");
   return map;
 }

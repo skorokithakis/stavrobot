@@ -256,18 +256,19 @@ first (`ON CONFLICT (id) DO NOTHING`) so the backfill satisfies the foreign key;
 
 ### Tool filtering for subagents
 Subagents have `allowed_tools TEXT[]` and `allowed_plugins TEXT[]` in the DB.
-A `*` entry in `allowed_tools` skips the filtering (`allowsAllTools()`), so such an agent
-gets every tool. Otherwise `buildToolAccessMap()` parses the list and
-`filterToolsForSubagent()` wraps tool `execute` functions to enforce action-level
-restrictions (e.g. `"manage_interlocutors.list"` allows only the `list` action).
-In a filtered list, `run_plugin_tool` visibility is controlled by `allowed_plugins`, not
-`allowed_tools`: the tool is hidden when `allowed_plugins` is empty. With `*` in
-`allowed_tools` it is present even without plugin grants. In both cases the actual plugin and tool allow-list
-is enforced at call time by the shared `preparePluginToolCall` and
+On every subagent turn, `buildToolAccessMap()` parses `allowed_tools` and
+`filterToolsForSubagent()` removes the tools it does not grant, wrapping tool
+`execute` functions to enforce action-level restrictions (e.g.
+`"manage_uploads.read"` allows only the `read` action). Only the tools in
+`SUBAGENT_TOOL_ALLOWLIST` (`src/agent/plugins.ts`) can be granted. `manage_agents`
+write validation uses the same set. The runtime ignores `*` and any tool outside
+that set, even if the entry names a specific action. It does not rewrite the row.
+`run_plugin_tool` visibility is controlled by `allowed_plugins`, not
+`allowed_tools`: the tool is hidden when `allowed_plugins` is empty. The actual plugin
+and tool allow-list is enforced at call time by the shared `preparePluginToolCall` and
 `runPreparedPluginTool` functions, the same way for the main agent and subagents.
-The main agent (id=1) always has `allowed_tools = '{*}'` and `allowed_plugins = '{*}'`.
-A filtered list never includes `send_agent_message` or `manage_scripts`, even if
-`allowed_tools` names them; with `*` in `allowed_tools` the subagent gets both. Subagents report to the main agent through their final text response (see
+The main agent (id=1) always has `allowed_tools = '{*}'` and `allowed_plugins = '{*}'`,
+and its tool list is never filtered. Subagents report to the main agent through their final text response (see
 "Subagent reports" below).
 `manage_knowledge` is always granted to every subagent in full, regardless of
 `allowed_tools`, so each agent can keep private memories and a scratchpad.
@@ -1566,8 +1567,8 @@ public.
   from the Settings screen only.
 - `GET /settings/agents` is a read-only, server-rendered page (no page script, no JSON
   API) listing each subagent with its effective tools and plugins, contacts, cron entries,
-  last message time and system prompt. It shares `buildToolAccessMap`,
-  `allowsAllTools` and `buildPluginAccessMap` with enforcement, and runs four queries
+  last message time and system prompt. It shares `buildToolAccessMap`
+  and `buildPluginAccessMap` with enforcement, and runs four queries
   whatever the number of agents. It does not ask plugin-runner whether a listed plugin is
   installed. A granted core tool that `buildAgentTools()` does not register (for example a
   send tool for a channel that is not configured) is listed as not available. Times are in
