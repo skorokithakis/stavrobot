@@ -48,23 +48,84 @@ function formatTime(date: Date): string {
   return escapeHtml(TIME_FORMAT.format(date));
 }
 
-function renderItem(title: string, details: string[] = []): string {
-  const detailLines = details.map((detail) => `<span class="sb-list-item-sub sb-pre">${detail}</span>`).join("");
-  return `<div class="sb-item">${title}${detailLines}</div>`;
+const RELATIVE_TIME_FORMAT = new Intl.RelativeTimeFormat("en-GB", { numeric: "always" });
+
+const CHEVRON_ICON =
+  '<svg class="sb-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>';
+
+function formatAge(date: Date): string {
+  const minutes = Math.floor((Date.now() - date.getTime()) / 60_000);
+  if (minutes < 1) {
+    return "just now";
+  }
+  if (minutes < 60) {
+    return RELATIVE_TIME_FORMAT.format(-minutes, "minute");
+  }
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    return RELATIVE_TIME_FORMAT.format(-hours, "hour");
+  }
+  const days = Math.floor(hours / 24);
+  if (days < 30) {
+    return RELATIVE_TIME_FORMAT.format(-days, "day");
+  }
+  if (days < 365) {
+    return RELATIVE_TIME_FORMAT.format(-Math.floor(days / 30), "month");
+  }
+  return RELATIVE_TIME_FORMAT.format(-Math.floor(days / 365), "year");
+}
+
+type Grants = [string, Set<string> | "*"][];
+
+function sortGrants(access: Map<string, Set<string> | "*">): Grants {
+  return [...access].sort(([first], [second]) => first.localeCompare(second));
+}
+
+function toolGrants(allowedTools: string[]): Grants {
+  return sortGrants(buildToolAccessMap(allowedTools));
+}
+
+function pluginGrants(allowedPlugins: string[]): Grants | "*" {
+  // The plugin call check treats a wildcard anywhere in the list as access to
+  // everything, whatever else is listed.
+  return allowedPlugins.includes("*") ? "*" : sortGrants(buildPluginAccessMap(allowedPlugins));
+}
+
+function countLabel(count: number, noun: string): string[] {
+  return count === 0 ? [] : [`${count} ${noun}${count === 1 ? "" : "s"}`];
+}
+
+function renderSummaryLine(tools: Grants, plugins: Grants | "*", contactCount: number, jobCount: number): string {
+  return [
+    ...countLabel(tools.length, "tool"),
+    ...(plugins === "*" ? ["All plugins"] : countLabel(plugins.length, "plugin")),
+    ...countLabel(contactCount, "contact"),
+    ...countLabel(jobCount, "scheduled job"),
+  ].join(" · ");
+}
+
+function renderItem(title: string, aside: string = "", details: string[] = []): string {
+  const detailLines = details.map((detail) => `<span class="sb-agent-detail">${detail}</span>`).join("");
+  return `<li><span class="sb-agent-line">${title}${aside}</span>${detailLines}</li>`;
 }
 
 function renderGroup(label: string, items: string[], emptyText: string = ""): string {
-  const body = items.length > 0 ? items.join("") : `<div class="sb-item sb-muted">${emptyText}</div>`;
-  return `<div class="sb-item-group"><h3 class="sb-label">${label}</h3>${body}</div>`;
+  const body = items.length > 0
+    ? `<ul class="sb-agent-list">${items.join("")}</ul>`
+    : `<p class="sb-agent-empty">${emptyText}</p>`;
+  return `<section class="sb-agent-group"><h3 class="sb-h3">${label}</h3>${body}</section>`;
 }
 
 function renderGrant(name: string, access: Set<string> | "*", allText: string, notes: string[] = []): string {
   const scope = access === "*" ? allText : `Only ${[...access].sort().map(escapeHtml).join(", ")}`;
-  return renderItem(`<span class="sb-mono">${escapeHtml(name)}</span>`, [scope, ...notes]);
+  return renderItem(
+    `<span class="sb-mono">${escapeHtml(name)}</span>`,
+    `<span class="sb-agent-aside sb-muted">${scope}</span>`,
+    notes,
+  );
 }
 
-function renderTools(allowedTools: string[], registeredTools: Set<string>): string {
-  const grants = [...buildToolAccessMap(allowedTools)].sort(([first], [second]) => first.localeCompare(second));
+function renderTools(grants: Grants, registeredTools: Set<string>): string {
   return renderGroup(
     "Tools",
     grants.map(([name, access]) => {
@@ -74,61 +135,59 @@ function renderTools(allowedTools: string[], registeredTools: Set<string>): stri
   );
 }
 
-function renderPlugins(allowedPlugins: string[]): string {
-  // The plugin call check treats a wildcard anywhere in the list as access to
-  // everything, whatever else is listed.
-  if (allowedPlugins.includes("*")) {
+function renderPlugins(grants: Grants | "*"): string {
+  if (grants === "*") {
     return renderGroup("Plugins", [renderItem("All plugins")]);
   }
-  const grants = [...buildPluginAccessMap(allowedPlugins)].sort(([first], [second]) => first.localeCompare(second));
   return renderGroup("Plugins", grants.map(([name, access]) => renderGrant(name, access, "All tools")), "No plugins");
 }
 
 function renderContact(contact: Contact): string {
   const status = contact.enabled
-    ? '<span class="sb-status is-on"><span class="sb-dot sb-dot-on"></span>Enabled</span>'
-    : '<span class="sb-status is-off"><span class="sb-dot"></span>Disabled</span>';
-  return renderItem(
-    `<div class="sb-item-head"><span>${escapeHtml(contact.name)}</span>${status}</div>`,
-    contact.identities.map(escapeHtml),
-  );
+    ? '<span class="sb-agent-aside sb-status is-on"><span class="sb-dot sb-dot-on"></span>Enabled</span>'
+    : '<span class="sb-agent-aside sb-status is-off"><span class="sb-dot"></span>Disabled</span>';
+  return renderItem(`<span>${escapeHtml(contact.name)}</span>`, status, contact.identities.map(escapeHtml));
 }
 
 function renderCronEntry(entry: CronEntry): string {
-  const when = entry.fireAt !== null
-    ? `<span>Once, ${formatTime(entry.fireAt)}</span>`
+  const schedule = entry.fireAt !== null
+    ? `Once, ${formatTime(entry.fireAt)}`
     : `<span class="sb-mono">${escapeHtml(entry.cronExpression ?? "")}</span>`;
-  const details = [escapeHtml(entry.note)];
+  const details = [schedule];
   if (entry.script !== "") {
     details.push(`Script: ${escapeHtml(entry.script)}`);
   }
-  return renderItem(when, details);
+  return renderItem(`<span class="sb-pre">${escapeHtml(entry.note)}</span>`, "", details);
 }
 
 function renderInstructions(systemPrompt: string): string {
   if (systemPrompt.trim() === "") {
     return renderGroup("Instructions", [], "No instructions");
   }
-  return `<details><summary class="sb-label">Instructions</summary><div class="sb-value-block">${escapeHtml(systemPrompt)}</div></details>`;
+  return `<details class="sb-disclosure sb-agent-instructions"><summary>${CHEVRON_ICON}<h3 class="sb-h3">Instructions</h3></summary><div class="sb-value-block">${escapeHtml(systemPrompt)}</div></details>`;
 }
 
-function renderAgentCard(details: AgentDetails, registeredTools: Set<string>): string {
+function renderAgentRow(details: AgentDetails, registeredTools: Set<string>): string {
   const { agent, lastActivity, contacts, cronEntries } = details;
-  const headingId = `agent-${agent.id}`;
-  return `<section class="sb-card sb-agent" aria-labelledby="${headingId}">
-    <div class="sb-card-h"><h2 class="sb-h2" id="${headingId}">${escapeHtml(agent.name)}</h2><span class="sb-small sb-muted">Agent ${agent.id}</span></div>
-    <div class="sb-card-b sb-stack">
+  const tools = toolGrants(agent.allowedTools);
+  const plugins = pluginGrants(agent.allowedPlugins);
+  const meta = [`Agent ${agent.id}`, `Created ${formatTime(agent.createdAt)}`];
+  if (lastActivity !== undefined) {
+    meta.push(`Last active ${formatTime(lastActivity)}`);
+  }
+  return `<details class="sb-disclosure sb-agent">
+    <summary>${CHEVRON_ICON}<h2 class="sb-h3">${escapeHtml(agent.name)}</h2><span class="sb-agent-counts sb-small sb-muted">${renderSummaryLine(tools, plugins, contacts.length, cronEntries.length)}</span><span class="sb-agent-age sb-small sb-muted">${lastActivity === undefined ? "Never active" : `Last active ${formatAge(lastActivity)}`}</span></summary>
+    <div class="sb-agent-body">
       <div class="sb-agent-grid">
-        ${renderGroup("Created", [renderItem(formatTime(agent.createdAt))])}
-        ${renderGroup("Last activity", [renderItem(lastActivity === undefined ? "Never" : formatTime(lastActivity))])}
-        ${renderTools(agent.allowedTools, registeredTools)}
-        ${renderPlugins(agent.allowedPlugins)}
+        ${renderTools(tools, registeredTools)}
+        ${renderPlugins(plugins)}
         ${renderGroup("Contacts", contacts.map(renderContact), "No contacts")}
         ${renderGroup("Scheduled jobs", cronEntries.map(renderCronEntry), "No scheduled jobs")}
       </div>
       ${renderInstructions(agent.systemPrompt)}
+      <p class="sb-agent-meta sb-small sb-muted">${meta.join(" · ")}</p>
     </div>
-  </section>`;
+  </details>`;
 }
 
 function buildContent(agents: AgentDetails[], registeredTools: Set<string>): string {
@@ -143,8 +202,8 @@ function buildContent(agents: AgentDetails[], registeredTools: Set<string>): str
     <div>Times are in ${escapeHtml(TIME_ZONE)}.</div>
     <div>Plugin access is what the subagent was given. The <a href="/settings/plugins">Plugins page</a> shows which plugins and tools are turned on.</div>
   </div>
-  <div class="sb-stack">
-  ${agents.map((details) => renderAgentCard(details, registeredTools)).join("\n  ")}
+  <div class="sb-card">
+  ${agents.map((details) => renderAgentRow(details, registeredTools)).join("\n  ")}
   </div>`;
 }
 

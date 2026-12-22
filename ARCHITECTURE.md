@@ -1567,8 +1567,10 @@ public.
   from the Settings screen only.
 - `GET /settings/agents` is a read-only, server-rendered page (no page script, no JSON
   API) listing each subagent with its effective tools and plugins, contacts, cron entries,
-  last message time and system prompt. It shares `buildToolAccessMap`
-  and `buildPluginAccessMap` with enforcement, and runs four queries
+  last message time and system prompt. Each subagent is a native `<details>` row, collapsed
+  by default, whose header shows effective grant, contact and job counts and the relative
+  age of the last message; the exact times are in the expanded row. It shares
+  `buildToolAccessMap` and `buildPluginAccessMap` with enforcement, and runs four queries
   whatever the number of agents. It does not ask plugin-runner whether a listed plugin is
   installed. A granted core tool that `buildAgentTools()` does not register (for example a
   send tool for a channel that is not configured) is listed as not available. Times are in

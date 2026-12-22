@@ -1,10 +1,15 @@
 import type http from "http";
 import type pg from "pg";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildAgentTools } from "./agent/index.js";
 import { filterToolsForSubagent } from "./agent/plugins.js";
 import { serveAgentsPage } from "./agents-page.js";
 import type { Config } from "./config.js";
+
+// The page reads the time zone when it loads, so it has to be fixed before the imports.
+vi.hoisted((): void => {
+  process.env.TZ = "UTC";
+});
 
 vi.mock("./database.js", async () => {
   const actual = await vi.importActual<typeof import("./database.js")>("./database.js");
@@ -13,6 +18,7 @@ vi.mock("./database.js", async () => {
 
 interface Rows {
   agents?: unknown[];
+  activity?: unknown[];
   contacts?: unknown[];
   cronEntries?: unknown[];
 }
@@ -33,7 +39,7 @@ function makePool(rows: Rows): pg.Pool {
   return {
     query: vi.fn().mockImplementation(async (sql: string) => {
       if (sql.includes("FROM agents")) return { rows: rows.agents ?? [] };
-      if (sql.includes("FROM messages")) return { rows: [] };
+      if (sql.includes("FROM messages")) return { rows: rows.activity ?? [] };
       if (sql.includes("FROM interlocutors")) return { rows: rows.contacts ?? [] };
       if (sql.includes("FROM cron_entries")) return { rows: rows.cronEntries ?? [] };
       throw new Error(`Unexpected query: ${sql}`);
@@ -53,10 +59,16 @@ async function render(rows: Rows, config: Partial<Config> = {}): Promise<string>
   return body;
 }
 
-// Reduces one section of an agent card to its visible text.
+function summaryText(html: string): string {
+  const match = html.match(/<\/h2><span[^>]*>([^<]*)<\/span>/);
+  if (match === null) throw new Error("No summary line");
+  return match[1];
+}
+
+// Reduces one section of an agent row to its visible text.
 function groupText(html: string, label: string): string {
   const start = html.indexOf(`>${label}</h3>`);
-  const end = html.indexOf('<div class="sb-item-group">', start);
+  const end = html.indexOf("</section>", start);
   return html.slice(start + 1, end).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 }
 
@@ -84,6 +96,7 @@ describe("serveAgentsPage — effective permissions", (): void => {
       "Tools db_search All actions manage_knowledge All actions manage_uploads Only read, write",
     );
     expect(groupText(html, "Plugins")).toBe("Plugins caldav Only list_events weather All tools");
+    expect(summaryText(html)).toBe("3 tools · 2 plugins");
   });
 
   it("marks a granted channel tool only when its channel is not set up", async (): Promise<void> => {
@@ -110,6 +123,28 @@ describe("serveAgentsPage — effective permissions", (): void => {
     );
     expect(enforced.map((tool) => tool.name).sort()).toEqual(["db_search", "manage_knowledge", "manage_uploads"]);
     expect(groupText(html, "Plugins")).toBe("Plugins All plugins");
+    expect(summaryText(html)).toBe("3 tools · All plugins");
+  });
+});
+
+describe("serveAgentsPage — last activity", (): void => {
+  afterEach((): void => {
+    vi.useRealTimers();
+  });
+
+  it("shows each agent its own relative and exact activity time", async (): Promise<void> => {
+    vi.useFakeTimers({ now: new Date("2026-12-22T12:00:00Z") });
+
+    const html = await render({
+      agents: [makeAgentRow(), makeAgentRow({ id: 3, name: "idle" })],
+      activity: [{ agent_id: 2, last_activity: new Date("2026-12-22T09:00:00Z") }],
+    });
+
+    const [active, idle] = html.split('<details class="sb-disclosure sb-agent">').slice(1);
+    expect(active).toContain(">Last active 3 hours ago</span></summary>");
+    expect(active).toContain("Last active 22 Dec 2026, 09:00</p>");
+    expect(idle).toContain(">Never active</span></summary>");
+    expect(idle).not.toContain("Last active");
   });
 });
 

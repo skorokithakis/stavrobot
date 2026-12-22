@@ -487,18 +487,52 @@ html,body{margin:0;padding:0}
 .sb-centered{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:40px 16px}
 .sb-auth-card{width:100%;max-width:480px}
 
+/* ---------- Disclosure ---------- */
+.sb-disclosure > summary{display:flex;align-items:center;gap:12px;cursor:pointer;list-style:none}
+.sb-disclosure > summary::-webkit-details-marker{display:none}
+.sb-disclosure > summary > .sb-chev{flex:none;color:var(--faint)}
+.sb-disclosure[open] > summary > .sb-chev{transform:rotate(90deg)}
+
 /* ---------- Agents ---------- */
 .sb-agent{overflow-wrap:anywhere}
-.sb-agent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 24px}
-.sb-item-group{display:flex;flex-direction:column;gap:8px;min-width:0}
-.sb-item-group > h3{margin:0}
-.sb-agent .sb-card-h > span{white-space:nowrap}
-.sb-item{display:flex;flex-direction:column;gap:2px;font-size:14px}
-.sb-item-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}
+.sb-agent + .sb-agent{border-top:1px solid var(--border)}
+.sb-agent > summary{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:12px;row-gap:2px;padding:14px 20px}
+.sb-agent > summary > .sb-chev{grid-row:1/span 2}
+.sb-agent > summary:hover{background:var(--row-hover)}
+.sb-agent > summary:focus-visible{outline-offset:-2px}
+.sb-agent:first-child > summary{border-radius:11px 11px 0 0}
+.sb-agent:last-child > summary{border-radius:0 0 11px 11px}
+.sb-agent:only-child > summary{border-radius:11px}
+.sb-agent:last-child[open] > summary{border-radius:0}
+.sb-agent:only-child[open] > summary{border-radius:11px 11px 0 0}
+.sb-agent-counts{grid-column:2}
+.sb-agent-age{grid-column:3;grid-row:1/span 2;white-space:nowrap}
+.sb-agent-body{display:flex;flex-direction:column;gap:20px;padding:4px 20px 16px 48px}
+.sb-agent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 32px}
+.sb-agent-group{min-width:0}
+.sb-agent-list{margin:0;padding:0;list-style:none;font-size:14px}
+.sb-agent-list li{display:flex;flex-direction:column;gap:2px;padding:8px 0}
+.sb-agent-list li + li{border-top:1px solid var(--border)}
+.sb-agent-line{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 12px}
+.sb-agent-line > *{min-width:0}
+.sb-agent-aside{margin-left:auto;text-align:right}
+/* Flex wrapping would move a long scope under its name; fixed columns make it wrap beside the name instead. */
+@media (min-width:769px){
+.sb-agent-line{display:grid;grid-template-columns:fit-content(60%) minmax(0,1fr)}
+.sb-agent-line > :only-child{grid-column:1/-1}
+}
+.sb-agent-detail{font-size:13px;color:var(--muted)}
+.sb-agent-empty{margin:0;padding:8px 0;font-size:14px;color:var(--muted)}
+.sb-agent-instructions > .sb-value-block{margin-top:8px}
+.sb-agent-meta{margin:0}
 .sb-pre{white-space:pre-wrap}
-.sb-agent summary{cursor:pointer}
-.sb-agent details > .sb-value-block{margin-top:8px}
 @media (max-width:768px){
+.sb-agent > summary{grid-template-columns:auto minmax(0,1fr);padding:14px 16px}
+.sb-agent-age{grid-column:2;grid-row:auto}
+.sb-agent-body{padding:4px 16px 16px}
+}
+/* Wider than the shell breakpoint: beside the sidebar, two columns are too narrow for tool names and their scope. */
+@media (max-width:1024px){
 .sb-agent-grid{grid-template-columns:minmax(0,1fr)}
 }
 
