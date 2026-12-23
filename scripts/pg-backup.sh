@@ -24,9 +24,9 @@ prune_backups() {
 		return
 	fi
 
-	# The 24 most recent files are always kept (one per hour for a day).
-	local hourly_keep=24
-	local hourly_cutoff=$((total - hourly_keep))
+	# The 24 most recent files are always kept, whatever their age.
+	local recent_keep=24
+	local recent_cutoff=$((total - recent_keep))
 
 	declare -A seen_years
 	declare -A seen_months
@@ -79,8 +79,8 @@ prune_backups() {
 			fi
 		fi
 
-		# Hourly rule: the 24 most recent files are always kept.
-		if [[ "${i}" -ge "${hourly_cutoff}" ]]; then
+		# Recent rule: the 24 most recent files are always kept.
+		if [[ "${i}" -ge "${recent_cutoff}" ]]; then
 			keep=true
 		fi
 

@@ -16,7 +16,7 @@ arbitrary scripts in isolated Unix user accounts.
 | `plugin-runner` | `./plugin-runner` | internal:3003 | `default` | Executes plugin tools and standalone scripts |
 | `coder` | `./coder` | internal:3002 | `default` | Runs `claude -p` for plugin authoring (optional, `coder` profile) |
 | `python-runner` | `./python-runner` | internal | `default` | Executes Python snippets |
-| `pg-backup` | `pgvector/pgvector:pg17` | — | `database` | Hourly pg_dump to `./data/db-backups` |
+| `pg-backup` | `pgvector/pgvector:pg17` | — | `database` | Daily pg_dump to `./data/db-backups` |
 | `signal-bridge` | `./signal-bridge` | internal:8081 | `default` | Signal protocol bridge (optional profile) |
 
 `postgres` is only on the `database` network, and only `app` and `pg-backup` join it.

@@ -23,7 +23,7 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Sandboxed Python execution.** Arbitrary Python with pip dependencies via `uv`, isolated from the host environment.
 - **Scheduling.** The agent can schedule its own recurring or one-shot tasks.
 - **Scripts.** The agent can write small standalone scripts (for example checks using `uv`) that run on a schedule without waking the model unless they print something or fail. Scripts have a persistent data directory and run with a timeout (30 seconds by default, up to 5 minutes).
-- **Permanent file storage.** Files that arrive by upload or that the agent produces are temporary and deleted after 3 days. The agent can save the ones worth keeping in a permanent file store (`./data/app/files` on the host) with a description, and find, send or delete them later. The hourly `pg-backup` job only dumps the database, not this directory, so back up `./data/app/files` yourself.
+- **Permanent file storage.** Files that arrive by upload or that the agent produces are temporary and deleted after 3 days. The agent can save the ones worth keeping in a permanent file store (`./data/app/files` on the host) with a description, and find, send or delete them later. The daily `pg-backup` job only dumps the database, not this directory, so back up `./data/app/files` yourself.
 
 ## Quickstart
 
