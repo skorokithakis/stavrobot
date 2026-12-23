@@ -38,6 +38,10 @@ const ALLOWED_AUDIO_FORMATS: ReadonlyMap<string, string> = new Map([
   ["mp3", "audio/mpeg"],
 ]);
 
+// A turn can stay silent for minutes while tools run or a retry waits, and
+// proxies and clients drop idle connections.
+const STREAM_KEEP_ALIVE_INTERVAL_MS = 15_000;
+
 const EMPTY_PARAMETERS: Record<string, unknown> = { type: "object", properties: {} };
 
 class InvalidContentError extends Error {}
@@ -316,6 +320,74 @@ function parseClientTools(tools: unknown): ClientToolDefinition[] {
   return definitions;
 }
 
+function toOpenAiToolCall(call: RecordedClientToolCall): Record<string, unknown> {
+  return { id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } };
+}
+
+interface CompletionStream {
+  sendText: (delta: string, startsNewMessage: boolean) => void;
+  finish: (reply: string, toolCalls: RecordedClientToolCall[]) => void;
+  fail: (message: string) => void;
+  stopKeepAlive: () => void;
+}
+
+// The turn keeps running after the client disconnects, so every write has to
+// tolerate a closed response.
+function startCompletionStream(response: http.ServerResponse, model: string): CompletionStream {
+  const id = `chatcmpl-${randomUUID()}`;
+  const created = Math.floor(Date.now() / 1000);
+  let streamedText = "";
+  let keepAliveTimer: NodeJS.Timeout | undefined;
+
+  const write = (data: string): void => {
+    if (!response.destroyed && !response.writableEnded) {
+      response.write(data);
+    }
+  };
+  const sendEvent = (payload: unknown): void => write(`data: ${JSON.stringify(payload)}\n\n`);
+  const sendChunk = (delta: Record<string, unknown>, finishReason: string | null = null): void => {
+    sendEvent({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] });
+  };
+  const sendContent = (text: string, startsNewMessage: boolean): void => {
+    const content = startsNewMessage && streamedText !== "" ? `\n\n${text}` : text;
+    streamedText += content;
+    sendChunk({ content });
+  };
+  const stopKeepAlive = (): void => clearInterval(keepAliveTimer);
+
+  // Nginx buffers proxied responses by default, which would hold the chunks back
+  // until the turn ends. This header turns that off for this response only.
+  response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" });
+  sendChunk({ role: "assistant" });
+  // A response that is already closed will not emit "close" again, so a timer
+  // started for it would run until the turn ends.
+  if (!response.destroyed) {
+    keepAliveTimer = setInterval(() => write(": keep-alive\n\n"), STREAM_KEEP_ALIVE_INTERVAL_MS);
+    response.once("close", stopKeepAlive);
+  }
+
+  return {
+    sendText: sendContent,
+    finish: (reply: string, toolCalls: RecordedClientToolCall[]): void => {
+      // Failures, aborts and login prompts arrive only as the resolved reply.
+      if (!streamedText.endsWith(reply)) {
+        sendContent(reply, true);
+      }
+      if (toolCalls.length > 0) {
+        sendChunk({ tool_calls: toolCalls.map((call, index) => ({ index, ...toOpenAiToolCall(call) })) });
+      }
+      sendChunk({}, toolCalls.length > 0 ? "tool_calls" : "stop");
+      write("data: [DONE]\n\n");
+      response.end();
+    },
+    fail: (message: string): void => {
+      sendEvent({ error: { message, type: "invalid_request_error" } });
+      response.end();
+    },
+    stopKeepAlive,
+  };
+}
+
 function createClientTool(definition: ClientToolDefinition, recordedCalls: RecordedClientToolCall[]): AgentTool {
   const name = `${CLIENT_TOOL_PREFIX}${definition.name}`;
   return {
@@ -484,6 +556,7 @@ export async function handleOpenAiApiRequest(
     return;
   }
 
+  let completionStream: CompletionStream | undefined;
   try {
     const body = await readRequestBody(request);
     let parsedBody: unknown;
@@ -499,11 +572,6 @@ export async function handleOpenAiApiRequest(
       return;
     }
     const bodyObject = parsedBody as Record<string, unknown>;
-
-    if (bodyObject.stream === true) {
-      sendError(response, 400, "Streaming is not supported. Send the request without stream or with stream set to false.");
-      return;
-    }
 
     // All validation runs before any attachment is written, so a rejected request
     // never leaves a file behind. A non-empty tools array is also what makes tool
@@ -557,20 +625,27 @@ export async function handleOpenAiApiRequest(
 
     const model = typeof bodyObject.model === "string" ? bodyObject.model : MODEL_ID;
     log.info("[stavrobot] OpenAI API chat completion received, client:", clientName, "attachments:", attachments.length, "continuation:", conversationInput.isContinuation, "client tools:", clientTools.length);
-    const reply = extraTools.length > 0
-      ? await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools)
-      : await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined);
+    let reply: string;
+    if (bodyObject.stream === true) {
+      completionStream = startCompletionStream(response, model);
+      reply = await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools, completionStream.sendText);
+    } else {
+      reply = extraTools.length > 0
+        ? await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools)
+        : await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined);
+    }
     log.info("[stavrobot] OpenAI API chat completion finished, reply length:", reply.length, "client tool calls:", recordedCalls.length);
+
+    if (completionStream !== undefined) {
+      completionStream.finish(reply, recordedCalls);
+      return;
+    }
 
     const message: Record<string, unknown> = { role: "assistant", content: reply };
     let finishReason = "stop";
     if (recordedCalls.length > 0) {
       message.content = reply.trim() === "" ? null : reply;
-      message.tool_calls = recordedCalls.map((call) => ({
-        id: call.id,
-        type: "function",
-        function: { name: call.name, arguments: call.arguments },
-      }));
+      message.tool_calls = recordedCalls.map(toOpenAiToolCall);
       finishReason = "tool_calls";
     }
 
@@ -582,6 +657,13 @@ export async function handleOpenAiApiRequest(
       choices: [{ index: 0, message, finish_reason: finishReason }],
     });
   } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    // Checked first because every other branch calls writeHead.
+    if (completionStream !== undefined) {
+      log.error("[stavrobot] Error handling OpenAI API request:", error);
+      completionStream.fail(errorMessage);
+      return;
+    }
     if (error instanceof InvalidContentError || error instanceof InvalidToolsError) {
       sendError(response, 400, error.message);
       return;
@@ -594,6 +676,8 @@ export async function handleOpenAiApiRequest(
       return;
     }
     log.error("[stavrobot] Error handling OpenAI API request:", error);
-    sendError(response, 500, error instanceof Error ? error.message : String(error));
+    sendError(response, 500, errorMessage);
+  } finally {
+    completionStream?.stopKeepAlive();
   }
 }

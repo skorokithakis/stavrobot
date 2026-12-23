@@ -2,6 +2,7 @@ import type pg from "pg";
 import type { Agent, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Config } from "./config.js";
 import { handlePrompt, formatUserMessage } from "./agent/index.js";
+import type { TextDeltaCallback } from "./agent/index.js";
 import { AbortError, TurnProgressPersistedError } from "./errors.js";
 import { AuthError, invalidateCredentials } from "./auth.js";
 import { isInAllowlist, recordRejectedSender } from "./allowlist.js";
@@ -69,6 +70,8 @@ interface QueueEntry {
   // Tools that exist for this message's turn only. A retry keeps them in the
   // spread copy processQueue re-queues, because a retry runs the same message.
   extraTools: AgentTool[] | undefined;
+  // A retry keeps this too, so the caller receives the new attempt's text.
+  onTextDelta: TextDeltaCallback | undefined;
   targetAgentId: number | undefined;
   participant: Participant | undefined;
   senderLabel: string | undefined;
@@ -153,6 +156,7 @@ function reclaimUndeliveredSteeredMessages(): void {
     // Steering only accepts text-only messages, so a steered message never
     // carries extra tools.
     extraTools: undefined,
+    onTextDelta: undefined,
     targetAgentId: undefined,
     participant: steered.participant,
     senderLabel: undefined,
@@ -454,7 +458,7 @@ async function processQueue(): Promise<void> {
         : undefined;
       let response: string;
       try {
-        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, savedUserMessage, entry.participant, recordSteeredMessageDelivered, entry.extraTools, recordSavedUserMessage);
+        response = await handlePrompt(queueAgent!, queuePool!, entry.message, queueConfig!, routing, entry.source, entry.attachments, savedUserMessage, entry.participant, recordSteeredMessageDelivered, entry.extraTools, recordSavedUserMessage, entry.onTextDelta);
       } finally {
         stopTyping();
         // The re-queue lives here, not after the outer catch, so it runs on
@@ -531,6 +535,7 @@ export function enqueueMessage(
   senderLabel?: string,
   addressedToBot?: boolean,
   extraTools?: AgentTool[],
+  onTextDelta?: TextDeltaCallback,
 ): Promise<string> {
   // Recorded before the /stop and steering paths, which return without queueing
   // anything, so every message from the owner counts, whatever it says.
@@ -591,7 +596,7 @@ export function enqueueMessage(
   }
 
   return new Promise<string>((resolve, reject) => {
-    queue.push({ message, source, sender, attachments, extraTools, targetAgentId, participant, senderLabel, addressedToBot, retries: 0, savedUserMessage: undefined, resolve, reject });
+    queue.push({ message, source, sender, attachments, extraTools, onTextDelta, targetAgentId, participant, senderLabel, addressedToBot, retries: 0, savedUserMessage: undefined, resolve, reject });
     if (!processing) {
       void processQueue();
     }

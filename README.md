@@ -161,9 +161,13 @@ Even Realities G2 glasses, through the custom agent in the Even App.
 
 The bot keeps its own conversation history, so only the last `user` message in
 each request reaches it, unless the request is returning the results of a tool
-call from an earlier response. Streaming is not supported. A request waits for
-the bot's whole turn, which can take a while when it uses tools, so allow long
-timeouts in any reverse proxy in front of the app. See
+call from an earlier response. A request lasts for the bot's whole turn, which
+can take a while when it uses tools, so allow long timeouts in any reverse proxy
+in front of the app, with or without `"stream": true`. For streaming, the proxy
+must also forward chunks without buffering them. Nginx does this because the
+response sends `X-Accel-Buffering: no`; other proxies may need configuration.
+The keep-alive comments of a stream only help against idle timeouts, not limits
+on the total length of a request. See
 [OpenAI-compatible API](#openai-compatible-api-1) for the details.
 
 Each device's token gives full access to the main agent and all of its tools, and
@@ -302,8 +306,22 @@ routes return `404`.
 - `GET /v1/models` returns
   `{"object":"list","data":[{"id":"stavrobot","object":"model"}]}`.
 - `POST /v1/chat/completions` takes a Chat Completions request body (maximum
-  10 MiB) and returns a non-streaming `chat.completion` response. The `model` of
-  the response is the `model` from the request, or `stavrobot` when omitted.
+  10 MiB) and returns a `chat.completion` response. The `model` of the response
+  is the `model` from the request, or `stavrobot` when omitted.
+
+With `"stream": true`, the response is a `text/event-stream` of
+`chat.completion.chunk` events that ends with `data: [DONE]`:
+
+- All of the bot's text is sent as it is written, including text before tool
+  calls. Separate messages are divided by a blank line.
+- Client tool calls arrive together in one chunk near the end.
+- An SSE comment is sent every 15 seconds to keep the connection open.
+- If the turn fails and is retried, the partial text stays and the retry's full
+  reply follows it.
+- An unexpected server error after the stream has started is sent as a `data`
+  event in the error shape below, without `[DONE]`.
+- Disconnecting does not stop the bot's turn.
+- `stream_options` is ignored, so no usage is reported.
 
 For `POST /v1/chat/completions`, the `content` of the last message with role
 `user` may be a string or an array of content parts. Its text parts are joined
@@ -339,8 +357,8 @@ Some behaviour is deliberately non-standard:
 
 Errors on this route use the OpenAI error shape,
 `{"error": {"message": "...", "type": "invalid_request_error"}}`: `400` for
-invalid JSON, `"stream": true`, a request whose last user message has no text,
-image, or audio, or an invalid client tool name; `413` above 10 MiB.
+invalid JSON, a request whose last user message has no text, image, or audio, or
+an invalid client tool name; `413` above 10 MiB.
 
 ### Webhooks
 

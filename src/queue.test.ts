@@ -199,13 +199,15 @@ describe("processQueue non-retryable 400 error handling", () => {
     });
     mockHandlePrompt.mockResolvedValueOnce("ok");
 
+    const onTextDelta = vi.fn();
     vi.useFakeTimers();
-    const resultPromise = enqueueMessage("hello");
+    const resultPromise = enqueueMessage("hello", undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onTextDelta);
     await vi.runAllTimersAsync();
     vi.useRealTimers();
 
     expect(await resultPromise).toBe("ok");
     expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
+    expect(mockHandlePrompt.mock.calls[1][12]).toBe(onTextDelta);
     expect(mockHandlePrompt.mock.calls[0][7]).toBeUndefined();
     expect(mockHandlePrompt.mock.calls[1][7]).toBe(savedMessage);
   });
@@ -573,7 +575,7 @@ describe("message routing", () => {
     await enqueueMessage("hi", "telegram", "-100", undefined, undefined, { id: "42", name: "Alice" }, "Platform label");
 
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    // Arguments: agent, pool, message, config, routing, source, attachments, saved user message, participant, steered-message callback, extra tools, saved-message callback.
+    // Arguments: agent, pool, message, config, routing, source, attachments, saved user message, participant, steered-message callback, extra tools, saved-message callback, text callback.
     expect(mockHandlePrompt.mock.calls[0][8]).toEqual({ id: "42", name: "Alice" });
     expect(mockHandlePrompt).toHaveBeenCalledWith(
       stubAgent,
@@ -588,8 +590,9 @@ describe("message routing", () => {
       expect.any(Function),
       undefined,
       expect.any(Function),
+      undefined,
     );
-    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(12);
+    expect(mockHandlePrompt.mock.calls[0]).toHaveLength(13);
   });
 
   it("drops a non-internal message that has a source but no sender", async () => {

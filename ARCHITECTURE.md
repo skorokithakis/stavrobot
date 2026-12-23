@@ -1798,10 +1798,9 @@ so the owner can tell devices apart in the transcript.
   `enqueueMessage(text, "openai-api", <device name>)`, so the agent sees
   `Sender: <device name>`, and the request waits for the reply. A message with at
   least one image or audio part needs no text; `enqueueMessage` then receives
-  `undefined` as the text. The response is a non-streaming `chat.completion`
-  object that echoes the request's `model` (or `stavrobot`).
-- `"stream": true` and a request with neither text, an image, nor audio all
-  return `400`. Remote image URLs, non-image MIME types, malformed data URLs, an
+  `undefined` as the text. The response is a `chat.completion` object that echoes
+  the request's `model` (or `stavrobot`), or a stream of chunks (see below).
+- A request with neither text, an image, nor audio returns `400`. Remote image URLs, non-image MIME types, malformed data URLs, an
   audio format other than `wav` or `mp3`, and malformed audio base64 also return
   `400`.
 - The route accepts request bodies up to 10 MiB, because the Visor client sends a
@@ -1863,8 +1862,36 @@ request, so the historical `client_*` name itself need not be declared.
 Errors on these routes use the OpenAI error shape,
 `{"error": {"message", "type": "invalid_request_error"}}`.
 
-There is no streaming, no timeout fallback, and no de-duplication of repeated
-requests. The request holds the HTTP connection open for the whole agent turn.
+There is no timeout fallback and no de-duplication of repeated requests. The
+request holds the HTTP connection open for the whole agent turn.
+
+### Streaming
+
+With `"stream": true` the response is a `text/event-stream`, sent with
+`X-Accel-Buffering: no` so that Nginx does not buffer it. Validation and
+attachment saving happen first, so their errors keep the JSON shape and status
+codes. The headers and a `delta.role: "assistant"` chunk are sent before the
+message is enqueued. Content chunks follow, then one chunk with all recorded
+client tool calls (each with its `index`), then an empty delta with
+`finish_reason` `stop` or `tool_calls`, then `data: [DONE]`. All chunks share one
+`id`, `created`, and `model`. `stream_options` is ignored.
+
+The live text comes from an `onTextDelta` callback passed through
+`enqueueMessage` and the queue entry to `handlePrompt`, which calls it for each
+`text_delta` of a `message_update` event and marks the first delta of each
+assistant message. Thinking and tool argument deltas are not forwarded. The
+endpoint cannot subscribe to the agent itself, because the `Agent` is shared by
+all conversations and only the queue knows which turn belongs to the request.
+
+Assistant messages are separated by a blank line. A retry keeps the callback, so
+a turn that failed after sending partial text is followed by the whole new
+attempt. The queue resolves failures, aborts, and login prompts as reply text
+that was never streamed, so when the streamed text does not end with the resolved
+reply, the reply is sent as a last content chunk. An SSE comment is sent every
+15 seconds; its timer is cleared when the response closes. A client disconnect
+does not abort the turn, and later writes are skipped. An exception after the
+headers were sent produces a `data` event in the error shape and ends the
+response without `[DONE]`.
 
 ---
 

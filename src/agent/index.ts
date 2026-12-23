@@ -898,6 +898,11 @@ function extractFinalAssistantText(messages: AgentMessage[]): string {
     .join("");
 }
 
+// Receives the assistant's reply text as the model produces it.
+// startsNewMessage is true on the first delta of each assistant message, so the
+// receiver can keep separate messages apart.
+export type TextDeltaCallback = (delta: string, startsNewMessage: boolean) => void;
+
 export function handlePrompt(
   agent: Agent,
   pool: pg.Pool,
@@ -911,6 +916,7 @@ export function handlePrompt(
   onSteeredMessageDelivered?: () => void,
   extraTools?: AgentTool[],
   onUserMessageSaved?: (savedUserMessage: AgentMessage) => void,
+  onTextDelta?: TextDeltaCallback,
 ): Promise<string> {
   // The single shared Agent instance is only safe to drive one turn at a time.
   // The queue serialises turns so this re-entrancy check should never fire; if
@@ -920,7 +926,7 @@ export function handlePrompt(
     throw new Error("handlePrompt re-entered while another turn is still in progress; this is a queue bug.");
   }
   handlePromptInProgress = true;
-  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, savedUserMessage, participant, onSteeredMessageDelivered, extraTools, onUserMessageSaved)
+  return runHandlePrompt(agent, pool, userMessage, config, routing, source, attachments, savedUserMessage, participant, onSteeredMessageDelivered, extraTools, onUserMessageSaved, onTextDelta)
     .finally(() => {
       handlePromptInProgress = false;
     });
@@ -939,6 +945,7 @@ async function runHandlePrompt(
   onSteeredMessageDelivered?: () => void,
   extraTools?: AgentTool[],
   onUserMessageSaved?: (savedUserMessage: AgentMessage) => void,
+  onTextDelta?: TextDeltaCallback,
 ): Promise<string> {
   const { agentId, senderIdentityId, senderAgentId, senderLabel, isMainAgent } = routing;
 
@@ -1178,7 +1185,16 @@ async function runHandlePrompt(
     // their turn silently.
     let sendToolCallObserved = false;
 
+    let awaitingFirstTextDelta = true;
+
     const unsubscribe = agent.subscribe((event) => {
+      if (event.type === "message_start" && event.message.role === "assistant") {
+        awaitingFirstTextDelta = true;
+      }
+      if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+        onTextDelta?.(event.assistantMessageEvent.delta, awaitingFirstTextDelta);
+        awaitingFirstTextDelta = false;
+      }
       if (event.type === "message_end") {
         const message = event.message;
         if (message.role === "assistant") {

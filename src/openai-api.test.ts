@@ -1,7 +1,9 @@
 import http from "http";
+import type { AddressInfo } from "net";
 import { Readable } from "stream";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TextDeltaCallback } from "./agent/index.js";
 import { enqueueMessage } from "./queue.js";
 import { saveAttachment } from "./uploads.js";
 import { handleOpenAiApiRequest } from "./openai-api.js";
@@ -664,7 +666,6 @@ describe("handleOpenAiApiRequest", () => {
   });
 
   it.each([
-    { label: "stream is true", payload: { stream: true, messages: [{ role: "user", content: "hi" }] } },
     { label: "there is no user message", payload: { messages: [{ role: "system", content: "hi" }] } },
     { label: "the user message has empty text", payload: { messages: [{ role: "user", content: [{ type: "text", text: "  " }] }] } },
     {
@@ -677,5 +678,189 @@ describe("handleOpenAiApiRequest", () => {
     expect(response.statusCode).toBe(400);
     expect(String((parsedBody(response).error as Record<string, unknown>).message)).not.toBe("");
     expect(enqueueMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("handleOpenAiApiRequest with stream", () => {
+  let server: http.Server;
+  let serverResponse: http.ServerResponse;
+  let handled: Promise<void>;
+  let url: string;
+
+  beforeEach(async () => {
+    server = http.createServer((request, response) => {
+      serverResponse = response;
+      handled = handleOpenAiApiRequest(request, response, AUTHORIZED.tokens, "/v1/chat/completions");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  function post(extra: Record<string, unknown> = {}, signal?: AbortSignal): Promise<Response> {
+    return fetch(url, {
+      method: "POST",
+      headers: { authorization: "Bearer secret-token" },
+      body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "hi" }], ...extra }),
+      signal,
+    });
+  }
+
+  function mockTurn(turn: (onText: TextDeltaCallback, extraTools: AgentTool[]) => Promise<string>): void {
+    vi.mocked(enqueueMessage).mockImplementationOnce(
+      async (_message, _source, _sender, _attachments, _target, _participant, _label, _addressed, extraTools, onTextDelta) =>
+        turn(onTextDelta!, extraTools ?? []),
+    );
+  }
+
+  function events(body: string): string[] {
+    return body.split("\n\n").filter((event) => event !== "").map((event) => event.replace(/^data: /, ""));
+  }
+
+  function chunkChoices(data: string[]): unknown[] {
+    return data.map((event) => (JSON.parse(event) as { choices: unknown[] }).choices[0]);
+  }
+
+  function choice(delta: Record<string, unknown>, finishReason: string | null = null): unknown {
+    return { index: 0, delta, finish_reason: finishReason };
+  }
+
+  it("streams the role, each delta and the finish as chunks of one completion without repeating the reply", async () => {
+    let finishTurn: () => void = () => undefined;
+    mockTurn(async (onText) => {
+      onText("Hel", true);
+      await new Promise<void>((resolve) => {
+        finishTurn = resolve;
+      });
+      onText("lo.", false);
+      return "Hello.";
+    });
+
+    const response = await post({ model: "custom" });
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let body = "";
+    while (!body.includes('"content":"Hel"')) {
+      const result = await reader.read();
+      if (result.done) {
+        throw new Error("The stream closed before the first text delta arrived.");
+      }
+      body += result.value;
+    }
+    finishTurn();
+    for (let result = await reader.read(); !result.done; result = await reader.read()) {
+      body += result.value;
+    }
+    const data = events(body);
+
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(data.at(-1)).toBe("[DONE]");
+    const chunks = data.slice(0, -1).map((event) => JSON.parse(event) as Record<string, unknown>);
+    expect(new Set(chunks.map((chunk) => JSON.stringify([chunk.id, chunk.created, chunk.model, chunk.object]))).size).toBe(1);
+    expect(chunks[0]).toMatchObject({ object: "chat.completion.chunk", model: "custom" });
+    expect(chunkChoices(data.slice(0, -1))).toEqual([
+      choice({ role: "assistant" }),
+      choice({ content: "Hel" }),
+      choice({ content: "lo." }),
+      choice({}, "stop"),
+    ]);
+  });
+
+  it("separates text before and after a tool call and sends client tool calls before finishing", async () => {
+    mockTurn(async (onText, extraTools) => {
+      onText("Looking.", true);
+      await extraTools[0].execute("first", {});
+      await extraTools[0].execute("second", {});
+      onText("Done.", true);
+      return "Done.";
+    });
+
+    const data = events(await (await post({ tools: [{ type: "function", function: { name: "look" } }] })).text());
+
+    const call = (index: number): unknown => ({
+      index,
+      id: expect.stringMatching(/^call_/),
+      type: "function",
+      function: { name: "look", arguments: "{}" },
+    });
+    expect(chunkChoices(data.slice(0, -1))).toEqual([
+      choice({ role: "assistant" }),
+      choice({ content: "Looking." }),
+      choice({ content: "\n\nDone." }),
+      choice({ tool_calls: [call(0), call(1)] }),
+      choice({}, "tool_calls"),
+    ]);
+  });
+
+  it("appends a reply that was never streamed, such as a failure message", async () => {
+    mockTurn(async (onText) => {
+      onText("Partial", true);
+      return "Something went wrong: overloaded";
+    });
+
+    const data = events(await (await post()).text());
+
+    expect(chunkChoices(data.slice(0, -1))).toEqual([
+      choice({ role: "assistant" }),
+      choice({ content: "Partial" }),
+      choice({ content: "\n\nSomething went wrong: overloaded" }),
+      choice({}, "stop"),
+    ]);
+  });
+
+  it("sends keep-alive comments while the turn is running", async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    mockTurn(async () => {
+      const [tick, milliseconds] = setIntervalSpy.mock.calls.find((call) => call[1] === 15_000)!;
+      expect(milliseconds).toBe(15_000);
+      (tick as () => void)();
+      return "";
+    });
+
+    const data = events(await (await post()).text());
+
+    expect(data[1]).toBe(": keep-alive");
+  });
+
+  it("clears the keep-alive timer on disconnect and ignores the turn's later output", async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    let emitText: TextDeltaCallback | undefined;
+    let finishTurn: (reply: string) => void = () => undefined;
+    mockTurn((onText) => {
+      emitText = onText;
+      return new Promise((resolve) => {
+        finishTurn = resolve;
+      });
+    });
+    const abortController = new AbortController();
+    await post({}, abortController.signal);
+    await vi.waitFor(() => expect(emitText).toBeDefined());
+    const timerIndex = setIntervalSpy.mock.calls.findIndex((call) => call[1] === 15_000);
+    const timer = setIntervalSpy.mock.results[timerIndex].value as NodeJS.Timeout;
+
+    abortController.abort();
+    await vi.waitFor(() => expect(clearIntervalSpy).toHaveBeenCalledWith(timer));
+    const writeSpy = vi.spyOn(serverResponse, "write");
+    emitText!("late", true);
+    finishTurn("late reply");
+    await handled;
+
+    expect(writeSpy).not.toHaveBeenCalled();
+  });
+
+  it("reports an exception after the headers as an error event without [DONE]", async () => {
+    vi.mocked(enqueueMessage).mockRejectedValueOnce(new Error("boom"));
+
+    const response = await post();
+    const data = events(await response.text());
+
+    expect(response.status).toBe(200);
+    expect(data).toHaveLength(2);
+    expect(JSON.parse(data[1])).toEqual({ error: { message: "boom", type: "invalid_request_error" } });
   });
 });

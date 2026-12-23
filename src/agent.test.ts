@@ -1935,6 +1935,31 @@ describe("handlePrompt — user message persistence", () => {
     // prompt must be skipped by the subscriber.
     expect(userSaves).toHaveLength(1);
   });
+
+  it("forwards only text deltas and marks the first delta of each assistant message", async () => {
+    setupCommonMocks();
+    const agent = await createAgent(minimalConfig, makePool());
+    const fakeAgent = agent as unknown as InstanceType<typeof FakeAgent>;
+    const start = { type: "message_start", message: { role: "assistant" } };
+    const update = (type: string, delta: string): unknown => ({
+      type: "message_update",
+      assistantMessageEvent: { type, delta },
+    });
+    fakeAgent.promptEvents = [[
+      start,
+      update("thinking_delta", "hmm"),
+      update("text_delta", "a"),
+      update("text_delta", "b"),
+      update("toolcall_delta", "{}"),
+      start,
+      update("text_delta", "c"),
+    ]];
+    const onTextDelta = vi.fn();
+
+    await handlePrompt(agent, makePool(), "hello", minimalConfig, mainAgentRouting, undefined, undefined, undefined, undefined, undefined, undefined, undefined, onTextDelta);
+
+    expect(onTextDelta.mock.calls).toEqual([["a", true], ["b", false], ["c", true]]);
+  });
 });
 
 describe("handlePrompt — nudge for silent chat-triggered subagents", () => {
