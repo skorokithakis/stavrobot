@@ -206,11 +206,11 @@ describe("approval request message", () => {
   });
 
   const TOO_LONG_LINE = "This call is too long to show in full here. Open the link below to see the whole call and to approve it.";
-  const LONG_VALUE_LINE = (name: string): string => `${name}: "${"v".repeat(499)} [cut, 602 characters in total]`;
+  const LONG_VALUE_LINE = (name: string): string => `${name}: "${"v".repeat(1499)} [cut, 1602 characters in total]`;
 
   it.each([
-    { description: "a value is cut at 500 characters", parameters: { ...PARAMETERS, long: "v".repeat(600) }, linesDropped: false },
-    { description: "parameter lines are dropped to fit the length limit", parameters: Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`parameter${index}`, "v".repeat(600)])), linesDropped: true },
+    { description: "a value is cut at 1500 characters", parameters: { ...PARAMETERS, long: "v".repeat(1600) }, linesDropped: false },
+    { description: "parameter lines are dropped to fit the length limit", parameters: Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`parameter${index}`, "v".repeat(1600)])), linesDropped: true },
   ])("has no buttons and says that the call is not shown in full when $description", async ({ parameters, linesDropped }) => {
     const modules = await loadFresh(OK);
     transports.loadAgent.mockResolvedValue({ name: "main" });
@@ -279,6 +279,7 @@ describe("approval request message", () => {
   });
 
   const SIGNAL_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day. Use the link for Always.";
+  const SIGNAL_NO_REACTION_LINE = "Reactions do not work on this message. Use the link.";
 
   it("is sent on Signal with the flag that keeps the bridge from parsing it as Markdown, and with the reaction legend and the secret when the whole call is shown", async () => {
     const modules = await loadFresh(OK);
@@ -291,6 +292,17 @@ describe("approval request message", () => {
         body: { recipient: "owner:signal", plainText: true, approvalSecret: SECRET, message: `${expectedText("agent 7 (deleted)")}\n${SIGNAL_LEGEND}` },
       },
     ]);
+  });
+
+  it("shows an ordinary long command in full on Signal, so that it can be approved by a reaction", async () => {
+    const modules = await loadFresh(OK);
+    transports.loadAgent.mockResolvedValue({ name: "main" });
+    const parameters = { host: "admin@203.0.113.10", command: "v".repeat(1400) };
+
+    await notify(modules, makeConfig(["signal"], ["signal"]), parameters);
+    const { body } = modules.fetchCalls[0];
+    expect(body["message"]).toBe(`${expectedText("main", parameters)}\n${SIGNAL_LEGEND}`);
+    expect(body["approvalSecret"]).toBe(SECRET);
   });
 
   it("is sent on Signal without the reaction legend and the secret when the text with the legend is over the byte limit of an inline Signal message", async () => {
@@ -308,9 +320,9 @@ describe("approval request message", () => {
     expect(body["approvalSecret"]).toBeUndefined();
     expect(body["plainText"]).toBe(true);
     const text = body["message"] as string;
-    expect(text).toBe(completeText);
-    expect(`${text}\n${SIGNAL_LEGEND}`.length).toBeLessThanOrEqual(2000);
-    expect(new TextEncoder().encode(`${text}\n${SIGNAL_LEGEND}`).length).toBeGreaterThan(2000);
+    expect(text).toBe(`${completeText}\n${SIGNAL_NO_REACTION_LINE}`);
+    expect(`${completeText}\n${SIGNAL_LEGEND}`.length).toBeLessThanOrEqual(2000);
+    expect(new TextEncoder().encode(`${completeText}\n${SIGNAL_LEGEND}`).length).toBeGreaterThan(2000);
     expect(text).not.toContain(TOO_LONG_LINE);
     expect(text).toContain(`Approve: ${LINK}`);
     expect(text).not.toContain("React to this message");
@@ -320,7 +332,7 @@ describe("approval request message", () => {
     const modules = await loadFresh(OK);
     transports.loadAgent.mockResolvedValue(null);
 
-    await notify(modules, makeConfig(["signal"], ["signal"]), { host: "admin@203.0.113.10", command: "v".repeat(600) });
+    await notify(modules, makeConfig(["signal"], ["signal"]), { host: "admin@203.0.113.10", command: "v".repeat(1600) });
     expect(modules.fetchCalls).toHaveLength(1);
     const { body } = modules.fetchCalls[0];
     // A reaction would approve a call the owner could not see in full, so
@@ -331,6 +343,7 @@ describe("approval request message", () => {
     expect(text).toContain(TOO_LONG_LINE);
     expect(text).toContain(`Approve: ${LINK}`);
     expect(text.split(SECRET)).toHaveLength(2);
+    expect(text.split("\n").at(-1)).toBe(SIGNAL_NO_REACTION_LINE);
     expect(text).not.toContain("React to this message");
     expect(text).not.toContain("👍");
   });

@@ -15,7 +15,10 @@ import { getWhatsappSocket, sendWhatsappTextMessage } from "./whatsapp-api.js";
 // A parameter value is cut at this length before it is shown to the owner in a
 // notification. A whole file or command script would push the link to the
 // approvals page off the screen. The approvals page shows the call in full.
-const MAX_VALUE_LENGTH = 500;
+// A cut call cannot be approved from the message itself, so the limit leaves
+// room for an ordinary long shell command, and one such value normally still
+// fits the size limit of a Signal message that takes reactions.
+const MAX_VALUE_LENGTH = 1500;
 
 // Telegram refuses a longer message, and a refused notification would leave the
 // agent waiting for an approval the owner never saw.
@@ -115,10 +118,14 @@ const TOO_LONG_LINE = "This call is too long to show in full here. Open the link
 // approved through the link.
 const SIGNAL_REACTION_LEGEND = "React to this message: 👍 This time, 🕐 1 hour, 📅 1 day. Use the link for Always.";
 
+// Without this line the owner may react anyway, see nothing happen, and not
+// know that the request is still waiting.
+const SIGNAL_NO_REACTION_LINE = "Reactions do not work on this message. Use the link.";
+
 // signal-cli 0.14.5 moves the text of a message that is longer than this many
 // UTF-8 bytes out of the inline body of the message, so the message the owner
 // reacts to is no longer the one the bridge sent. A notification with its
-// reaction line over the limit therefore gets no reaction line and no secret,
+// reaction line over the limit therefore gets no reaction legend and no secret,
 // and the owner approves through the link.
 const SIGNAL_MESSAGE_MAX_BYTES = 2000;
 const SIGNAL_UTF8 = new TextEncoder();
@@ -250,7 +257,7 @@ export async function notifyOwnerOfApprovalRequest(request: NotifiedApprovalRequ
       // go with a message that shows the whole call. The owner approves an
       // incomplete one through the link, which the message keeps.
       const complete = message.complete && SIGNAL_UTF8.encode(`${text}\n${SIGNAL_REACTION_LEGEND}`).length <= SIGNAL_MESSAGE_MAX_BYTES;
-      const result = await sendSignalPlainTextMessage(ownerChannel.recipient, complete ? `${text}\n${SIGNAL_REACTION_LEGEND}` : text, {
+      const result = await sendSignalPlainTextMessage(ownerChannel.recipient, `${text}\n${complete ? SIGNAL_REACTION_LEGEND : SIGNAL_NO_REACTION_LINE}`, {
         approvalSecret: complete ? request.secret : undefined,
       });
       if (result !== "ok") {

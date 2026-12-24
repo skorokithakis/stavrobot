@@ -955,7 +955,7 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   name is written as it is only when it is a plain identifier (letters, digits,
   underscore, hyphen); any other name is written in the same escaped form as a
   value, because the names are keys of the call that the agent chooses. Each
-  value is cut at 500 characters. When a value is cut or a parameter line is dropped, the message
+  value is cut at 1500 characters. When a value is cut or a parameter line is dropped, the message
   says that the call is too long to show in full here and that the owner must open
   the link to see it and approve. The text holds parameter values the agent
   supplied, so it is sent in a form that is not parsed as markup, as far as each
@@ -1005,7 +1005,8 @@ calls like it for a while. The first plugin to use this is the sysadmin plugin, 
   bridge can approve the request on a reaction. The legend and the secret are sent only
   with a complete message, for the reason the Telegram buttons have, and only when the
   text with the legend is at most 2000 UTF-8 bytes (see "Approving by a reaction on
-  Signal"). `always` stays on the link. The checks the bridge makes on a
+  Signal"). Any other notification on Signal says that reactions do not work on it.
+  `always` stays on the link. The checks the bridge makes on a
   reaction, and the reaction it sends back with the outcome, are in "Approving by a
   reaction on Signal".
 - **Why the web approval needs a secret.** The agent can publish pages with
@@ -2158,7 +2159,8 @@ its notification. The app and the bridge share the work:
   `approvalSecret` field of `/send`. The three reactions, compared after U+FE0F is
   stripped, are `👍` for `once`, `🕐` for `hour` and `📅` for `day`. `always` is not
   available as a reaction; the owner approves it through the link. An incomplete message
-  has no reaction line and no `approvalSecret`, and so does a complete one whose text
+  has a line saying that reactions do not work on it in place of the reaction line, and no
+  `approvalSecret`, and so does a complete one whose text
   with the reaction line is longer than 2000 UTF-8 bytes: signal-cli 0.14.5 moves the
   text of a longer message out of the inline body, and a reaction to it cannot be
   matched to the message the bridge sent. The app withholds `approvalSecret` for such

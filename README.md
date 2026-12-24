@@ -740,7 +740,7 @@ the plugin and tool, the parameters of the call, and a link to the call on
 parameter value is shown in its escaped form: it is written as JSON on one line, with
 line breaks, control characters and invisible or bidirectional characters written out
 (such as `\n` or `\u202e`), so a value cannot hide a second line or reverse part of
-the text. A value is cut at 500 characters in the message. The message
+the text. A value is cut at 1500 characters in the message. The message
 goes to the channel you last wrote to the bot on, among Telegram, Signal, WhatsApp, and
 email. After a restart, until you have written once, it goes to the first of those that
 is set up. The waiting call is also on the `/approvals` page, which you reach from
@@ -760,7 +760,8 @@ You can approve like this:
   message with ✅ once your approval is registered. **Always** cannot be given by a
   reaction: open the link for it. Like the Telegram buttons, the reactions only work
   when the message shows the whole call, and not when the message is too long for
-  Signal to send as one text. The reactions stop working after the Signal
+  Signal to send as one text. Such a message says that reactions do not work on it; open
+  the link instead. The reactions stop working after the Signal
   bridge restarts; open the link instead.
 - **On any channel:** open the link in the message. It takes you to `/approvals` and
   shows that one call with four buttons, one per duration. Pick one.
