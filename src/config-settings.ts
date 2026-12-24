@@ -34,10 +34,11 @@ export function handleGetConfigRequest(response: http.ServerResponse): void {
   }
 }
 
-// Mirrors the refusals of load_config in coder/server.py, including its treatment
+// Mirrors the refusals of load_coder_settings in coder/server.py, including its treatment
 // of an empty credential as unset. It is not part of parseConfig because that
 // also runs at startup, where it would stop an app that starts today with a
-// broken [coder] section. The errors never include values, which are secrets.
+// broken [coder] section. The coder reports such a section on each task instead.
+// The errors never include values, which are secrets.
 function validateCoderSection(coder: CoderConfig): void {
   if (coder.model === undefined) {
     throw new Error("Config [coder] section must specify model.");
@@ -124,7 +125,7 @@ function renderConfigEditorContent(configExample: string): string {
 
 <div class="sb-callout is-warning">
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.5 20h19z"></path><path d="M12 10v4M12 17v.5"></path></svg>
-  <div><strong>Saving restarts the bot</strong>It also interrupts any in-progress agent turn. plugin-runner, coder, signal-bridge, and python-runner read config.toml only at their own startup, so changes that affect them need a manual restart of those containers.</div>
+  <div><strong>Saving restarts the bot</strong>It also interrupts any in-progress agent turn. The coder applies [coder] changes from its next task. plugin-runner, signal-bridge, and python-runner need a manual restart to pick up changes, as does the coder for a new password.</div>
 </div>
 
 <div class="sb-banner is-progress" id="config-banner" role="status">

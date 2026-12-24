@@ -216,9 +216,11 @@ The async workflow: main app sends `POST /code` with `{ taskId, plugin, message 
 `coder` → `coder` spawns `claude -p` as a subprocess in `/plugins/<plugin>/` as the
 plugin's user → on completion, posts result to `app:3000/chat` with `source: "coder"`.
 
-Configuration: the `coder` entrypoint (running as root) reads `config.toml`,
-extracts `[coder].model` into `/run/coder-env` (chmod 600), then execs the server
-as root. The server runs as root so it can switch to different plugin users per task.
+Configuration: the `coder` server (running as root) reads only the password from
+`config.toml` at startup. It reads and validates `[coder]` at the start of each task;
+an invalid section fails that task with a message, without config values, that is
+posted back to the app. The server runs as root so it can switch to different plugin
+users per task.
 Before each task, it copies `.credentials.json` from `/home/coder/.claude/` into the
 plugin directory (owned by the plugin user), runs claude, then copies refreshed
 credentials back and cleans up. The LLM process cannot read `config.toml` directly.

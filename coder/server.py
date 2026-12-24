@@ -49,40 +49,61 @@ MAX_CREDENTIALS_BYTES = 1_000_000
 CALLBACK_RETRY_DELAYS_SECONDS = [5, 15, 30, 60, 120]
 
 
-def load_config() -> tuple[str, str, str | None, str | None, str | None]:
-    """Read config.toml and return (password, model, api_key, coder_base_url, oauth_token).
+def read_config() -> dict[str, object]:
+    """Read and parse config.toml."""
+    with open(CONFIG_PATH, "rb") as f:
+        try:
+            return tomllib.load(f)
+        except ValueError:
+            # The parser's message can quote the file, and task errors reach the
+            # LLM agent, which must not see config values.
+            raise ValueError("config.toml is not valid TOML.") from None
+
+
+def load_password() -> str:
+    """Return the password from config.toml.
 
     Raises SystemExit if the password is missing, since the server must not
     start without authentication configured.
     """
-    with open(CONFIG_PATH, "rb") as f:
-        config = tomllib.load(f)
-
-    password = config.get("password")
+    password = read_config().get("password")
     if not password:
         print("[stavrobot-coder] Fatal: 'password' is missing from config.toml")
         raise SystemExit(1)
+    return password
 
-    coder_section = config.get("coder", {})
-    model = coder_section["model"]
 
+def load_coder_settings() -> tuple[str, str | None, str | None, str | None]:
+    """Read the [coder] section and return (model, api_key, base_url, oauth_token).
+
+    Raises ValueError if the section is invalid. The messages reach the LLM
+    agent, so they never include config values.
+    """
+    coder_section = read_config().get("coder", {})
+    if not isinstance(coder_section, dict):
+        raise ValueError("Config 'coder' must be a [coder] section.")
+    if "model" not in coder_section:
+        raise ValueError("Config [coder] section must specify model.")
+    for key in ("model", "apiKey", "baseUrl", "oauthToken"):
+        if not isinstance(coder_section.get(key, ""), str):
+            raise ValueError(f"Config [coder] {key} must be a string.")
+
+    model: str = coder_section["model"]
     api_key: str | None = coder_section.get("apiKey") or None
     base_url: str | None = coder_section.get("baseUrl") or None
     if (api_key is None) != (base_url is None):
-        print("[stavrobot-coder] Fatal: [coder] must set both 'apiKey' and 'baseUrl', or neither")
-        raise SystemExit(1)
+        raise ValueError("Config [coder] must set both apiKey and baseUrl, or neither.")
     if base_url is not None and base_url.endswith("/v1"):
         base_url = base_url[:-3]
 
     oauth_token: str | None = coder_section.get("oauthToken") or None
     if oauth_token is not None and api_key is not None:
-        print("[stavrobot-coder] Fatal: [coder] must set either 'oauthToken' or 'apiKey'/'baseUrl', not both")
-        raise SystemExit(1)
+        raise ValueError("Config [coder] must set either oauthToken or apiKey/baseUrl, not both.")
 
-    return password, model, api_key, base_url, oauth_token
+    return model, api_key, base_url, oauth_token
 
 
-PASSWORD, MODEL, API_KEY, BASE_URL, OAUTH_TOKEN = load_config()
+PASSWORD = load_password()
 
 
 def ensure_plugin_user(plugin_name: str, uid: int, gid: int) -> None:
@@ -342,11 +363,13 @@ def run_coding_task(task_id: str, message: str, plugin: str) -> None:
 
     cwd = os.path.join(PLUGINS_DIR, plugin)
 
-    use_api_key_auth = API_KEY is not None and BASE_URL is not None
     credentials_set_up = False
     result_text = ""
 
     try:
+        model, api_key, base_url, oauth_token = load_coder_settings()
+        use_api_key_auth = api_key is not None and base_url is not None
+
         stat = os.stat(cwd)
         uid = stat.st_uid
         gid = stat.st_gid
@@ -358,7 +381,7 @@ def run_coding_task(task_id: str, message: str, plugin: str) -> None:
 
         if use_api_key_auth:
             print(f"[stavrobot-coder] Using API key auth for task {task_id}")
-        elif OAUTH_TOKEN is not None:
+        elif oauth_token is not None:
             print(f"[stavrobot-coder] Using OAuth token auth for task {task_id}")
         else:
             # Copy credentials into the plugin directory so claude can authenticate when
@@ -389,11 +412,11 @@ def run_coding_task(task_id: str, message: str, plugin: str) -> None:
         }
 
         if use_api_key_auth:
-            assert API_KEY is not None and BASE_URL is not None
-            subprocess_env["ANTHROPIC_API_KEY"] = API_KEY
-            subprocess_env["ANTHROPIC_BASE_URL"] = BASE_URL
-        elif OAUTH_TOKEN is not None:
-            subprocess_env["CLAUDE_CODE_OAUTH_TOKEN"] = OAUTH_TOKEN
+            assert api_key is not None and base_url is not None
+            subprocess_env["ANTHROPIC_API_KEY"] = api_key
+            subprocess_env["ANTHROPIC_BASE_URL"] = base_url
+        elif oauth_token is not None:
+            subprocess_env["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token
 
         print(f"[stavrobot-coder] Running as uid={uid} gid={gid} in {cwd}")
 
@@ -405,7 +428,7 @@ def run_coding_task(task_id: str, message: str, plugin: str) -> None:
                 "--dangerously-skip-permissions",
                 "--append-system-prompt-file", SYSTEM_PROMPT_PATH,
                 "--no-session-persistence",
-                "--model", MODEL,
+                "--model", model,
             ],
             cwd=cwd,
             capture_output=True,

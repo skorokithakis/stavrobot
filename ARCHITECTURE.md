@@ -28,8 +28,10 @@ neither `postgres` nor `pg-backup` needs one.
 
 The app mounts `./data/main` read-write at `/app/config` so its configuration editor can
 update `config.toml`. `plugin-runner`, `coder`, `signal-bridge`, and `python-runner`
-mount it read-only and load it only when they start. The `plugin-runner` and `coder`
-containers share `./data/plugins` and `./cache/plugins`. `plugin-runner` also mounts
+mount it read-only. All of them load it only when they start, except that the `coder`
+reads only the password then and reads `[coder]` at the start of each coding task. The
+`plugin-runner` and `coder` containers share `./data/plugins` and `./cache/plugins`.
+`plugin-runner` also mounts
 `./data/scripts` at `/scripts` for standalone scripts; the coder does not mount it.
 
 ---
@@ -1553,13 +1555,14 @@ of the token. Existing rows get no tokens.
   setting. It is read from the working directory on each request, and the Dockerfile
   copies it into the image.
 - `PUT /api/settings/config` accepts `{ content: string }`, validates it with
-  `parseConfig`, refuses a `[coder]` section that `load_config` in `coder/server.py`
+  `parseConfig`, refuses a `[coder]` section that `load_coder_settings` in `coder/server.py`
   would refuse (a check made only on save, so it never stops app startup), copies the
   current file to `<CONFIG_PATH>.bak`, and writes the raw submitted content. It responds before exiting after 500ms; Docker Compose restarts the
   app through its `restart: unless-stopped` policy.
-- Saving interrupts any in-progress agent turn. `plugin-runner`, `coder`,
-  `signal-bridge`, and `python-runner` do not reload `config.toml`, so changes affecting
-  them require manually restarting those containers.
+- Saving interrupts any in-progress agent turn. `plugin-runner`, `signal-bridge`, and
+  `python-runner` do not reload `config.toml`, so changes affecting them require manually
+  restarting those containers. The `coder` applies a `[coder]` change to the next coding
+  task, but a password change still requires restarting it too.
 
 The configuration editor endpoints use the default Basic Auth policy and are never
 public.
@@ -2255,21 +2258,25 @@ its notification. The app and the bridge share the work:
 
 The `coder` container wraps the `claude` headless CLI binary. It:
 1. Receives `POST /code { taskId, plugin, message }`.
-2. Looks up the plugin directory's UID/GID from the filesystem.
-3. Creates a matching Unix user in the coder container.
-4. Copies `.credentials.json` into the plugin directory (owned by the plugin user).
-5. Runs `claude -p <message> --output-format json --dangerously-skip-permissions` as
+2. Reads and validates the `[coder]` section of `config.toml`, once per task, so one task
+   never mixes old and new settings.
+3. Looks up the plugin directory's UID/GID from the filesystem.
+4. Creates a matching Unix user in the coder container.
+5. Copies `.credentials.json` into the plugin directory (owned by the plugin user).
+6. Runs `claude -p <message> --output-format json --dangerously-skip-permissions` as
    the plugin user with `HOME` set to the plugin directory.
-6. Copies refreshed credentials back and cleans up.
-7. Posts the result to `app:3000/chat` with `source: "coder"`.
+7. Copies refreshed credentials back and cleans up.
+8. Posts the result to `app:3000/chat` with `source: "coder"`.
 
 Both credential copies open `.claude` and `.credentials.json` relative to the plugin directory's file descriptor with `O_NOFOLLOW`, because the plugin user owns that directory and could otherwise swap in a symlink, and a plugin's `.credentials.json` is only copied back when it is a regular file with a single link, under 1 MB and valid JSON.
 
-Authentication is selected from the `[coder]` section only. With no `[coder].apiKey`/`[coder].baseUrl` the coder uses the subscription OAuth credentials described above. When both are set, it passes them to `claude` as `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` and skips the credentials copy. Setting only one of the two is a startup error, and the top-level `apiKey`/`baseUrl` never affect the coder. When `[coder].oauthToken` is set (a long-lived token from `claude setup-token`), it passes it as `CLAUDE_CODE_OAUTH_TOKEN` and also skips the credentials copy. Setting both `oauthToken` and `apiKey`/`baseUrl` is a startup error.
+Authentication is selected from the `[coder]` section only. With no `[coder].apiKey`/`[coder].baseUrl` the coder uses the subscription OAuth credentials described above. When both are set, it passes them to `claude` as `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` and skips the credentials copy. Setting only one of the two is invalid, and the top-level `apiKey`/`baseUrl` never affect the coder. When `[coder].oauthToken` is set (a long-lived token from `claude setup-token`), it passes it as `CLAUDE_CODE_OAUTH_TOKEN` and also skips the credentials copy. Setting both `oauthToken` and `apiKey`/`baseUrl` is invalid.
+
+The server reads only the password at startup, and a missing one stops it. An invalid `[coder]` section does not: each task fails, and the reason, which never contains a config value, is posted back to the app.
 
 A background thread runs `claude update` as the coder user (uid/gid 9999) at startup
 and every 24 hours, keeping the CLI current; the native installer swaps versions
 atomically, so in-flight tasks are unaffected.
 
-The LLM process cannot read `config.toml` because the entrypoint (running as root)
-extracts only the needed values before exec-ing the server.
+The LLM process cannot read `config.toml` because the file is mounted under `/root`, which
+only root can enter. The server reads it as root and runs `claude` as the plugin user.

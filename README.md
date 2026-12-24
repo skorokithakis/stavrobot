@@ -60,9 +60,11 @@ if the `[coder]` section has no `model`, sets only one of `apiKey`/`baseUrl`, or
 `oauthToken` together with them. A valid save creates a single `<CONFIG_PATH>.bak` backup, saves the
 new content, and restarts the app; this interrupts any in-progress agent turn.
 
-`plugin-runner`, `coder`, `signal-bridge`, and `python-runner` read `config.toml` only
-when they start. Changes that affect them, such as the password, require manually
-restarting those containers.
+`plugin-runner`, `signal-bridge`, and `python-runner` read `config.toml` only when they
+start. Changes that affect them require manually restarting those containers. The `coder`
+reads the `[coder]` section at the start of each coding task, so a saved change applies to
+the next task. It reads the password only when it starts, so a password change requires
+manually restarting every one of these containers, the `coder` included.
 
 ### Custom and OpenAI-compatible endpoints
 
@@ -79,7 +81,7 @@ The app supports two authentication modes: API key or OAuth.
 
 ### Claude Code setup
 
-The `coder` container is optional (needed only for the self-programming feature). By default it uses Claude Code with subscription auth (OAuth), separate from the main app's API key. To use an Anthropic-compatible API endpoint instead, set both `[coder].apiKey` and `[coder].baseUrl` in `config.toml`; Claude Code then uses them as `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. The top-level `apiKey`/`baseUrl` only configure the main app's model and never affect the coder. Setting only one of the two `[coder]` keys is a startup error.
+The `coder` container is optional (needed only for the self-programming feature). By default it uses Claude Code with subscription auth (OAuth), separate from the main app's API key. To use an Anthropic-compatible API endpoint instead, set both `[coder].apiKey` and `[coder].baseUrl` in `config.toml`; Claude Code then uses them as `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. The top-level `apiKey`/`baseUrl` only configure the main app's model and never affect the coder. Setting only one of the two `[coder]` keys makes every coding task fail with a message that says so.
 
 The interactive OAuth login below expires after a while, and every coding task then fails until you log in again. To avoid that, run `claude setup-token` (in the coder container or on any machine with Claude Code) and set the printed token as `[coder].oauthToken`. Claude Code then uses it as `CLAUDE_CODE_OAUTH_TOKEN`, and you can skip steps 3 and 4. `oauthToken` can't be combined with `[coder].apiKey`/`[coder].baseUrl`.
 
