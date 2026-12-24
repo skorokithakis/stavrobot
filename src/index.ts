@@ -53,6 +53,7 @@ import {
   handlePutConfigRequest,
 } from "./config-settings.js";
 import { serveSignalCaptchaPage, handleSignalCaptchaSubmit } from "./signal-captcha.js";
+import { serveWhatsappPage, handleGetWhatsappRequest } from "./whatsapp-page.js";
 import { initializeWhatsApp } from "./whatsapp.js";
 import { serveHomePage } from "./home.js";
 import { serveAgentsPage } from "./agents-page.js";
@@ -1085,6 +1086,10 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       handleGetConfigRequest(response);
     } else if (request.method === "PUT" && pathname === "/api/settings/config") {
       void handlePutConfigRequest(request, response);
+    } else if (request.method === "GET" && pathname === "/settings/whatsapp") {
+      serveWhatsappPage(response, config);
+    } else if (request.method === "GET" && pathname === "/api/settings/whatsapp") {
+      handleGetWhatsappRequest(response);
     } else if (request.method === "GET" && pathname === "/signal/captcha") {
       serveSignalCaptchaPage(response);
     } else if (request.method === "POST" && pathname === "/signal/captcha") {

@@ -113,6 +113,47 @@ describe("handlePutConfigRequest", (): void => {
     expect(fs.existsSync(`${configPath}.bak`)).toBe(false);
   });
 
+  // These cases follow load_config in coder/server.py, so that a section the
+  // coder container would refuse cannot be saved from the browser.
+  it.each([
+    ["has no model", ""],
+    ["has a baseUrl that is not a string", 'model = "opus"\napiKey = "secret-value"\nbaseUrl = 1'],
+    ["has apiKey without baseUrl", 'model = "opus"\napiKey = "secret-value"'],
+    ["has baseUrl without apiKey", 'model = "opus"\nbaseUrl = "secret-value"\napiKey = ""'],
+    [
+      "has oauthToken with apiKey and baseUrl",
+      'model = "opus"\napiKey = "secret-value"\nbaseUrl = "secret-value"\noauthToken = "secret-value"',
+    ],
+  ])("rejects a [coder] section that %s", async (_description: string, section: string): Promise<void> => {
+    fs.writeFileSync(configPath, BASE_TOML, "utf-8");
+    const response = makeMockResponse();
+
+    await handlePutConfigRequest(
+      makeMockRequest(JSON.stringify({ content: `${BASE_TOML}\n[coder]\n${section}\n` })),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.body!).error).toContain("[coder]");
+    expect(response.body).not.toContain("secret-value");
+    expect(fs.readFileSync(configPath, "utf-8")).toBe(BASE_TOML);
+  });
+
+  it("accepts a [coder] section whose unused credentials are empty strings", async (): Promise<void> => {
+    fs.writeFileSync(configPath, BASE_TOML, "utf-8");
+    vi.useFakeTimers();
+    vi.spyOn(process, "exit").mockImplementation((): never => undefined as never);
+    const response = makeMockResponse();
+    const content = `${BASE_TOML}\n[coder]\nmodel = "opus"\napiKey = ""\nbaseUrl = ""\noauthToken = "token"\n`;
+
+    await handlePutConfigRequest(
+      makeMockRequest(JSON.stringify({ content })),
+      response as unknown as http.ServerResponse,
+    );
+
+    expect(response.statusCode).toBe(200);
+  });
+
   it("backs up, writes, and restarts after accepting valid TOML", async (): Promise<void> => {
     const originalContent = BASE_TOML;
     const updatedContent = BASE_TOML.replace("claude-sonnet-4-20250514", "claude-opus-4-20250514");

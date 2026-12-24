@@ -54,7 +54,10 @@ Prompt cache retention is set with the top-level `cacheRetention` key: `"short"`
 
 After the app starts, open `/settings/config` to edit `config.toml` in the browser. The
 page is protected by HTTP Basic Auth and displays the raw configuration, including any
-secrets it contains. A valid save creates a single `<CONFIG_PATH>.bak` backup, saves the
+secrets it contains. Beside the editor (below it on narrower screens), the page shows
+`config.example.toml` read-only, as a reference for every setting. A save is also refused
+if the `[coder]` section has no `model`, sets only one of `apiKey`/`baseUrl`, or sets
+`oauthToken` together with them. A valid save creates a single `<CONFIG_PATH>.bak` backup, saves the
 new content, and restarts the app; this interrupts any in-progress agent turn.
 
 `plugin-runner`, `coder`, `signal-bridge`, and `python-runner` read `config.toml` only
@@ -125,9 +128,11 @@ WhatsApp uses [Baileys](https://github.com/WhiskeySockets/Baileys), an unofficia
 
 1. Add a `[whatsapp]` section to your `config.toml` (see `config.example.toml` for the format).
 2. Start the containers: `docker compose up --build`
-3. A QR code will appear in the app logs (`docker compose logs -f app`).
+3. Open `/settings/whatsapp` (also linked from the Settings screen) to see the QR code.
+   It also appears in the app logs (`docker compose logs -f app`).
 4. Open WhatsApp on your phone, go to **Linked devices**, and scan the QR code.
-5. The session persists across restarts in `./data/whatsapp`.
+5. The session persists across restarts in `./data/whatsapp` (the default location). If WhatsApp logs the
+   device out, delete the files in that directory and restart the app to link again.
 6. Add allowed phone numbers via the `/settings` web UI.
 
 ### Email setup
@@ -543,11 +548,17 @@ These require auth.
 - `POST /signal/captcha`: body `{ "captcha": "signalcaptcha://..." }`, forwarded to the
   Signal bridge when Signal registration requires a captcha.
 
+### WhatsApp link status
+
+- `GET /api/settings/whatsapp`: returns `{ status }` (`not_configured`, `connecting`,
+  `waiting_for_scan`, `connected`, `logged_out` or `gave_up`), with the QR code as
+  `qrSvg` while waiting for a scan.
+
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
-`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` (reached from the
-Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
+`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` and
+`/settings/whatsapp` (both reached from the Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
 endpoints above; that one is a read-only, server-rendered list of subagents with their tools,
 plugins, contacts, scheduled jobs and instructions. `/plugins` redirects to `/settings/plugins`. The web chat on the
 overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a

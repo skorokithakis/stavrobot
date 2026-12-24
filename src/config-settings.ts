@@ -1,10 +1,12 @@
 import fs from "fs";
 import http from "http";
-import type { Config } from "./config.js";
+import type { CoderConfig, Config } from "./config.js";
 import { getConfigPath, parseConfig } from "./config.js";
 import { log } from "./log.js";
-import { renderPageShell } from "./shell.js";
+import { escapeHtml, renderPageShell } from "./shell.js";
 import { getUptime } from "./uptime.js";
+
+const CONFIG_EXAMPLE_PATH = "config.example.toml";
 
 async function readRequestBody(request: http.IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -29,6 +31,28 @@ export function handleGetConfigRequest(response: http.ServerResponse): void {
     log.error("[stavrobot] handleGetConfigRequest: unable to read config", getErrorMessage(error));
     response.writeHead(500, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: "Unable to read config." }));
+  }
+}
+
+// Mirrors the refusals of load_config in coder/server.py, including its treatment
+// of an empty credential as unset. It is not part of parseConfig because that
+// also runs at startup, where it would stop an app that starts today with a
+// broken [coder] section. The errors never include values, which are secrets.
+function validateCoderSection(coder: CoderConfig): void {
+  if (coder.model === undefined) {
+    throw new Error("Config [coder] section must specify model.");
+  }
+  for (const key of ["model", "apiKey", "baseUrl", "oauthToken"] as const) {
+    const value: unknown = coder[key];
+    if (value !== undefined && typeof value !== "string") {
+      throw new Error(`Config [coder] ${key} must be a string.`);
+    }
+  }
+  if (Boolean(coder.apiKey) !== Boolean(coder.baseUrl)) {
+    throw new Error("Config [coder] must set both apiKey and baseUrl, or neither.");
+  }
+  if (coder.oauthToken && coder.apiKey) {
+    throw new Error("Config [coder] must set either oauthToken or apiKey/baseUrl, not both.");
   }
 }
 
@@ -60,7 +84,10 @@ export async function handlePutConfigRequest(
   }
 
   try {
-    parseConfig(content);
+    const { coder } = parseConfig(content);
+    if (coder !== undefined) {
+      validateCoderSection(coder);
+    }
   } catch (error: unknown) {
     response.writeHead(400, { "Content-Type": "application/json" });
     response.end(JSON.stringify({ error: getErrorMessage(error) }));
@@ -86,7 +113,8 @@ export async function handlePutConfigRequest(
   }, 500);
 }
 
-const CONFIG_EDITOR_CONTENT = `<div class="sb-page-h">
+function renderConfigEditorContent(configExample: string): string {
+  return `<div class="sb-page-h">
   <div>
     <h1 class="sb-h1">Config</h1>
     <p>The main settings file, <span class="sb-mono">config.toml</span>. Edit it as text, then save.</p>
@@ -105,16 +133,28 @@ const CONFIG_EDITOR_CONTENT = `<div class="sb-page-h">
   <button class="sb-btn sb-btn-secondary sb-btn-sm sb-banner-action sb-hidden" id="config-banner-action" type="button"></button>
 </div>
 
-<div class="sb-field">
-  <div class="sb-field-head">
-    <label class="sb-field-label" for="config-content">config.toml</label>
-    <span class="sb-hint sb-hidden" id="config-unsaved">Unsaved changes</span>
-  </div>
-  <textarea id="config-content" class="sb-input sb-code-editor" spellcheck="false" placeholder="Loading config..." aria-describedby="config-hint" disabled></textarea>
-  <span class="sb-hint" id="config-hint">Plain text. Drag the bottom edge to make it taller.</span>
-</div>
+<div class="sb-config-layout">
+  <div class="sb-stack">
+    <div class="sb-field">
+      <div class="sb-field-head">
+        <label class="sb-field-label" for="config-content">config.toml</label>
+        <span class="sb-hint sb-hidden" id="config-unsaved">Unsaved changes</span>
+      </div>
+      <textarea id="config-content" class="sb-input sb-code-editor" spellcheck="false" placeholder="Loading config..." aria-describedby="config-hint" disabled></textarea>
+      <span class="sb-hint" id="config-hint">Plain text. Drag the bottom edge to make it taller.</span>
+    </div>
 
-<button class="sb-btn sb-btn-primary sb-btn-lg sb-btn-block sb-config-save-mobile" data-save-button type="button" disabled>Save and restart</button>
+    <button class="sb-btn sb-btn-primary sb-btn-lg sb-btn-block sb-config-save-mobile" data-save-button type="button" disabled>Save and restart</button>
+  </div>
+
+  <div class="sb-field">
+    <div class="sb-field-head">
+      <span class="sb-field-label" id="config-example-label">config.example.toml</span>
+    </div>
+    <pre class="sb-code-editor sb-code-reference" tabindex="0" role="region" aria-labelledby="config-example-label" aria-describedby="config-example-hint">${escapeHtml(configExample)}</pre>
+    <span class="sb-hint" id="config-example-hint">Every setting with its syntax and explanation. Read-only.</span>
+  </div>
+</div>
 
 <script>
 (function () {
@@ -268,11 +308,13 @@ const CONFIG_EDITOR_CONTENT = `<div class="sb-page-h">
   void loadConfig();
 })();
 </script>`;
+}
 
 export function serveConfigSettingsPage(response: http.ServerResponse, config: Config): void {
+  const configExample = fs.readFileSync(CONFIG_EXAMPLE_PATH, "utf-8");
   const html = renderPageShell({
     title: "Config",
-    content: CONFIG_EDITOR_CONTENT,
+    content: renderConfigEditorContent(configExample),
     nav: { active: "config", model: config.model, uptime: getUptime() },
   });
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });

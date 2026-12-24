@@ -84,10 +84,22 @@ const MAX_RECONNECT_ATTEMPTS = 10;
 // Tracks consecutive failed connection attempts. Reset to 0 on successful open.
 let reconnectAttempt = 0;
 
+export type WhatsappLinkState =
+  | { status: "not_configured" | "connecting" | "connected" | "logged_out" | "gave_up" }
+  | { status: "waiting_for_scan"; code: string };
+
+let linkState: WhatsappLinkState = { status: "not_configured" };
+let latestSocket: ReturnType<typeof makeWASocket> | undefined;
+
+export function getWhatsappLinkState(): WhatsappLinkState {
+  return linkState;
+}
+
 export async function initializeWhatsApp(config: WhatsappConfig): Promise<void> {
   const authDir = process.env.WHATSAPP_AUTH_DIR ?? "data/whatsapp";
 
   log.info("[stavrobot] Initializing WhatsApp connection, auth dir:", authDir);
+  linkState = { status: "connecting" };
 
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
@@ -99,28 +111,51 @@ export async function initializeWhatsApp(config: WhatsappConfig): Promise<void> 
   });
 
   setWhatsappSocket(socket);
+  latestSocket = socket;
+  // A replaced socket must not overwrite the state of its successor, or the web
+  // page could offer a code that can no longer be scanned.
+  const setLinkState = (state: WhatsappLinkState): void => {
+    if (socket === latestSocket) {
+      linkState = state;
+    }
+  };
+
+  // Baileys does not stop its QR timer when pairing succeeds, so this socket can
+  // still emit codes until it closes.
+  let isPaired = false;
 
   socket.ev.on("creds.update", () => {
     void saveCreds();
   });
 
   socket.ev.on("connection.update", (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    const { connection, lastDisconnect, qr, isNewLogin } = update;
 
     if (qr !== undefined) {
       log.info("[stavrobot] Scan this QR code with WhatsApp to link this device:");
       qrcodeTerminal.generate(qr, { small: true });
+      if (!isPaired) {
+        setLinkState({ status: "waiting_for_scan", code: qr });
+      }
+    }
+
+    if (isNewLogin === true) {
+      isPaired = true;
+      setLinkState({ status: "connecting" });
     }
 
     if (connection === "open") {
       log.info("[stavrobot] WhatsApp connection established.");
       reconnectAttempt = 0;
+      setLinkState({ status: "connected" });
     }
 
     if (connection === "close") {
+      setLinkState({ status: "connecting" });
       const statusCode = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode;
       if (statusCode === DisconnectReason.loggedOut) {
         log.error("[stavrobot] WhatsApp logged out (401). Remove the auth directory and restart to re-link.");
+        setLinkState({ status: "logged_out" });
         setWhatsappSocket(undefined);
         return;
       }
@@ -134,6 +169,7 @@ export async function initializeWhatsApp(config: WhatsappConfig): Promise<void> 
         log.error(
           `[stavrobot] WhatsApp reconnect failed after ${MAX_RECONNECT_ATTEMPTS} attempts. Giving up.`,
         );
+        setLinkState({ status: "gave_up" });
         setWhatsappSocket(undefined);
         return;
       }

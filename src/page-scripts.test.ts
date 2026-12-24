@@ -13,6 +13,7 @@ import { serveLoginPage } from "./login.js";
 import { servePluginsPage } from "./plugins.js";
 import { serveAllowlistPage } from "./settings.js";
 import { serveSignalCaptchaPage } from "./signal-captcha.js";
+import { serveWhatsappPage } from "./whatsapp-page.js";
 
 // Each page is a TypeScript template literal, so a string escape that is wrong
 // once (a "\n" that the template turns into a real line break inside a string
@@ -59,6 +60,7 @@ const PAGES: Page[] = [
   { name: "config", serve: serveConfigSettingsPage },
   { name: "database", serve: serveExplorerPage },
   { name: "plugins", serve: servePluginsPage },
+  { name: "WhatsApp", serve: serveWhatsappPage },
 ];
 
 async function renderHtml(page: Page): Promise<string> {
@@ -125,6 +127,6 @@ describe("inline scripts of server-rendered pages", (): void => {
       .filter((file) => /<script\b/i.test(readFileSync(path.join(sourceDirectory, file), "utf8")))
       .map((file) => file.slice(0, -".ts".length))
       .sort();
-    expect(embedding).toEqual(["approvals-page", "config-settings", "explorer", "home", "login", "plugins", "settings", "signal-captcha"]);
+    expect(embedding).toEqual(["approvals-page", "config-settings", "explorer", "home", "login", "plugins", "settings", "signal-captcha", "whatsapp-page"]);
   });
 });

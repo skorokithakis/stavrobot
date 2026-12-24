@@ -211,8 +211,10 @@ model = "opus"
 # bot at <publicHostname>/v1/chat/completions, using one of these tokens as the
 # API key. Each device gets its own token, and its name is what the agent sees
 # as the sender of the message. Only the last user message of each request is
-# sent to the bot. Streaming is not supported. Both routes return 404 while
-# this section is absent.
+# sent to the bot, unless the client is returning tool results. Replies are
+# streamed when the request sets "stream": true; a reverse proxy in front of the
+# app must then forward chunks without buffering them. Both routes return 404
+# while this section is absent.
 # [openaiApi.tokens]
 # glasses = "your-random-token"      # e.g. `openssl rand -hex 32`
 # watch = "another-random-token"

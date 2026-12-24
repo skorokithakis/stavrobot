@@ -1238,6 +1238,9 @@ const LOGIN_ICON =
 const CAPTCHA_ICON =
   '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><path d="M4 5h16v11H9l-5 4z"></path><path d="m9 10 2 2 4-4"></path></svg>';
 
+const WHATSAPP_ICON =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM18 14h2M14 20h1"></path></svg>';
+
 const CHEVRON_ICON =
   '<svg class="sb-chev" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>';
 
@@ -1262,6 +1265,7 @@ export function serveSettingsHubPage(response: http.ServerResponse, config: Conf
     <div class="sb-card" style="overflow:hidden">
       ${renderSettingsLink("/login", LOGIN_ICON, "Provider login", "Sign in to your model provider.")}
       ${renderSettingsLink("/signal/captcha", CAPTCHA_ICON, "Signal captcha", "Use when Signal asks for a captcha")}
+      ${renderSettingsLink("/settings/whatsapp", WHATSAPP_ICON, "WhatsApp", "Scan a QR code to link your account.")}
     </div>
   </section>
   <section class="sb-stack" style="gap:8px" aria-labelledby="settings-about">

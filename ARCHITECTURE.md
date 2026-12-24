@@ -1548,10 +1548,14 @@ of the token. Existing rows get no tokens.
 ## Web UI
 
 - `GET /settings/config` serves the configuration editor. It loads the raw file through
-  `GET /api/settings/config`, which returns `{ content }` from `CONFIG_PATH`.
+  `GET /api/settings/config`, which returns `{ content }` from `CONFIG_PATH`. The page
+  also embeds `config.example.toml`, escaped and read-only, as the reference for every
+  setting. It is read from the working directory on each request, and the Dockerfile
+  copies it into the image.
 - `PUT /api/settings/config` accepts `{ content: string }`, validates it with
-  `parseConfig`, copies the current file to `<CONFIG_PATH>.bak`, and writes the raw
-  submitted content. It responds before exiting after 500ms; Docker Compose restarts the
+  `parseConfig`, refuses a `[coder]` section that `load_config` in `coder/server.py`
+  would refuse (a check made only on save, so it never stops app startup), copies the
+  current file to `<CONFIG_PATH>.bak`, and writes the raw submitted content. It responds before exiting after 500ms; Docker Compose restarts the
   app through its `restart: unless-stopped` policy.
 - Saving interrupts any in-progress agent turn. `plugin-runner`, `coder`,
   `signal-bridge`, and `python-runner` do not reload `config.toml`, so changes affecting
@@ -1563,9 +1567,9 @@ public.
 ### Pages
 
 - `GET /` is the Overview (chat) page. `GET /settings` is the Settings screen, which
-  links to Config, Agents, Approvals, provider login, and the Signal captcha; the desktop
-  sidebar reaches the same destinations directly, except Approvals, which is linked
-  from the Settings screen only.
+  links to Config, Agents, Approvals, provider login, the Signal captcha, and WhatsApp
+  linking; the desktop sidebar reaches the same destinations directly, except Approvals
+  and WhatsApp, which are linked from the Settings screen only.
 - `GET /settings/agents` is a read-only, server-rendered page (no page script, no JSON
   API) listing each subagent with its effective tools and plugins, contacts, cron entries,
   last message time and system prompt. Each subagent is a native `<details>` row, collapsed
@@ -1580,6 +1584,13 @@ public.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
   `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
   remaining pages. `GET /plugins` redirects to `/settings/plugins`.
+- `GET /settings/whatsapp` shows the state of the WhatsApp link and, while a scan is
+  awaited, the pairing QR code. It polls `GET /api/settings/whatsapp` every 3 seconds,
+  which returns `{ status }`, where `status` is `not_configured`, `connecting`,
+  `waiting_for_scan`, `connected`, `logged_out`, or `gave_up`, plus `qrSvg` while
+  waiting. `src/whatsapp.ts` keeps this state in memory and drops the code when the scan
+  succeeds or the socket closes. The server draws the SVG with `qrcode-generator`. Both
+  routes require auth and send `Cache-Control: no-store`.
 - Every page renders its content into the shared shell, except `/login` and
   `/signal/captcha`, which use the centered no-nav variant.
 - The database explorer reads the schema from `GET /api/explorer/tables/<table>`, where

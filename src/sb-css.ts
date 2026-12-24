@@ -538,6 +538,21 @@ html,body{margin:0;padding:0}
 
 /* ---------- Config editor ---------- */
 .sb-config-save-mobile{display:none}
+.sb-config-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;align-items:start}
+/* Shares the editor's box and type. It wraps, unlike the editor, because it is read as prose. */
+.sb-code-reference{margin:0;border:1px solid var(--border);border-radius:8px;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+/* Wider than the shell breakpoint: beside the sidebar, two columns are too narrow for code. */
+@media (max-width:1200px){
+.sb-config-layout{grid-template-columns:minmax(0,1fr)}
+}
+@media (max-width:768px){
+.sb-config-layout{gap:16px}
+}
+
+/* ---------- QR code ---------- */
+/* The SVG paints its own white background and quiet zone, so phones can read it in both themes. */
+.sb-qr{width:100%;max-width:320px;align-self:center;border:1px solid var(--border);border-radius:12px;overflow:hidden}
+.sb-qr svg{display:block;width:100%;height:auto;shape-rendering:crispEdges}
 
 /* ---------- Responsive shell ---------- */
 .sb-page{flex:1;min-width:0;display:flex;flex-direction:column}
