@@ -52,13 +52,24 @@ Prompt cache retention is set with the top-level `cacheRetention` key: `"short"`
 
 ### Config editor
 
-After the app starts, open `/settings/config` to edit `config.toml` in the browser. The
-page is protected by HTTP Basic Auth and displays the raw configuration, including any
-secrets it contains. Beside the editor (below it on narrower screens), the page shows
-`config.example.toml` read-only, as a reference for every setting. A save is also refused
-if the `[coder]` section has no `model`, sets only one of `apiKey`/`baseUrl`, or sets
-`oauthToken` together with them. A valid save creates a single `<CONFIG_PATH>.bak` backup, saves the
-new content, and restarts the app; this interrupts any in-progress agent turn.
+After the app starts, open `/settings/config` to change the settings in `config.toml` in the
+browser. It is a form with one field per setting. Only the settings you change are written,
+so your comments and any settings the form does not know stay as they are. Optional
+sections (Signal, Telegram, WhatsApp, email, coder, embeddings and the OpenAI-compatible API)
+have an on/off switch. Switching a section off deletes it from the file, with its values
+and nearby comments. Emptying an optional setting removes its line, and comments directly
+above that line can be removed with it.
+
+"Edit as text" leads to `/settings/config/text`, which edits the raw file. Both pages are
+protected by HTTP Basic Auth and give access to every secret in the configuration.
+
+A save from either page is refused if the result is not a valid configuration, or if the
+`[coder]` section has no `model`, sets only one of `apiKey`/`baseUrl`, or sets `oauthToken`
+together with them. A valid save creates a single `<CONFIG_PATH>.bak` backup, saves the new
+content, and restarts the app; this interrupts any in-progress agent turn.
+
+The form is driven by the field list in `src/config-fields.ts`. A new setting needs an
+entry there as well as in `config.example.toml`; a test fails while one is missing.
 
 `plugin-runner`, `signal-bridge`, and `python-runner` read `config.toml` only when they
 start. Changes that affect them require manually restarting those containers. The `coder`
@@ -550,6 +561,19 @@ These require auth.
 - `POST /signal/captcha`: body `{ "captcha": "signalcaptcha://..." }`, forwarded to the
   Signal bridge when Signal registration requires a captcha.
 
+### Configuration
+
+- `GET /api/settings/config/form`: returns `{ values, sections }`, the known settings that
+  are in `config.toml`, keyed by dotted path, and the optional sections that exist. The
+  values include secrets.
+- `PUT /api/settings/config/form`: body `{ changes, sections }`. `changes` maps a setting's
+  dotted path to its new value, or `null` to remove it. `sections` maps an optional section
+  to `true` (on) or `false` (delete it).
+- `GET /api/settings/config`: returns `{ content }`, the raw file.
+- `PUT /api/settings/config`: body `{ content }`, replaces the file.
+
+Both `PUT` routes restart the app after a successful save.
+
 ### WhatsApp link status
 
 - `GET /api/settings/whatsapp`: returns `{ status }` (`not_configured`, `connecting`,
@@ -559,6 +583,7 @@ These require auth.
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
+`/settings/config/text`,
 `/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` and
 `/settings/whatsapp` (both reached from the Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
 endpoints above; that one is a read-only, server-rendered list of subagents with their tools,

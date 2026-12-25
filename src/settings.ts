@@ -1255,7 +1255,7 @@ export function serveSettingsHubPage(response: http.ServerResponse, config: Conf
   <section class="sb-stack" style="gap:8px" aria-labelledby="settings-bot">
     <span class="sb-label" id="settings-bot" style="padding-left:4px">Bot</span>
     <div class="sb-card" style="overflow:hidden">
-      ${renderSettingsLink("/settings/config", CONFIG_ICON, "Config", "Edit config.toml. Saving restarts the bot.")}
+      ${renderSettingsLink("/settings/config", CONFIG_ICON, "Config", "Change the bot's settings. Saving restarts the bot.")}
       ${renderSettingsLink("/settings/agents", AGENTS_ICON, "Agents", "See what each subagent can use.")}
       ${renderSettingsLink("/approvals", APPROVALS_ICON, "Approvals", "See plugin tool calls that are waiting, or revoke an approval.")}
     </div>

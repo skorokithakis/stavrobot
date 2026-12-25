@@ -186,6 +186,7 @@ html,body{margin:0;padding:0}
 .sb-search > svg{position:absolute;left:12px;top:50%;margin-top:-8px;color:var(--faint);pointer-events:none}
 .sb-search .sb-input{padding-left:36px}
 .sb-input-row{display:flex;gap:8px;align-items:flex-start}
+.sb-input-row > .sb-btn{flex:none}
 
 /* Secret value (never shown back) */
 .sb-secret{display:flex;align-items:center;gap:10px;height:40px;padding:0 6px 0 12px;border:1px solid var(--border);border-radius:8px;background:var(--inset);font-size:14px}
@@ -247,9 +248,10 @@ html,body{margin:0;padding:0}
 .sb-banner > svg,.sb-banner > .sb-spinner{flex:none}
 .sb-banner.is-progress{color:var(--muted)}
 .sb-banner.is-success{background:var(--success-bg);border-color:var(--success-border)}
-.sb-banner.is-success > svg{color:var(--success)}
+.sb-banner-icon{display:flex;flex:none}
+.sb-banner.is-success > svg,.sb-banner.is-success > .sb-banner-icon{color:var(--success)}
 .sb-banner.is-error{background:var(--danger-bg);border-color:var(--danger-border-soft)}
-.sb-banner.is-error > svg{color:var(--danger)}
+.sb-banner.is-error > svg,.sb-banner.is-error > .sb-banner-icon{color:var(--danger)}
 .sb-banner .sb-banner-action{margin-left:auto}
 .sb-callout{display:flex;gap:12px;padding:14px 16px;border-radius:10px;border:1px solid var(--border);font-size:14px;line-height:1.5}
 .sb-callout > svg{flex:none;margin-top:1px}
@@ -536,17 +538,27 @@ html,body{margin:0;padding:0}
 .sb-agent-grid{grid-template-columns:minmax(0,1fr)}
 }
 
-/* ---------- Config editor ---------- */
-.sb-config-save-mobile{display:none}
-.sb-config-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;align-items:start}
-/* Shares the editor's box and type. It wraps, unlike the editor, because it is read as prose. */
-.sb-code-reference{margin:0;border:1px solid var(--border);border-radius:8px;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
-/* Wider than the shell breakpoint: beside the sidebar, two columns are too narrow for code. */
-@media (max-width:1200px){
-.sb-config-layout{grid-template-columns:minmax(0,1fr)}
+/* ---------- Config pages ---------- */
+.sb-config-page{display:flex;flex-direction:column;gap:24px;width:100%;max-width:800px}
+/* A fieldset is as wide as its content unless min-width is reset. */
+.sb-config-form{display:flex;flex-direction:column;gap:24px;min-width:0;margin:0;padding:0;border:0}
+.sb-config-fields{display:flex;flex-direction:column;gap:16px}
+.sb-config-description{margin:0;font-size:14px;color:var(--muted)}
+.sb-token-list{display:flex;flex-direction:column;gap:12px}
+.sb-token-list:empty{display:none}
+.sb-token-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto;gap:8px;align-items:end}
+.sb-savebar{position:sticky;bottom:0;z-index:10;display:flex;flex-direction:column;gap:10px;padding:12px 0;background:var(--bg);border-top:1px solid var(--border)}
+.sb-savebar-row{display:flex;align-items:center;justify-content:flex-end;gap:14px}
+/* Wider than the shell breakpoint: beside the sidebar, the device name column gets too narrow. */
+@media (max-width:1024px){
+.sb-token-row{grid-template-columns:minmax(0,1fr)}
+.sb-token-row + .sb-token-row{border-top:1px solid var(--border);padding-top:12px}
+.sb-token-row > .sb-btn{justify-self:start}
 }
 @media (max-width:768px){
-.sb-config-layout{gap:16px}
+.sb-config-page,.sb-config-form{gap:16px}
+.sb-savebar{bottom:calc(64px + env(safe-area-inset-bottom,0px))}
+.sb-savebar-row > .sb-btn{flex:1}
 }
 
 /* ---------- QR code ---------- */
@@ -565,7 +577,6 @@ html,body{margin:0;padding:0}
 .sb-main{padding:16px 16px calc(88px + env(safe-area-inset-bottom,0px));gap:16px}
 .sb-m-header{display:flex}
 .sb-tabbar{display:grid;position:fixed;left:0;right:0;bottom:0;height:calc(64px + env(safe-area-inset-bottom,0px));padding-bottom:env(safe-area-inset-bottom,0px);z-index:20}
-.sb-config-save-mobile{display:inline-flex}
 .sb-page-h{display:none}
 .sb-overview{display:flex;flex-direction:column;gap:16px;flex:none;min-height:0}
 .sb-overview > .sb-chat{height:70vh;max-height:760px;min-height:360px}

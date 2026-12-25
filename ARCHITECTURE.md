@@ -1549,22 +1549,33 @@ of the token. Existing rows get no tokens.
 
 ## Web UI
 
-- `GET /settings/config` serves the configuration editor. It loads the raw file through
-  `GET /api/settings/config`, which returns `{ content }` from `CONFIG_PATH`. The page
-  also embeds `config.example.toml`, escaped and read-only, as the reference for every
-  setting. It is read from the working directory on each request, and the Dockerfile
-  copies it into the image.
-- `PUT /api/settings/config` accepts `{ content: string }`, validates it with
-  `parseConfig`, refuses a `[coder]` section that `load_coder_settings` in `coder/server.py`
-  would refuse (a check made only on save, so it never stops app startup), copies the
-  current file to `<CONFIG_PATH>.bak`, and writes the raw submitted content. It responds before exiting after 500ms; Docker Compose restarts the
-  app through its `restart: unless-stopped` policy.
+- `GET /settings/config` serves the configuration form and `GET /settings/config/text` the
+  raw text editor. Both pages are rendered by `src/config-page.ts` and link to each other.
+- `src/config-fields.ts` is the declarative list of sections and fields (dotted path,
+  label, hint, type, required). The form is rendered from it and the save endpoint accepts
+  only its paths, so a new setting needs an entry there. `src/config-fields.test.ts` fails
+  when `config.example.toml` has a setting or section that the list lacks.
+- `GET /api/settings/config/form` returns `{ values, sections }` for the known settings and
+  optional sections, with `Cache-Control: no-store` because the values include secrets.
+- `PUT /api/settings/config/form` accepts `{ changes, sections }`: path to new value or
+  `null` to remove, and section to on or off. It applies them to the parsed current file and
+  rewrites the text with `@decimalturn/toml-patch`, which keeps comments and unknown
+  settings. Switching a section off deletes its table with adjacent comments. Unknown paths,
+  wrong types, emptied required settings and a section switched on without its required
+  settings are refused with 400. Errors never quote the file.
+- `GET /api/settings/config` returns `{ content }` from `CONFIG_PATH`.
+  `PUT /api/settings/config` accepts `{ content: string }`.
+- Both `PUT` routes share one save step: validate with `parseConfig`, refuse a `[coder]`
+  section that `load_coder_settings` in `coder/server.py` would refuse (a check made only on
+  save, so it never stops app startup), copy the current file to `<CONFIG_PATH>.bak`, write,
+  respond, and exit after 500ms; Docker Compose restarts the app through its
+  `restart: unless-stopped` policy.
 - Saving interrupts any in-progress agent turn. `plugin-runner`, `signal-bridge`, and
   `python-runner` do not reload `config.toml`, so changes affecting them require manually
   restarting those containers. The `coder` applies a `[coder]` change to the next coding
   task, but a password change still requires restarting it too.
 
-The configuration editor endpoints use the default Basic Auth policy and are never
+The configuration pages and endpoints use the default Basic Auth policy and are never
 public.
 
 ### Pages
@@ -1585,7 +1596,7 @@ public.
   the server's time zone. On mobile it has no tab of its own and
   keeps the Settings tab active.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
-  `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
+  `GET /settings/config/text`, `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
   remaining pages. `GET /plugins` redirects to `/settings/plugins`.
 - `GET /settings/whatsapp` shows the state of the WhatsApp link and, while a scan is
   awaited, the pairing QR code. It polls `GET /api/settings/whatsapp` every 3 seconds,
@@ -2224,6 +2235,9 @@ its notification. The app and the bridge share the work:
 | `src/typing.ts` | Typing/presence indicator for the chat that triggered a turn |
 | `src/database.ts` | All SQL queries, schema init, migrations |
 | `src/config.ts` | Config loading and validation; loads prompt files |
+| `src/config-fields.ts` | Declarative list of the settings in the config form |
+| `src/config-settings.ts` | Config read and save endpoints (form and raw text), shared validate, backup, write and restart |
+| `src/config-page.ts` | Config form page and raw text editor page |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
 | `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools; shared `preparePluginToolCall` checks and `runPreparedPluginTool` run |
 | `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, and `POST /api/scripts/tool-call` handler |

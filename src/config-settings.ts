@@ -1,12 +1,10 @@
+import { patch, parse } from "@decimalturn/toml-patch";
 import fs from "fs";
 import http from "http";
-import type { CoderConfig, Config } from "./config.js";
+import { CONFIG_SECTIONS, type ConfigField, type ConfigSection } from "./config-fields.js";
+import type { CoderConfig } from "./config.js";
 import { getConfigPath, parseConfig } from "./config.js";
 import { log } from "./log.js";
-import { escapeHtml, renderPageShell } from "./shell.js";
-import { getUptime } from "./uptime.js";
-
-const CONFIG_EXAMPLE_PATH = "config.example.toml";
 
 async function readRequestBody(request: http.IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -57,41 +55,50 @@ function validateCoderSection(coder: CoderConfig): void {
   }
 }
 
-export async function handlePutConfigRequest(
+function sendJson(response: http.ServerResponse, status: number, body: unknown): void {
+  // Serialized first, so that a value JSON cannot hold leaves the headers unsent
+  // for the caller's error response.
+  const json = JSON.stringify(body);
+  response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  response.end(json);
+}
+
+async function readJsonObject(
   request: http.IncomingMessage,
   response: http.ServerResponse,
-): Promise<void> {
+): Promise<Record<string, unknown> | null> {
   const body = await readRequestBody(request);
   let parsed: unknown;
   try {
     parsed = JSON.parse(body);
   } catch {
-    response.writeHead(400, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ error: "Invalid JSON" }));
-    return;
+    sendJson(response, 400, { error: "Invalid JSON" });
+    return null;
   }
-
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    response.writeHead(400, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ error: "Request body must be a JSON object" }));
-    return;
+  if (!isObject(parsed)) {
+    sendJson(response, 400, { error: "Request body must be a JSON object" });
+    return null;
   }
+  return parsed;
+}
 
-  const content = (parsed as Record<string, unknown>).content;
-  if (typeof content !== "string") {
-    response.writeHead(400, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ error: "'content' must be a string" }));
-    return;
-  }
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
+// Every save from the browser goes through here, whichever editor made it.
+function saveConfig(
+  response: http.ServerResponse,
+  content: string,
+  describeRefusal: (error: unknown) => string,
+): void {
   try {
     const { coder } = parseConfig(content);
     if (coder !== undefined) {
       validateCoderSection(coder);
     }
   } catch (error: unknown) {
-    response.writeHead(400, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ error: getErrorMessage(error) }));
+    sendJson(response, 400, { error: describeRefusal(error) });
     return;
   }
 
@@ -100,224 +107,223 @@ export async function handlePutConfigRequest(
     fs.copyFileSync(configPath, `${configPath}.bak`);
     fs.writeFileSync(configPath, content, "utf-8");
   } catch (error: unknown) {
-    log.error("[stavrobot] handlePutConfigRequest: unable to save config", getErrorMessage(error));
-    response.writeHead(500, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({ error: "Unable to save config." }));
+    log.error("[stavrobot] saveConfig: unable to save config", getErrorMessage(error));
+    sendJson(response, 500, { error: "Unable to save config." });
     return;
   }
 
-  log.info("[stavrobot] handlePutConfigRequest: config saved, restarting application");
-  response.writeHead(200, { "Content-Type": "application/json" });
-  response.end(JSON.stringify({}));
+  log.info("[stavrobot] saveConfig: config saved, restarting application");
+  sendJson(response, 200, {});
   setTimeout((): void => {
     process.exit(0);
   }, 500);
 }
 
-function renderConfigEditorContent(configExample: string): string {
-  return `<div class="sb-page-h">
-  <div>
-    <h1 class="sb-h1">Config</h1>
-    <p>The main settings file, <span class="sb-mono">config.toml</span>. Edit it as text, then save.</p>
-  </div>
-  <button class="sb-btn sb-btn-primary" data-save-button type="button" disabled>Save and restart</button>
-</div>
-
-<div class="sb-callout is-warning">
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.5 20h19z"></path><path d="M12 10v4M12 17v.5"></path></svg>
-  <div><strong>Saving restarts the bot</strong>It also interrupts any in-progress agent turn. The coder applies [coder] changes from its next task. plugin-runner, signal-bridge, and python-runner need a manual restart to pick up changes, as does the coder for a new password.</div>
-</div>
-
-<div class="sb-banner is-progress" id="config-banner" role="status">
-  <span id="config-banner-icon"><span class="sb-spinner"></span></span>
-  <span id="config-banner-text">Loading config...</span>
-  <button class="sb-btn sb-btn-secondary sb-btn-sm sb-banner-action sb-hidden" id="config-banner-action" type="button"></button>
-</div>
-
-<div class="sb-config-layout">
-  <div class="sb-stack">
-    <div class="sb-field">
-      <div class="sb-field-head">
-        <label class="sb-field-label" for="config-content">config.toml</label>
-        <span class="sb-hint sb-hidden" id="config-unsaved">Unsaved changes</span>
-      </div>
-      <textarea id="config-content" class="sb-input sb-code-editor" spellcheck="false" placeholder="Loading config..." aria-describedby="config-hint" disabled></textarea>
-      <span class="sb-hint" id="config-hint">Plain text. Drag the bottom edge to make it taller.</span>
-    </div>
-
-    <button class="sb-btn sb-btn-primary sb-btn-lg sb-btn-block sb-config-save-mobile" data-save-button type="button" disabled>Save and restart</button>
-  </div>
-
-  <div class="sb-field">
-    <div class="sb-field-head">
-      <span class="sb-field-label" id="config-example-label">config.example.toml</span>
-    </div>
-    <pre class="sb-code-editor sb-code-reference" tabindex="0" role="region" aria-labelledby="config-example-label" aria-describedby="config-example-hint">${escapeHtml(configExample)}</pre>
-    <span class="sb-hint" id="config-example-hint">Every setting with its syntax and explanation. Read-only.</span>
-  </div>
-</div>
-
-<script>
-(function () {
-  const editor = document.getElementById("config-content");
-  const saveButtons = document.querySelectorAll("[data-save-button]");
-  const banner = document.getElementById("config-banner");
-  const bannerIcon = document.getElementById("config-banner-icon");
-  const bannerText = document.getElementById("config-banner-text");
-  const bannerAction = document.getElementById("config-banner-action");
-  const unsavedIndicator = document.getElementById("config-unsaved");
-
-  const SPINNER_ICON = '<span class="sb-spinner"></span>';
-  const CHECK_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 5 5 9-10"></path></svg>';
-  const ERROR_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 8v5M12 16v.5"></path></svg>';
-
-  let savedContent = "";
-  let isLoading = true;
-
-  function showBanner(state, text, actionLabel, actionHandler) {
-    banner.className = "sb-banner is-" + state;
-    banner.setAttribute("role", state === "error" ? "alert" : "status");
-    if (state === "progress") {
-      bannerIcon.innerHTML = SPINNER_ICON;
-    } else if (state === "success") {
-      bannerIcon.innerHTML = CHECK_ICON;
-    } else {
-      bannerIcon.innerHTML = ERROR_ICON;
-    }
-    bannerText.textContent = text;
-    if (actionLabel) {
-      bannerAction.textContent = actionLabel;
-      bannerAction.onclick = actionHandler;
-      bannerAction.classList.remove("sb-hidden");
-    } else {
-      bannerAction.onclick = null;
-      bannerAction.classList.add("sb-hidden");
-    }
+export async function handlePutConfigRequest(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+): Promise<void> {
+  const body = await readJsonObject(request, response);
+  if (body === null) {
+    return;
   }
-
-  function hideBanner() {
-    banner.classList.add("sb-hidden");
+  const content = body.content;
+  if (typeof content !== "string") {
+    sendJson(response, 400, { error: "'content' must be a string" });
+    return;
   }
-
-  function setEnabled(enabled) {
-    editor.disabled = !enabled;
-    for (const button of saveButtons) {
-      button.disabled = !enabled;
-    }
-  }
-
-  function updateUnsaved() {
-    if (isLoading || editor.value === savedContent) {
-      unsavedIndicator.classList.add("sb-hidden");
-    } else {
-      unsavedIndicator.classList.remove("sb-hidden");
-    }
-  }
-
-  function parseLineNumber(message) {
-    const match = message.match(/\\b(?:row|line)\\s+(\\d+)/i);
-    return match ? parseInt(match[1], 10) : null;
-  }
-
-  function goToLine(lineNumber) {
-    const lines = editor.value.split("\\n");
-    if (lineNumber < 1 || lineNumber > lines.length) {
-      return;
-    }
-    let offset = 0;
-    for (let index = 0; index < lineNumber - 1; index++) {
-      offset += lines[index].length + 1;
-    }
-    editor.focus();
-    editor.setSelectionRange(offset, offset);
-    const lineHeight = parseFloat(getComputedStyle(editor).lineHeight);
-    const step = isNaN(lineHeight) ? 21 : lineHeight;
-    editor.scrollTop = Math.max(0, (lineNumber - 1) * step - editor.clientHeight / 3);
-  }
-
-  function showSaveError(message) {
-    const firstLine = message.split("\\n")[0].trim();
-    const text = firstLine.length > 0 ? firstLine : "Could not save config.";
-    const lineNumber = parseLineNumber(message);
-    if (lineNumber === null) {
-      showBanner("error", text);
-    } else {
-      showBanner("error", text, "Go to line " + lineNumber, function () {
-        goToLine(lineNumber);
-      });
-    }
-  }
-
-  async function loadConfig() {
-    isLoading = true;
-    setEnabled(false);
-    unsavedIndicator.classList.add("sb-hidden");
-    showBanner("progress", "Loading config...");
-    try {
-      const response = await fetch("/api/settings/config", { cache: "no-store" });
-      const data = await response.json();
-      if (!response.ok || typeof data.content !== "string") {
-        throw new Error(typeof data.error === "string" ? data.error : "Could not load config.toml.");
-      }
-      editor.value = data.content;
-      savedContent = data.content;
-      isLoading = false;
-      setEnabled(true);
-      hideBanner();
-      updateUnsaved();
-    } catch (error) {
-      isLoading = false;
-      setEnabled(false);
-      editor.placeholder = "";
-      showBanner("error", "Could not load config.toml.", "Try again", function () {
-        void loadConfig();
-      });
-    }
-  }
-
-  async function saveConfig() {
-    setEnabled(false);
-    unsavedIndicator.classList.add("sb-hidden");
-    showBanner("progress", "Saving...");
-    try {
-      const response = await fetch("/api/settings/config", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: editor.value }),
-      });
-      if (response.ok) {
-        showBanner("success", "Saved, restarting... The bot will be back in a few seconds.");
-        return;
-      }
-      const data = await response.json().catch(function () {
-        return {};
-      });
-      showSaveError(typeof data.error === "string" ? data.error : "Could not save config.");
-    } catch (error) {
-      showSaveError("Could not reach the server.");
-    }
-    setEnabled(true);
-    updateUnsaved();
-  }
-
-  for (const button of saveButtons) {
-    button.addEventListener("click", function () {
-      void saveConfig();
-    });
-  }
-  editor.addEventListener("input", updateUnsaved);
-  void loadConfig();
-})();
-</script>`;
+  saveConfig(response, content, getErrorMessage);
 }
 
-export function serveConfigSettingsPage(response: http.ServerResponse, config: Config): void {
-  const configExample = fs.readFileSync(CONFIG_EXAMPLE_PATH, "utf-8");
-  const html = renderPageShell({
-    title: "Config",
-    content: renderConfigEditorContent(configExample),
-    nav: { active: "config", model: config.model, uptime: getUptime() },
-  });
-  response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-  response.end(html);
+// A refusal whose message is safe to show and log: it names settings, never
+// their values.
+class ConfigChangeError extends Error {}
+
+// TOML parse errors quote the offending lines, which can hold secrets, so only
+// the line number is taken from them.
+function parseCurrentConfig(content: string): Record<string, unknown> {
+  try {
+    return parse(content) as Record<string, unknown>;
+  } catch (error: unknown) {
+    const { line } = error as { line?: number };
+    const location = line === undefined ? "" : ` (line ${line})`;
+    throw new ConfigChangeError(`config.toml is not valid TOML${location}. Fix it with Edit as text.`);
+  }
+}
+
+const FIELDS_BY_PATH = new Map<string, { field: ConfigField; section: ConfigSection }>(
+  CONFIG_SECTIONS.flatMap((section) => section.fields.map((field) => [field.path, { field, section }] as const)),
+);
+
+const OPTIONAL_TABLES: readonly string[] = CONFIG_SECTIONS.flatMap((section) => section.table ?? []);
+
+function getValue(config: Record<string, unknown>, fieldPath: string): unknown {
+  let value: unknown = config;
+  for (const key of fieldPath.split(".")) {
+    if (!isObject(value)) {
+      return undefined;
+    }
+    value = value[key];
+  }
+  return value;
+}
+
+function checkValue(field: ConfigField, value: unknown): void {
+  if (value === null) {
+    if (field.required) {
+      throw new ConfigChangeError(`${field.path} is required and cannot be removed.`);
+    }
+    return;
+  }
+  switch (field.type) {
+    case "text":
+    case "secret":
+    case "multiline":
+      if (typeof value !== "string") {
+        throw new ConfigChangeError(`${field.path} must be a string.`);
+      }
+      if (field.required && value.trim() === "") {
+        throw new ConfigChangeError(`${field.path} must not be empty.`);
+      }
+      return;
+    case "number":
+      if (!Number.isFinite(value)) {
+        throw new ConfigChangeError(`${field.path} must be a number.`);
+      }
+      return;
+    case "boolean":
+      if (typeof value !== "boolean") {
+        throw new ConfigChangeError(`${field.path} must be true or false.`);
+      }
+      return;
+    case "select":
+      if (typeof value !== "string" || !field.options?.includes(value)) {
+        throw new ConfigChangeError(`${field.path} must be one of: ${field.options?.join(", ")}.`);
+      }
+      return;
+    case "tokenMap":
+      if (!isObject(value) || !Object.values(value).every((token) => typeof token === "string")) {
+        throw new ConfigChangeError(`${field.path} must map device names to tokens.`);
+      }
+      return;
+  }
+}
+
+// Applies the form's changes to the file's text, so that comments and settings
+// the form does not know stay as the owner wrote them.
+function applyConfigChanges(
+  content: string,
+  changes: Record<string, unknown>,
+  sections: Record<string, unknown>,
+): string {
+  const config = parseCurrentConfig(content);
+
+  for (const [table, isOn] of Object.entries(sections)) {
+    if (!OPTIONAL_TABLES.includes(table)) {
+      throw new ConfigChangeError(`Unknown section: ${table}.`);
+    }
+    if (typeof isOn !== "boolean") {
+      throw new ConfigChangeError(`Section ${table} must be true or false.`);
+    }
+    if (!isOn) {
+      delete config[table];
+    } else if (config[table] === undefined) {
+      config[table] = {};
+      // parseConfig does not check every section, so a section cannot be
+      // switched on half-filled here.
+      for (const { field, section } of FIELDS_BY_PATH.values()) {
+        if (section.table === table && field.required && !Object.hasOwn(changes, field.path)) {
+          throw new ConfigChangeError(`${field.path} is required.`);
+        }
+      }
+    }
+  }
+
+  for (const [fieldPath, value] of Object.entries(changes)) {
+    const known = FIELDS_BY_PATH.get(fieldPath);
+    if (known === undefined) {
+      throw new ConfigChangeError(`Unknown setting: ${fieldPath}.`);
+    }
+    const { table } = known.section;
+    if (table !== undefined && config[table] === undefined) {
+      throw new ConfigChangeError(`${fieldPath} belongs to a section that is switched off.`);
+    }
+    checkValue(known.field, value);
+
+    const keys = fieldPath.split(".");
+    const key = keys.pop()!;
+    let parent = config;
+    for (const parentKey of keys) {
+      parent[parentKey] ??= {};
+      parent = parent[parentKey] as Record<string, unknown>;
+    }
+    if (value === null) {
+      delete parent[key];
+    } else {
+      parent[key] = value;
+    }
+  }
+
+  // inlineTableStart makes a new [openaiApi.tokens] a table, as in
+  // config.example.toml, and not an inline table.
+  return patch(content, config, { inlineTableStart: 2 });
+}
+
+export function handleGetConfigFormRequest(response: http.ServerResponse): void {
+  try {
+    const config = parseCurrentConfig(fs.readFileSync(getConfigPath(), "utf-8"));
+    const values: Record<string, unknown> = {};
+    for (const fieldPath of FIELDS_BY_PATH.keys()) {
+      const value = getValue(config, fieldPath);
+      if (value !== undefined) {
+        values[fieldPath] = value;
+      }
+    }
+    const sections = OPTIONAL_TABLES.filter((table) => config[table] !== undefined);
+    log.debug("[stavrobot] handleGetConfigFormRequest: returning", Object.keys(values).length, "settings");
+    sendJson(response, 200, { values, sections });
+  } catch (error: unknown) {
+    const message = error instanceof ConfigChangeError ? error.message : "Unable to read config.";
+    log.error("[stavrobot] handleGetConfigFormRequest:", message);
+    sendJson(response, 500, { error: message });
+  }
+}
+
+// parseConfig's own messages hold no secrets, but the TOML errors it can let
+// through quote the file.
+function describeFormRefusal(error: unknown): string {
+  if (isObject(error) && error.fromTOML === true) {
+    return "The result would not be valid TOML. Fix config.toml with Edit as text.";
+  }
+  return getErrorMessage(error);
+}
+
+export async function handlePutConfigFormRequest(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+): Promise<void> {
+  const body = await readJsonObject(request, response);
+  if (body === null) {
+    return;
+  }
+  const { changes, sections } = body;
+  if (!isObject(changes) || !isObject(sections)) {
+    sendJson(response, 400, { error: "'changes' and 'sections' must be objects" });
+    return;
+  }
+
+  let content: string;
+  try {
+    content = applyConfigChanges(fs.readFileSync(getConfigPath(), "utf-8"), changes, sections);
+  } catch (error: unknown) {
+    if (error instanceof ConfigChangeError) {
+      sendJson(response, 400, { error: error.message });
+      return;
+    }
+    // The message is not logged, because a TOML library error can quote values.
+    log.error("[stavrobot] handlePutConfigFormRequest: unable to apply changes:", error instanceof Error ? error.name : typeof error);
+    sendJson(response, 500, { error: "Unable to apply the changes." });
+    return;
+  }
+  saveConfig(response, content, describeFormRefusal);
 }

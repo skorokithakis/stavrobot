@@ -49,6 +49,7 @@ const WHATSAPP_PAGE_CONTENT = `<div class="sb-page-h">
   var WARN = icon('<circle cx="12" cy="12" r="9"></circle><path d="M12 8v5M12 16v.5"></path>');
   var SPINNER = '<span class="sb-spinner sb-spinner-lg"></span>';
   var CONFIG_LINK = '<a class="sb-btn sb-btn-secondary" href="/settings/config">Open the config page</a>';
+  var RESTART_LINK = '<a class="sb-btn sb-btn-secondary" href="/settings/config/text">Open the config text editor</a>';
 
   function stateBlock(modifier, symbol, title, text, action) {
     return '<div class="sb-state' + modifier + '">' + symbol + "<strong>" + title + "</strong><p>" + text + "</p>" + (action || "") + "</div>";
@@ -57,11 +58,11 @@ const WHATSAPP_PAGE_CONTENT = `<div class="sb-page-h">
   var VIEWS = {
     loading: stateBlock("", SPINNER, "Loading status...", "Asking the server."),
     unreachable: stateBlock(" is-error", WARN, "Could not load the status", "The server did not answer. Trying again."),
-    not_configured: stateBlock("", WARN, "WhatsApp is not set up", "Add a <span class=\\"sb-mono\\">[whatsapp]</span> section on the config page, then save.", CONFIG_LINK),
+    not_configured: stateBlock("", WARN, "WhatsApp is not set up", "Switch on WhatsApp on the config page, then save.", CONFIG_LINK),
     connecting: stateBlock("", SPINNER, "Connecting to WhatsApp...", "A QR code appears here if this device needs to be linked."),
     connected: stateBlock(" is-success", CHECK, "WhatsApp is connected", "There is nothing else to do."),
-    logged_out: stateBlock(" is-error", WARN, "WhatsApp logged this device out", "Delete the files in <span class=\\"sb-mono\\">./data/whatsapp</span> (the default location) on the server. Then save on the config page to restart the app and link again.", CONFIG_LINK),
-    gave_up: stateBlock(" is-error", WARN, "Stopped trying to connect", "The connection failed too many times, or no code was scanned in time. Save on the config page to restart the app and try again.", CONFIG_LINK),
+    logged_out: stateBlock(" is-error", WARN, "WhatsApp logged this device out", "Delete the files in <span class=\\"sb-mono\\">./data/whatsapp</span> (the default location) on the server. Then save in the config text editor to restart the app and link again.", RESTART_LINK),
+    gave_up: stateBlock(" is-error", WARN, "Stopped trying to connect", "The connection failed too many times, or no code was scanned in time. Save in the config text editor to restart the app and try again.", RESTART_LINK),
     waiting_for_scan: '<div class="sb-card-b sb-stack">' +
       '<div class="sb-qr" id="whatsapp-qr" role="img" aria-label="QR code to link WhatsApp"></div>' +
       '<ol class="sb-steps" style="align-self:center">' +

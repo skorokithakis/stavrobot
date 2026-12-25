@@ -6,7 +6,7 @@ import vm from "vm";
 import { describe, expect, it, vi } from "vitest";
 import { serveApprovalsPage } from "./approvals-page.js";
 import type { Config } from "./config.js";
-import { serveConfigSettingsPage } from "./config-settings.js";
+import { serveConfigFormPage, serveConfigTextPage } from "./config-page.js";
 import { serveExplorerPage } from "./explorer.js";
 import { serveHomePage } from "./home.js";
 import { serveLoginPage } from "./login.js";
@@ -57,7 +57,8 @@ const PAGES: Page[] = [
   { name: "approvals", serve: serveApprovalsPage },
   { name: "allowlist", serve: serveAllowlistPage },
   { name: "Signal captcha", serve: (response) => serveSignalCaptchaPage(response) },
-  { name: "config", serve: serveConfigSettingsPage },
+  { name: "config", serve: serveConfigFormPage },
+  { name: "config text", serve: serveConfigTextPage },
   { name: "database", serve: serveExplorerPage },
   { name: "plugins", serve: servePluginsPage },
   { name: "WhatsApp", serve: serveWhatsappPage },
@@ -127,6 +128,6 @@ describe("inline scripts of server-rendered pages", (): void => {
       .filter((file) => /<script\b/i.test(readFileSync(path.join(sourceDirectory, file), "utf8")))
       .map((file) => file.slice(0, -".ts".length))
       .sort();
-    expect(embedding).toEqual(["approvals-page", "config-settings", "explorer", "home", "login", "plugins", "settings", "signal-captcha", "whatsapp-page"]);
+    expect(embedding).toEqual(["approvals-page", "config-page", "explorer", "home", "login", "plugins", "settings", "signal-captcha", "whatsapp-page"]);
   });
 });
