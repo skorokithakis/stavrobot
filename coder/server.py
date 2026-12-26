@@ -3,6 +3,7 @@
 import base64
 import errno
 import hmac
+import http.client
 import http.server
 import json
 import os
@@ -310,10 +311,12 @@ def make_auth_header() -> str:
 def post_result(message: str) -> None:
     """Post the coding task result back to the main app's internal /chat endpoint.
 
-    Retries on network errors and non-2xx responses with growing backoff. The
-    caller (run_coding_task) runs in a daemon thread and its outer except would
-    swallow any URLError that escaped here, so retries must live inside this
-    function for the result to actually be delivered.
+    Retries on network errors, non-2xx responses, truncated bodies and error
+    bodies with growing backoff. The app sends 200 before the turn ends when the
+    turn is slow, so only the complete body tells whether the result was
+    processed. The caller (run_coding_task) runs in a daemon thread and its
+    outer except would swallow any error that escaped here, so retries must live
+    inside this function for the result to actually be delivered.
     """
     body = json.dumps({
         "message": message,
@@ -338,12 +341,20 @@ def post_result(message: str) -> None:
         try:
             with urllib.request.urlopen(request) as response:
                 status = response.status
-            print(f"[stavrobot-coder] Result posted (attempt {attempt}), HTTP {status}")
-            return
+                result = json.loads(response.read())
+            if "error" not in result:
+                print(f"[stavrobot-coder] Result posted (attempt {attempt}), HTTP {status}")
+                return
+            print(f"[stavrobot-coder] Result got an error body on attempt {attempt}: {result['error']}")
         except urllib.error.HTTPError as error:
             print(f"[stavrobot-coder] Result got HTTP {error.code} on attempt {attempt}: {error.reason}")
         except urllib.error.URLError as error:
             print(f"[stavrobot-coder] Result post failed on attempt {attempt}: {error.reason}")
+        # urllib wraps only errors from sending the request in URLError. A body
+        # cut short raises IncompleteRead or fails to parse, and a reset while
+        # reading raises a plain OSError.
+        except (http.client.HTTPException, OSError, json.JSONDecodeError) as error:
+            print(f"[stavrobot-coder] Result post failed on attempt {attempt}: {error!r}")
 
         delay_index = attempt - 1
         if delay_index >= len(CALLBACK_RETRY_DELAYS_SECONDS):

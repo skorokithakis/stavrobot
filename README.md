@@ -222,6 +222,13 @@ blocks until the agent has finished its turn, which can take a while if the agen
 tools. Set `"async": true` to acknowledge after the message is submitted through
 `enqueueMessage` without waiting for the turn to finish.
 
+Some HTTP clients drop a request after 10 seconds without data, so while a synchronous
+request waits, the server sends one space every 5 seconds, followed by the JSON reply.
+JSON parsers ignore leading whitespace. The first space commits the status to `200`, so a
+failure after it arrives as `200` with an `{"error":"..."}` body. Check the body, not
+only the status. If the connection closes before the JSON is complete, the outcome is
+unknown: the turn can still finish, so sending the message again can repeat it.
+
 Request body is a JSON object (maximum 25 MB) with these fields. At least one of
 `message`, `files`, or `attachments` is required.
 
@@ -263,7 +270,8 @@ Two special cases:
   started that turn is synchronous.
 
 Response: with `async` omitted or set to `false`, `200` with
-`{"response": "<agent reply>"}`. With `async: true`, the response is `202` with
+`{"response": "<agent reply>"}`, or with `{"error": "..."}` for a failure after the first
+keepalive space. With `async: true`, the response is `202` with
 `{"accepted":true}`; it follows the same enqueue path, preserving routing, the
 owner-only `/stop` command, and owner steering behavior, but no agent reply is returned
 to that request. For synchronous calls, a dropped message (unknown sender on a gated
@@ -275,7 +283,7 @@ rejection is logged because the HTTP response has already been sent.
 
 Errors: `400` for invalid JSON, a body with none of the required fields, or a present
 non-boolean `async` field; `401` for a missing or wrong password, `413` if the body
-exceeds 25 MB, `500` for anything else.
+exceeds 25 MB, `500` for anything else that fails before the first keepalive space.
 
 Examples:
 

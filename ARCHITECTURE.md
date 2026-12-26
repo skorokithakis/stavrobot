@@ -62,6 +62,12 @@ queue, so its serialization, routing, owner-only `/stop`, and owner-steering beh
 remain the same. A present non-boolean `async` value is rejected before raw file
 attachments are written.
 
+Some HTTP clients drop a request after 10 seconds without data, so a synchronous request
+gets one space every 5 seconds until the turn ends, followed by the normal JSON. The
+first space sends status `200`, so a later failure is an `{"error":"..."}` body on a
+`200`. A failure before it keeps its real status. Callers must read the whole body to
+know whether the turn succeeded. A client disconnect stops the spaces but not the turn.
+
 `POST /chat` also accepts two optional fields that channels may supply:
 `participant` (`{ id, name }`, the individual who sent a group message) and
 `senderLabel` (a human-readable platform label for the sender). Malformed values are
@@ -216,8 +222,8 @@ app password. The `source` field routes them to the main agent's conversation.
 
 Each callback path (`postCallback` in the plugin-runner, `post_result` in the coder)
 retries the POST with growing backoff (5s, 15s, 30s, 60s, 120s between attempts) on
-network errors and non-2xx responses, so a brief app restart does not silently lose an
-async result. There is no persistent outbox: if every retry fails, the result is logged
+network errors, non-2xx responses, truncated bodies and error bodies, so a brief app
+restart does not silently lose an async result. There is no persistent outbox: if every retry fails, the result is logged
 as an error and discarded.
 
 ---

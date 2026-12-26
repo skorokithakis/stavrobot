@@ -44,6 +44,7 @@ interface MockResponse {
   body: string | undefined;
   writeHead: (status: number) => void;
   end: (body: string) => void;
+  once: (event: string, listener: () => void) => void;
 }
 
 function makeMockResponse(): MockResponse {
@@ -56,6 +57,7 @@ function makeMockResponse(): MockResponse {
     end(body: string): void {
       this.body = body;
     },
+    once(): void {},
   };
   return response;
 }
@@ -738,6 +740,81 @@ function sendRawRequest(server: http.Server, rawRequest: string): Promise<string
     socket.on("error", reject);
   });
 }
+
+describe("handleChatRequest keepalive", () => {
+  async function withChatServer(run: (url: string, turn: Deferred<string>, responses: http.ServerResponse[]) => Promise<void>): Promise<void> {
+    const turn = createDeferred<string>();
+    vi.mocked(enqueueMessage).mockClear();
+    vi.mocked(enqueueMessage).mockReturnValueOnce(turn.promise);
+    const responses: http.ServerResponse[] = [];
+    const server = http.createServer((request, response) => {
+      responses.push(response);
+      void handleChatRequest(request, response);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await run(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}/chat`, turn, responses);
+    } finally {
+      vi.useRealTimers();
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  const chatInit = { method: "POST", body: JSON.stringify({ message: "test" }) };
+
+  it("keeps the real status of a fast failure", async () => {
+    await withChatServer(async (url, turn) => {
+      const pending = fetch(url, chatInit);
+      await vi.waitFor(() => expect(enqueueMessage).toHaveBeenCalled());
+      turn.reject(new Error("queue failed"));
+
+      const response = await pending;
+      expect(response.status).toBe(500);
+      expect(await response.text()).toBe(JSON.stringify({ error: "queue failed" }));
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+
+  for (const { label, settle, expected } of [
+    { label: "reply", settle: (turn: Deferred<string>) => turn.resolve("complete"), expected: { response: "complete" } },
+    { label: "failure", settle: (turn: Deferred<string>) => turn.reject(new Error("queue failed")), expected: { error: "queue failed" } },
+  ]) {
+    it(`sends spaces before a slow ${label}`, async () => {
+      await withChatServer(async (url, turn) => {
+        const pending = fetch(url, chatInit);
+        await vi.waitFor(() => expect(enqueueMessage).toHaveBeenCalled());
+        vi.advanceTimersByTime(5_000);
+        const response = await pending;
+        vi.advanceTimersByTime(5_000);
+        settle(turn);
+
+        const body = await response.text();
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-type")).toBe("application/json");
+        expect(response.headers.get("x-accel-buffering")).toBe("no");
+        expect(body).toBe(`  ${JSON.stringify(expected)}`);
+        expect(JSON.parse(body)).toEqual(expected);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+    });
+  }
+
+  it("stops the timer when the client disconnects during a turn", async () => {
+    await withChatServer(async (url, turn, responses) => {
+      const controller = new AbortController();
+      const pending = fetch(url, { ...chatInit, signal: controller.signal });
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(0));
+      turn.resolve("complete");
+      await vi.waitFor(() => expect(responses[0].writableEnded).toBe(true));
+    });
+  });
+});
 
 describe("page response headers", () => {
   it("serves a page's own Content-Security-Policy in place of the global one", async () => {

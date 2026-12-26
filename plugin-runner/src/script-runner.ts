@@ -107,7 +107,8 @@ export async function postCallback(source: string, message: string, files?: Tran
 
   // postCallback is the boundary between the plugin-runner and the app: there is
   // no caller that can recover from a delivery failure, so we retry here on any
-  // network error or non-2xx response before logging a final give-up error.
+  // network error, non-2xx response, truncated body or error body before logging
+  // a final give-up error.
   let attempt = 0;
   while (true) {
     attempt++;
@@ -121,12 +122,22 @@ export async function postCallback(source: string, message: string, files?: Tran
         body: JSON.stringify(body),
       });
       if (response.ok) {
-        console.log(`[stavrobot-plugin-runner] Callback posted (attempt ${attempt}), status: ${response.status}`);
-        return;
+        // The app sends 200 before the turn ends when the turn is slow, so only
+        // the complete body tells whether the result was processed. json()
+        // throws if the body is cut short.
+        const result = (await response.json()) as Record<string, unknown>;
+        if (!("error" in result)) {
+          console.log(`[stavrobot-plugin-runner] Callback posted (attempt ${attempt}), status: ${response.status}`);
+          return;
+        }
+        console.error(
+          `[stavrobot-plugin-runner] Callback from "${source}" got an error body on attempt ${attempt}: ${String(result.error)}`,
+        );
+      } else {
+        console.error(
+          `[stavrobot-plugin-runner] Callback from "${source}" got non-2xx status ${response.status} on attempt ${attempt}`,
+        );
       }
-      console.error(
-        `[stavrobot-plugin-runner] Callback from "${source}" got non-2xx status ${response.status} on attempt ${attempt}`,
-      );
     } catch (error) {
       const message_ = error instanceof Error ? error.message : String(error);
       console.error(`[stavrobot-plugin-runner] Callback from "${source}" failed on attempt ${attempt}: ${message_}`);

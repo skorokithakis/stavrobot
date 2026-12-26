@@ -299,10 +299,37 @@ export async function readRequestBody(
   return Buffer.concat(chunks).toString("utf-8");
 }
 
+// Some HTTP clients drop a request after 10 seconds without data.
+const CHAT_KEEP_ALIVE_INTERVAL_MS = 5_000;
+
+// Sends one space per interval. Whitespace before a JSON value is valid, so the
+// body still parses. The status is committed by the first space rather than up
+// front so that fast failures keep their real status.
+function startChatKeepAlive(response: http.ServerResponse): NodeJS.Timeout | undefined {
+  // A response that is already closed will not emit "close" again, so a timer
+  // started for it would run until the turn ends.
+  if (response.destroyed) {
+    return undefined;
+  }
+  const keepAliveTimer = setInterval(() => {
+    if (!response.headersSent) {
+      // Nginx buffers proxied responses by default, which would hold the spaces
+      // back until the turn ends.
+      response.writeHead(200, { "Content-Type": "application/json", "X-Accel-Buffering": "no" });
+    }
+    response.write(" ");
+  }, CHAT_KEEP_ALIVE_INTERVAL_MS);
+  // The turn keeps running after a disconnect. Stopping the timer here means
+  // nothing is written to the closed response.
+  response.once("close", () => clearInterval(keepAliveTimer));
+  return keepAliveTimer;
+}
+
 export async function handleChatRequest(
   request: http.IncomingMessage,
   response: http.ServerResponse
 ): Promise<void> {
+  let keepAliveTimer: NodeJS.Timeout | undefined;
   try {
     const body = await readRequestBody(request, 25 * 1024 * 1024);
     let parsedBody: unknown;
@@ -433,9 +460,12 @@ export async function handleChatRequest(
       return;
     }
 
+    keepAliveTimer = startChatKeepAlive(response);
     const assistantResponse = await enqueuePromise;
 
-    response.writeHead(200, { "Content-Type": "application/json" });
+    if (!response.headersSent) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+    }
     response.end(JSON.stringify({ response: assistantResponse }));
   } catch (error) {
     if (error instanceof Error && error.message === "Request body too large") {
@@ -445,8 +475,12 @@ export async function handleChatRequest(
     }
     log.error("[stavrobot] Error handling request:", error);
     const errorMessage = error instanceof Error ? error.message : String(error);
-    response.writeHead(500, { "Content-Type": "application/json" });
+    if (!response.headersSent) {
+      response.writeHead(500, { "Content-Type": "application/json" });
+    }
     response.end(JSON.stringify({ error: errorMessage }));
+  } finally {
+    clearInterval(keepAliveTimer);
   }
 }
 

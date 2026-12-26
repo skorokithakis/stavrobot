@@ -515,12 +515,20 @@ function renderChatScript(): string {
             credentials: "same-origin",
             body: body,
           });
-          hideTyping();
           if (!response.ok) {
+            hideTyping();
             appendErrorMessage("Server returned " + response.status, trimmed, outgoing);
             return;
           }
+          // The server sends the status before the turn ends when the turn is slow,
+          // so the typing indicator stays until the body arrives, and a late
+          // failure is reported in the body.
           var data = await response.json();
+          hideTyping();
+          if (typeof data.error === "string") {
+            appendErrorMessage(data.error, trimmed, outgoing);
+            return;
+          }
           var responseText = typeof data.response === "string" && data.response.length > 0 ? data.response : "(empty response)";
           appendBotMessage(responseText);
         } catch (error) {
