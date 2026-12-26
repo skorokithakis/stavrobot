@@ -39,7 +39,7 @@ reads only the password then and reads `[coder]` at the start of each coding tas
 ## Message flow
 
 ```
-External caller (Telegram / Signal / WhatsApp / email / another bot / Pebble Index / OpenAI API / CLI)
+External caller (Telegram / Signal / WhatsApp / email / another bot / OpenAI API / CLI)
   → POST /chat  (or webhook endpoint)
   → request handler  (src/index.ts)
   → enqueueMessage  (src/queue.ts)
@@ -1541,8 +1541,6 @@ of the token. Existing rows get no tokens.
   script`, before it looks the page up. A browser sends that header when it fetches a
   service worker script, and an agent-written page must not be installed as one (see
   "Approvals", "Service workers").
-- `POST /pebble-index/webhook` requires Basic Auth. It accepts a multipart Pebble Index
-  ring recording and queues it directly for the main agent.
 - `plugin-runner` and `coder` also enforce Basic Auth on all endpoints.
 - Outbound callbacks from `plugin-runner` and `coder` to `app:3000/chat` use the same
   password, read from `config.toml` at startup.
@@ -1931,7 +1929,6 @@ response without `[DONE]`.
 | `"whatsapp"` | WhatsApp (Baileys) |
 | `"email"` | Email webhook |
 | `"bot"` | Another Stavrobot instance, through `POST /bot/message` (sender is the peer's host name) |
-| `"pebble-index"` | Pebble Index ring webhook |
 | `"openai-api"` | OpenAI-compatible chat completions endpoint (sender is the device name from `[openaiApi.tokens]`) |
 | `"cron"` | Scheduler |
 | `"coder"` | Coder agent callback |
@@ -1946,9 +1943,9 @@ entry goes to that agent instead. An `approval` message carries the agent ID rec
 the pending request, so it reaches the agent that made the call, whether that is the
 main agent or a subagent. External sources that are chat channels (the channels
 with `gated` set in the channel table) go through allowlist + interlocutor lookup to
-determine the target agent. Any other source (such as `pebble-index`) routes directly to the
-main agent without those gates. Every message needs both a source and a sender, and a
-message missing either is dropped, except `openai-api`: its sender is a device name from
+determine the target agent. Any other source (such as a custom name sent to `POST /chat`)
+routes directly to the main agent without those gates. Every message needs both a source and
+a sender, and a message missing either is dropped, except `openai-api`: its sender is a device name from
 `[openaiApi.tokens]`, not an identity, so it is handled before the owner and gated checks
 (a device name must never match an owner identity or an allowlist entry) and it is let
 through even without a sender, which then falls back to the source name. The sender is the
@@ -2226,7 +2223,6 @@ its notification. The app and the bridge share the work:
 | File | Role |
 |---|---|
 | `src/index.ts` | HTTP server, routing, auth middleware, all endpoint handlers |
-| `src/pebble-index.ts` | Pebble Index multipart ring webhook handler |
 | `src/openai-api.ts` | OpenAI-compatible `GET /v1/models` and `POST /v1/chat/completions` handler |
 | `src/bot.ts` | Bot channel: `POST /bot/message` and `POST /bot/verify` handlers, send to a peer, sender verification by call-back, rate limit |
 | `src/agent/index.ts` | Agent setup, all built-in tool definitions, `handlePrompt`, compaction, truncation |

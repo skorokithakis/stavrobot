@@ -13,7 +13,6 @@ It has all the nice features of an AI assistant, but focuses on sandboxing, isol
 - **Use any model you want.** Local, OpenRouter, Anthropic/OpenAI. Whatever [Pi](https://pi.dev) supports, the bot can use.
 - **Signal/Telegram/WhatsApp/Email integration.** Two-way messaging, with formatting, attachments, etc.
 - **Bot-to-bot messaging.** Two Stavrobot instances can exchange text messages over HTTPS, so your bot can talk to someone else's bot on your behalf.
-- **Pebble Index integration.** Ring recordings can be queued directly for the agent.
 - **OpenAI-compatible API.** Any Chat Completions client, such as the Even Realities glasses, can talk to the bot.
 - **Three-tier knowledge.** Remembers everything without blowing out its context.  Intelligently and transparently retrieves data from its memory.
 - **Low token usage.** Various optimizations have been made to be light on token usage. It even uses [TOON](https://github.com/toon-format/toon) internally.
@@ -157,14 +156,6 @@ Email uses a Cloudflare Email Worker for inbound delivery and SMTP for outbound.
 2. Deploy the Cloudflare Email Worker (code in `config.example.toml`) and set the `WEBHOOK_URL` and `WEBHOOK_SECRET` environment variables on the worker.
 3. In Cloudflare Email Routing, add a rule to forward inbound mail to the worker.
 4. Add allowed sender addresses via the `/settings` web UI.
-
-### Pebble Index setup
-
-Configure Pebble Index to send ring webhooks to `POST /pebble-index/webhook` with HTTP
-Basic authentication using Stavrobot's configured password. The multipart request must
-include `recordedAt` (epoch milliseconds) and `client`, and can include a `transcription`
-and an `audio/mp4` `audio` file. Audio recordings are queued for the agent as `.m4a`
-attachments.
 
 ### OpenAI-compatible API
 
@@ -378,19 +369,15 @@ Errors on this route use the OpenAI error shape,
 invalid JSON, a request whose last user message has no text, image, or audio, or
 an invalid client tool name; `413` above 10 MiB.
 
-### Webhooks
+### Email webhook
 
-These accept inbound messages from external services. Each has its own authentication.
+This route accepts inbound email.
 
 - `POST /email/webhook` (**public**). Called by the Cloudflare Email Worker. Authenticated
   by `Authorization: Bearer <webhookSecret>` from the `[email]` config section. Body is
   JSON `{ "from", "to", "raw" }` where `raw` is the full RFC 822 message. Responds
   `200 {"ok": true}` immediately and processes the email in the background. Returns `404`
   if email is not configured.
-- `POST /pebble-index/webhook`. Basic auth. Body is `multipart/form-data` with
-  `recordedAt` (epoch milliseconds), `client`, and at least one of a `transcription` text
-  field or an `audio` file part (`audio/mp4`, maximum 25 MB). Responds `200 {"ok": true}`
-  immediately and queues the recording for the agent in the background.
 
 ### Bot messages
 

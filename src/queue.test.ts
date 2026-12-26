@@ -660,7 +660,7 @@ describe("message routing", () => {
   });
 
   it("drops any other non-gated source that has no sender", async () => {
-    const result = await enqueueMessage("hello", "pebble-index");
+    const result = await enqueueMessage("hello", "pendant");
 
     expect(result).toBe("");
     expect(mockHandlePrompt).not.toHaveBeenCalled();

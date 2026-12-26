@@ -61,7 +61,6 @@ import { serveHomePage } from "./home.js";
 import { serveAgentsPage } from "./agents-page.js";
 import { serveSharedStylesheet, serveFontFile } from "./assets.js";
 import { handleEmailWebhookRequest } from "./email.js";
-import { handlePebbleIndexWebhookRequest } from "./pebble-index.js";
 import { handleOpenAiApiRequest } from "./openai-api.js";
 import { handleBotMessageRequest, handleBotVerifyRequest } from "./bot.js";
 import { initializeEmailTransport } from "./email-api.js";
@@ -1005,8 +1004,6 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
         response.writeHead(404, { "Content-Type": "application/json" });
         response.end(JSON.stringify({ error: "Not found" }));
       }
-    } else if (request.method === "POST" && pathname === "/pebble-index/webhook") {
-      handlePebbleIndexWebhookRequest(request, response);
     } else if (
       (request.method === "GET" && pathname === "/v1/models") ||
       (request.method === "POST" && pathname === "/v1/chat/completions")
