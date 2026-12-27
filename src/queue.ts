@@ -64,14 +64,13 @@ interface DroppedRouting {
 
 // A handle for an opted-in OpenAI API stream. The queue uses it to check whether
 // the request that opened the turn is still connected, to tell a correction's
-// stream that Pi delivered it or stopped it, and to tell the running stream that
-// a correction was applied to its turn.
+// stream that Pi delivered it, and to tell the running stream that a correction
+// was applied to its turn.
 export interface ClientSteeringHandle {
   streamId: string;
   isOpen(): boolean;
   onSteered(intoStreamId: string): void;
   onSteeringApplied(requestStreamId: string): void;
-  onStopped(): void;
 }
 
 interface QueueEntry {
@@ -91,9 +90,6 @@ interface QueueEntry {
   // Set only when the request opted in to OpenAI API steering. Its presence is
   // what makes this turn eligible to receive later corrections.
   clientSteeringHandle: ClientSteeringHandle | undefined;
-  // Set by a scoped stop request. A cancelled entry must never be retried and
-  // must not accept new corrections.
-  cancelled: boolean;
   retries: number;
   // The user message this turn saved, reported by handlePrompt through
   // onUserMessageSaved, with the agent it was saved for. A retry spreads the
@@ -203,7 +199,6 @@ function reclaimUndeliveredSteeredMessages(): void {
     senderLabel: undefined,
     addressedToBot: undefined,
     clientSteeringHandle: steered.client?.handle,
-    cancelled: false,
     retries: 0,
     savedUserMessage: undefined,
     resolve: steered.client?.resolve ?? (() => undefined),
@@ -518,10 +513,7 @@ async function processQueue(): Promise<void> {
       entry.resolve(response);
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      if (entry.cancelled) {
-        log.info("[stavrobot] Cancelled entry ended, resolving without retrying or reporting.");
-        entry.resolve("Aborted.");
-      } else if (error instanceof AbortError) {
+      if (error instanceof AbortError) {
         log.info("[stavrobot] Agent was aborted, resolving cleanly.");
         entry.resolve("Aborted.");
       } else if (error instanceof AuthError) {
@@ -663,7 +655,6 @@ export function enqueueMessage(
     source === "openai-api" &&
     currentEntry !== undefined &&
     currentEntry.clientSteeringHandle !== undefined &&
-    !currentEntry.cancelled &&
     currentEntry.source === "openai-api" &&
     currentEntry.sender === sender &&
     currentEntry.clientSteeringHandle.isOpen()
@@ -692,42 +683,9 @@ export function enqueueMessage(
   }
 
   return new Promise<string>((resolve, reject) => {
-    queue.push({ message, source, sender, attachments, extraTools, onTextDelta, targetAgentId, participant, senderLabel, addressedToBot, clientSteeringHandle, cancelled: false, retries: 0, savedUserMessage: undefined, resolve, reject });
+    queue.push({ message, source, sender, attachments, extraTools, onTextDelta, targetAgentId, participant, senderLabel, addressedToBot, clientSteeringHandle, retries: 0, savedUserMessage: undefined, resolve, reject });
     if (!processing) {
       void processQueue();
     }
   });
-}
-
-export function stopClientRequest(targetStreamId: string, deviceName: string): "stopped" | "stop_ignored" {
-  const entry = currentEntry;
-  if (
-    entry === undefined ||
-    entry.clientSteeringHandle === undefined ||
-    entry.source !== "openai-api" ||
-    entry.sender !== deviceName ||
-    entry.clientSteeringHandle.streamId !== targetStreamId ||
-    !entry.clientSteeringHandle.isOpen() ||
-    entry.cancelled ||
-    !queueAgent!.state.isStreaming
-  ) {
-    return "stop_ignored";
-  }
-  entry.cancelled = true;
-  queueAgent!.abort();
-  queueAgent!.clearSteeringQueue();
-  const undelivered = steeredMessages.slice(deliveredSteeredMessageCount);
-  const keptUndelivered: SteeredMessage[] = [];
-  for (const steered of undelivered) {
-    if (steered.client !== undefined) {
-      steered.client.handle.onStopped();
-      steered.client.resolve("Aborted.");
-    } else {
-      keptUndelivered.push(steered);
-    }
-  }
-  steeredMessages = [...steeredMessages.slice(0, deliveredSteeredMessageCount), ...keptUndelivered];
-  entry.clientSteeringHandle.onStopped();
-  log.info(`[stavrobot] Stopped OpenAI API stream ${targetStreamId} for client ${deviceName}.`);
-  return "stopped";
 }

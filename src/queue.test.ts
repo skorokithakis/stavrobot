@@ -52,7 +52,7 @@ import { isInAllowlist, recordRejectedSender } from "./allowlist.js";
 import { sendSignalMessage, sendSignalTyping } from "./signal.js";
 import { sendTelegramMessage } from "./telegram-api.js";
 import { sendWhatsappTextMessage } from "./whatsapp-api.js";
-import { initializeQueue, enqueueMessage, stopClientRequest, MAX_RETRIES, NOTHING_TO_REPORT } from "./queue.js";
+import { initializeQueue, enqueueMessage, MAX_RETRIES, NOTHING_TO_REPORT } from "./queue.js";
 
 const mockInvalidateCredentials = vi.mocked(invalidateCredentials);
 const mockHandlePrompt = vi.mocked(handlePrompt);
@@ -123,24 +123,20 @@ function makeClientHandle(streamId: string): {
   connectionOpen: { value: boolean };
   onSteered: ReturnType<typeof vi.fn>;
   onSteeringApplied: ReturnType<typeof vi.fn>;
-  onStopped: ReturnType<typeof vi.fn>;
   handle: ClientSteeringHandle;
 } {
   const connectionOpen = { value: true };
   const onSteered = vi.fn();
   const onSteeringApplied = vi.fn();
-  const onStopped = vi.fn();
   return {
     connectionOpen,
     onSteered,
     onSteeringApplied,
-    onStopped,
     handle: {
       streamId,
       isOpen: () => connectionOpen.value,
       onSteered,
       onSteeringApplied,
-      onStopped,
     },
   };
 }
@@ -1303,7 +1299,6 @@ describe("OpenAI API steering", () => {
     expect(await correction).toBe("Message received, steering the current request.");
     expect(correctionHandle.onSteered).toHaveBeenCalledWith("chatcmpl-A");
     expect(firstHandle.onSteeringApplied).toHaveBeenCalledWith("chatcmpl-B");
-    expect(correctionHandle.onStopped).not.toHaveBeenCalled();
     finishTurn();
     expect(await firstTurn).toBe("first done");
     expect(mockHandlePrompt).toHaveBeenCalledOnce();
@@ -1498,7 +1493,6 @@ describe("OpenAI API steering", () => {
     expect(mockHandlePrompt.mock.calls[1][12]).toBe(onTextDelta);
     expect(secondSteeringMode).toBe("all");
     expect(correctionHandle.onSteered).not.toHaveBeenCalled();
-    expect(correctionHandle.onStopped).not.toHaveBeenCalled();
   });
 
   it("re-queues a pending correction as its own turn when the running turn is aborted", async () => {
@@ -1591,170 +1585,6 @@ describe("OpenAI API steering", () => {
     expect(await firstTurn).toBe("first done");
   });
 
-});
-
-describe("OpenAI API scoped stop", () => {
-  it("stops the opted-in stream after one delivery and drops only the pending correction", async () => {
-    let poll: () => number = () => 0;
-    let endFirst: (error: Error) => void = () => undefined;
-    mockHandlePrompt.mockImplementationOnce(
-      (...args: Parameters<typeof handlePrompt>) =>
-        new Promise<string>((_resolve, reject) => {
-          agentState.isStreaming = true;
-          poll = () => pollSteeringQueue(args);
-          endFirst = (error) => {
-            agentState.isStreaming = false;
-            reject(error);
-          };
-        }),
-    );
-    const firstHandle = makeClientHandle("chatcmpl-A");
-    const firstTurn = enqueueMessage("first", "openai-api", "glasses", undefined, undefined, undefined, undefined, undefined, undefined, undefined, firstHandle.handle);
-    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledOnce());
-
-    const deliveredHandle = makeClientHandle("chatcmpl-B1");
-    const deliveredCorrection = enqueueMessage("one", "openai-api", "glasses", undefined, undefined, undefined, undefined, undefined, undefined, undefined, deliveredHandle.handle);
-    expect(steeringQueue).toHaveLength(1);
-    expect(poll()).toBe(1);
-    expect(await deliveredCorrection).toBe("Message received, steering the current request.");
-    expect(deliveredHandle.onSteered).toHaveBeenCalledWith("chatcmpl-A");
-    expect(firstHandle.onSteeringApplied).toHaveBeenCalledWith("chatcmpl-B1");
-
-    const pendingHandle = makeClientHandle("chatcmpl-B2");
-    const pendingCorrection = enqueueMessage("two", "openai-api", "glasses", undefined, undefined, undefined, undefined, undefined, undefined, undefined, pendingHandle.handle);
-    expect(steeringQueue).toHaveLength(1);
-
-    expect(stopClientRequest("chatcmpl-A", "glasses")).toBe("stopped");
-    expect(mockAbort).toHaveBeenCalledOnce();
-    expect(mockClearSteeringQueue).toHaveBeenCalled();
-    expect(firstHandle.onStopped).toHaveBeenCalledOnce();
-    expect(deliveredHandle.onStopped).not.toHaveBeenCalled();
-    expect(pendingHandle.onStopped).toHaveBeenCalledOnce();
-    expect(steeringQueue).toHaveLength(0);
-    expect(await pendingCorrection).toBe("Aborted.");
-
-    endFirst(new AbortError());
-    expect(await firstTurn).toBe("Aborted.");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    expect(deliveredHandle.onSteered).toHaveBeenCalledOnce();
-    expect(pendingHandle.onSteered).not.toHaveBeenCalled();
-  });
-
-  it("ignores a stop for the wrong stream, another device, a closed stream, or a non-streaming turn", async () => {
-    let endFirst: (error: Error) => void = () => undefined;
-    mockHandlePrompt.mockImplementationOnce(
-      () =>
-        new Promise<string>((_resolve, reject) => {
-          agentState.isStreaming = true;
-          endFirst = (error) => {
-            agentState.isStreaming = false;
-            reject(error);
-          };
-        }),
-    );
-    const firstHandle = makeClientHandle("chatcmpl-A");
-    const firstTurn = enqueueMessage("first", "openai-api", "glasses", undefined, undefined, undefined, undefined, undefined, undefined, undefined, firstHandle.handle);
-    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledOnce());
-
-    expect(stopClientRequest("chatcmpl-other", "glasses")).toBe("stop_ignored");
-    expect(stopClientRequest("chatcmpl-A", "watch")).toBe("stop_ignored");
-    firstHandle.connectionOpen.value = false;
-    expect(stopClientRequest("chatcmpl-A", "glasses")).toBe("stop_ignored");
-    firstHandle.connectionOpen.value = true;
-    agentState.isStreaming = false;
-    expect(stopClientRequest("chatcmpl-A", "glasses")).toBe("stop_ignored");
-    agentState.isStreaming = true;
-    expect(mockAbort).not.toHaveBeenCalled();
-    expect(firstHandle.onStopped).not.toHaveBeenCalled();
-
-    endFirst(new AbortError());
-    await firstTurn;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(stopClientRequest("chatcmpl-A", "glasses")).toBe("stop_ignored");
-    expect(mockAbort).not.toHaveBeenCalled();
-  });
-
-  it("ignores a stop request against an owner turn", async () => {
-    mockIsOwnerIdentity.mockImplementation((service) => service === "signal");
-    let endTurn: () => void = () => undefined;
-    mockHandlePrompt.mockImplementationOnce(
-      () =>
-        new Promise<string>((resolve) => {
-          agentState.isStreaming = true;
-          endTurn = () => {
-            agentState.isStreaming = false;
-            resolve("owner done");
-          };
-        }),
-    );
-    const ownerTurn = enqueueMessage("owner first", "signal", "+1234567890");
-    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledOnce());
-
-    expect(stopClientRequest("chatcmpl-A", "glasses")).toBe("stop_ignored");
-    expect(mockAbort).not.toHaveBeenCalled();
-
-    endTurn();
-    await ownerTurn;
-  });
-
-  it("does not retry a stopped stream after an error", async () => {
-    vi.useFakeTimers();
-    try {
-      let rejectFirst: (error: Error) => void = () => undefined;
-      mockHandlePrompt.mockImplementationOnce(
-        () =>
-          new Promise<string>((_resolve, reject) => {
-            agentState.isStreaming = true;
-            rejectFirst = (error) => {
-              agentState.isStreaming = false;
-              reject(error);
-            };
-          }),
-      );
-      const firstHandle = makeClientHandle("chatcmpl-A");
-      const firstTurn = enqueueMessage("first", "openai-api", "glasses", undefined, undefined, undefined, undefined, undefined, undefined, undefined, firstHandle.handle);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(mockHandlePrompt).toHaveBeenCalledOnce();
-      expect(stopClientRequest("chatcmpl-A", "glasses")).toBe("stopped");
-
-      rejectFirst(new Error("network timeout"));
-      await vi.advanceTimersByTimeAsync(30_000);
-      vi.useRealTimers();
-      expect(await firstTurn).toBe("Aborted.");
-      expect(mockHandlePrompt).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("queues a new correction instead of steering into a cancelled entry", async () => {
-    let endFirst: (error: Error) => void = () => undefined;
-    mockHandlePrompt.mockImplementationOnce(
-      () =>
-        new Promise<string>((_resolve, reject) => {
-          agentState.isStreaming = true;
-          endFirst = (error) => {
-            agentState.isStreaming = false;
-            reject(error);
-          };
-        }),
-    );
-    mockHandlePrompt.mockResolvedValueOnce("queued reply");
-    const firstHandle = makeClientHandle("chatcmpl-A");
-    const firstTurn = enqueueMessage("first", "openai-api", "glasses", undefined, undefined, undefined, undefined, undefined, undefined, undefined, firstHandle.handle);
-    await vi.waitFor(() => expect(mockHandlePrompt).toHaveBeenCalledOnce());
-    expect(stopClientRequest("chatcmpl-A", "glasses")).toBe("stopped");
-    const newHandle = makeClientHandle("chatcmpl-C");
-    const newTurn = enqueueMessage("new correction", "openai-api", "glasses", undefined, undefined, undefined, undefined, undefined, undefined, undefined, newHandle.handle);
-    expect(mockSteer).not.toHaveBeenCalled();
-
-    endFirst(new AbortError());
-    expect(await firstTurn).toBe("Aborted.");
-    expect(await newTurn).toBe("queued reply");
-    expect(mockHandlePrompt).toHaveBeenCalledTimes(2);
-    expect(mockHandlePrompt.mock.calls[1][2]).toBe("new correction");
-  });
 });
 
 describe("per-turn extra tools", () => {
