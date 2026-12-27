@@ -4,12 +4,14 @@ import { Readable } from "stream";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TextDeltaCallback } from "./agent/index.js";
-import { enqueueMessage } from "./queue.js";
+import type { ClientSteeringHandle } from "./queue.js";
+import { enqueueMessage, stopClientRequest } from "./queue.js";
 import { saveAttachment } from "./uploads.js";
 import { handleOpenAiApiRequest } from "./openai-api.js";
 
 vi.mock("./queue.js", () => ({
   enqueueMessage: vi.fn().mockResolvedValue("Here is the weather."),
+  stopClientRequest: vi.fn().mockReturnValue("stopped"),
 }));
 
 vi.mock("./uploads.js", () => ({
@@ -39,9 +41,14 @@ function makeMockResponse(): MockResponse {
   };
 }
 
-function makeRequest(method: string, body: string, authorization?: string): http.IncomingMessage {
+function makeRequest(
+  method: string,
+  body: string,
+  authorization?: string,
+  extraHeaders: Record<string, string> = {},
+): http.IncomingMessage {
   const stream = method === "GET" ? Readable.from([]) : Readable.from([Buffer.from(body)]);
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...extraHeaders };
   if (authorization !== undefined) {
     headers.authorization = authorization;
   }
@@ -52,12 +59,13 @@ interface SendOptions {
   authorization?: string;
   // An undefined map means the [openaiApi] config section is absent.
   tokens?: Record<string, string>;
+  headers?: Record<string, string>;
 }
 
 async function send(method: "GET" | "POST", pathname: string, body: string = "{}", options: SendOptions = {}): Promise<MockResponse> {
   const response = makeMockResponse();
   await handleOpenAiApiRequest(
-    makeRequest(method, body, options.authorization),
+    makeRequest(method, body, options.authorization, options.headers),
     response as unknown as http.ServerResponse,
     options.tokens,
     pathname,
@@ -78,6 +86,8 @@ function dataUrl(mimeType: string, bytes: Buffer): string {
 beforeEach(() => {
   vi.mocked(enqueueMessage).mockClear();
   vi.mocked(saveAttachment).mockClear();
+  vi.mocked(stopClientRequest).mockReset();
+  vi.mocked(stopClientRequest).mockReturnValue("stopped");
 });
 
 describe("handleOpenAiApiRequest", () => {
@@ -679,18 +689,147 @@ describe("handleOpenAiApiRequest", () => {
     expect(String((parsedBody(response).error as Record<string, unknown>).message)).not.toBe("");
     expect(enqueueMessage).not.toHaveBeenCalled();
   });
+
+  it.each(["yes", "false", ""])("answers 400 when X-Stavrobot-Steer is %j", async (steerValue) => {
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({ stream: true, messages: [{ role: "user", content: "hi" }] }),
+      { ...AUTHORIZED, headers: { "x-stavrobot-steer": steerValue } },
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(enqueueMessage).not.toHaveBeenCalled();
+  });
+
+  it("answers 400 when X-Stavrobot-Steer is set without stream: true", async () => {
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+      { ...AUTHORIZED, headers: { "x-stavrobot-steer": "true" } },
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(enqueueMessage).not.toHaveBeenCalled();
+  });
+
+  it("answers 400 when X-Stavrobot-Stop is set without the steer opt-in", async () => {
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({ stream: true, messages: [{ role: "user", content: "/stop" }] }),
+      { ...AUTHORIZED, headers: { "x-stavrobot-stop": "chatcmpl-A" } },
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(stopClientRequest).not.toHaveBeenCalled();
+    expect(enqueueMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "the text is not /stop", payload: { stream: true, messages: [{ role: "user", content: "hello" }] } },
+    {
+      label: "the request carries tools",
+      payload: {
+        stream: true,
+        messages: [{ role: "user", content: "/stop" }],
+        tools: [{ type: "function", function: { name: "look", parameters: { type: "object", properties: {} } } }],
+      },
+    },
+    {
+      label: "the request carries an image",
+      payload: {
+        stream: true,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "/stop" },
+              { type: "image_url", image_url: { url: dataUrl("image/jpeg", Buffer.from("fake jpeg bytes")) } },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      label: "the request carries audio",
+      payload: {
+        stream: true,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "/stop" },
+              { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } },
+            ],
+          },
+        ],
+      },
+    },
+  ])("answers 400 when X-Stavrobot-Stop is set but $label", async ({ payload }) => {
+    const response = await send("POST", "/v1/chat/completions", JSON.stringify(payload), {
+      ...AUTHORIZED,
+      headers: { "x-stavrobot-steer": "true", "x-stavrobot-stop": "chatcmpl-A" },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(stopClientRequest).not.toHaveBeenCalled();
+    expect(enqueueMessage).not.toHaveBeenCalled();
+    expect(saveAttachment).not.toHaveBeenCalled();
+  });
+
+  it("answers 400 when a stop request's user content contains any non-text part", async () => {
+    const badContents: unknown[] = [
+      [{ type: "text", text: "/stop" }, { type: "file", file: { filename: "notes.txt" } }],
+      [{ type: "text", text: "/stop" }, { type: "mystery" }],
+      [{ type: "text", text: "/stop" }, { type: "text" }],
+      { type: "text", text: "/stop" },
+    ];
+    for (const content of badContents) {
+      const response = await send(
+        "POST",
+        "/v1/chat/completions",
+        JSON.stringify({ stream: true, messages: [{ role: "user", content }] }),
+        { ...AUTHORIZED, headers: { "x-stavrobot-steer": "true", "x-stavrobot-stop": "chatcmpl-A" } },
+      );
+
+      expect(response.statusCode).toBe(400);
+      expect(stopClientRequest).not.toHaveBeenCalled();
+      expect(enqueueMessage).not.toHaveBeenCalled();
+    }
+    expect(saveAttachment).not.toHaveBeenCalled();
+  });
+
+  it("treats /stop as ordinary text when there is no stop header", async () => {
+    const response = await send(
+      "POST",
+      "/v1/chat/completions",
+      JSON.stringify({ messages: [{ role: "user", content: "/stop" }] }),
+      AUTHORIZED,
+    );
+
+    expect(response.statusCode).toBe(200);
+    expect(enqueueMessage).toHaveBeenCalledWith("/stop", "openai-api", "glasses", undefined);
+  });
 });
 
 describe("handleOpenAiApiRequest with stream", () => {
   let server: http.Server;
   let serverResponse: http.ServerResponse;
+  let serverResponses: http.ServerResponse[];
   let handled: Promise<void>;
+  let handledPromises: Promise<void>[];
   let url: string;
 
   beforeEach(async () => {
+    serverResponses = [];
+    handledPromises = [];
     server = http.createServer((request, response) => {
       serverResponse = response;
+      serverResponses.push(response);
       handled = handleOpenAiApiRequest(request, response, AUTHORIZED.tokens, "/v1/chat/completions");
+      handledPromises.push(handled);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/chat/completions`;
@@ -702,10 +841,14 @@ describe("handleOpenAiApiRequest with stream", () => {
     await new Promise((resolve) => server.close(resolve));
   });
 
-  function post(extra: Record<string, unknown> = {}, signal?: AbortSignal): Promise<Response> {
+  function post(
+    extra: Record<string, unknown> = {},
+    signal?: AbortSignal,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<Response> {
     return fetch(url, {
       method: "POST",
-      headers: { authorization: "Bearer secret-token" },
+      headers: { authorization: "Bearer secret-token", ...extraHeaders },
       body: JSON.stringify({ stream: true, messages: [{ role: "user", content: "hi" }], ...extra }),
       signal,
     });
@@ -716,6 +859,31 @@ describe("handleOpenAiApiRequest with stream", () => {
       async (_message, _source, _sender, _attachments, _target, _participant, _label, _addressed, extraTools, onTextDelta) =>
         turn(onTextDelta!, extraTools ?? []),
     );
+  }
+
+  function mockPendingSteerableTurns(): {
+    handles: ClientSteeringHandle[];
+    resolvers: Array<(reply: string) => void>;
+  } {
+    const handles: ClientSteeringHandle[] = [];
+    const resolvers: Array<(reply: string) => void> = [];
+    const pendingTurn = (...args: Parameters<typeof enqueueMessage>): Promise<string> => {
+      const handle = args[10];
+      if (handle !== undefined) {
+        handles.push(handle);
+      }
+      return new Promise<string>((resolve) => {
+        resolvers.push(resolve);
+      });
+    };
+    vi.mocked(enqueueMessage).mockImplementationOnce(pendingTurn).mockImplementationOnce(pendingTurn);
+    return { handles, resolvers };
+  }
+
+  function streamTimers(setIntervalSpy: ReturnType<typeof vi.spyOn>): NodeJS.Timeout[] {
+    return setIntervalSpy.mock.results
+      .filter((_result, index) => setIntervalSpy.mock.calls[index][1] === 15_000)
+      .map((result) => result.value as NodeJS.Timeout);
   }
 
   function events(body: string): string[] {
@@ -862,5 +1030,211 @@ describe("handleOpenAiApiRequest with stream", () => {
     expect(response.status).toBe(200);
     expect(data).toHaveLength(2);
     expect(JSON.parse(data[1])).toEqual({ error: { message: "boom", type: "invalid_request_error" } });
+  });
+
+  it("does not send the stop header or a steering handle when a stream does not opt in", async () => {
+    let steeringHandle: ClientSteeringHandle | undefined = { streamId: "unset", isOpen: () => true, onSteered: () => undefined, onSteeringApplied: () => undefined, onStopped: () => undefined };
+    vi.mocked(enqueueMessage).mockImplementationOnce(
+      async (_message, _source, _sender, _attachments, _target, _participant, _label, _addressed, _extraTools, _onTextDelta, handle) => {
+        steeringHandle = handle;
+        return "Hi.";
+      },
+    );
+
+    const response = await post();
+    await response.text();
+
+    expect(steeringHandle).toBeUndefined();
+    expect(response.headers.get("x-stavrobot-stop")).toBeNull();
+  });
+
+  it("marks an applied steering correction on the running stream without a blank-line separator", async () => {
+    let handle: ClientSteeringHandle | undefined;
+    let sendText: TextDeltaCallback | undefined;
+    let finishTurn: (reply: string) => void = () => undefined;
+    vi.mocked(enqueueMessage).mockImplementationOnce(
+      async (_message, _source, _sender, _attachments, _target, _participant, _label, _addressed, _extraTools, onTextDelta, steeringHandle) => {
+        handle = steeringHandle;
+        sendText = onTextDelta;
+        return new Promise<string>((resolve) => {
+          finishTurn = resolve;
+        });
+      },
+    );
+
+    const response = await post({}, undefined, { "x-stavrobot-steer": "TRUE" });
+    expect(response.headers.get("x-stavrobot-stop")).toBe("true");
+    await vi.waitFor(() => expect(handle).toBeDefined());
+    sendText!("Before", true);
+    handle!.onSteeringApplied("chatcmpl-B");
+    sendText!("After", true);
+    finishTurn("BeforeAfter");
+    const data = events(await response.text());
+
+    expect(data.at(-1)).toBe("[DONE]");
+    const chunks = data.slice(0, -1).map((event) => JSON.parse(event) as Record<string, unknown>);
+    expect(chunks.map((chunk) => chunk.choices)).toEqual([
+      [choice({ role: "assistant" })],
+      [choice({ content: "Before" })],
+      [choice({}, null)],
+      [choice({ content: "After" })],
+      [choice({}, "stop")],
+    ]);
+    expect(chunks[2].stavrobot).toEqual({ event: "steering_applied", request: "chatcmpl-B" });
+  });
+
+  it("ends a steered correction's stream with a steered chunk and [DONE] with no content", async () => {
+    let handle: ClientSteeringHandle | undefined;
+    let resolveTurn: (reply: string) => void = () => undefined;
+    vi.mocked(enqueueMessage).mockImplementationOnce(
+      async (_message, _source, _sender, _attachments, _target, _participant, _label, _addressed, _extraTools, _onTextDelta, steeringHandle) => {
+        handle = steeringHandle;
+        return new Promise<string>((resolve) => {
+          resolveTurn = resolve;
+        });
+      },
+    );
+
+    const response = await post({}, undefined, { "x-stavrobot-steer": "true" });
+    await vi.waitFor(() => expect(handle).toBeDefined());
+    handle!.onSteered("chatcmpl-A");
+    resolveTurn("Message received, steering the current request.");
+    const data = events(await response.text());
+
+    expect(data.at(-1)).toBe("[DONE]");
+    const chunks = data.slice(0, -1).map((event) => JSON.parse(event) as Record<string, unknown>);
+    expect(chunks).toHaveLength(2);
+    expect(chunks.map((chunk) => chunk.choices)).toEqual([
+      [choice({ role: "assistant" })],
+      [choice({}, "stop")],
+    ]);
+    expect(chunks[1].stavrobot).toEqual({ event: "steered", into: "chatcmpl-A" });
+  });
+
+  it("ends a stopped stream with a stopped chunk and [DONE] instead of appending the reply", async () => {
+    let handle: ClientSteeringHandle | undefined;
+    let resolveTurn: (reply: string) => void = () => undefined;
+    vi.mocked(enqueueMessage).mockImplementationOnce(
+      async (_message, _source, _sender, _attachments, _target, _participant, _label, _addressed, _extraTools, _onTextDelta, steeringHandle) => {
+        handle = steeringHandle;
+        return new Promise<string>((resolve) => {
+          resolveTurn = resolve;
+        });
+      },
+    );
+
+    const response = await post({}, undefined, { "x-stavrobot-steer": "true" });
+    await vi.waitFor(() => expect(handle).toBeDefined());
+    handle!.onStopped();
+    resolveTurn("Aborted.");
+    const data = events(await response.text());
+
+    expect(data.at(-1)).toBe("[DONE]");
+    const chunks = data.slice(0, -1).map((event) => JSON.parse(event) as Record<string, unknown>);
+    expect(chunks).toHaveLength(2);
+    expect(chunks.map((chunk) => chunk.choices)).toEqual([
+      [choice({ role: "assistant" })],
+      [choice({}, "stop")],
+    ]);
+    expect(chunks[1].stavrobot).toEqual({ event: "stopped" });
+  });
+
+  it("answers a control stop request with stopped or stop_ignored and never enqueues", async () => {
+    vi.mocked(stopClientRequest).mockReturnValueOnce("stopped").mockReturnValueOnce("stop_ignored");
+    for (const expected of ["stopped", "stop_ignored"] as const) {
+      const response = await post(
+        { messages: [{ role: "user", content: "/stop" }] },
+        undefined,
+        { "x-stavrobot-steer": "true", "x-stavrobot-stop": "chatcmpl-A" },
+      );
+      const data = events(await response.text());
+      const chunks = data.slice(0, -1).map((event) => JSON.parse(event) as Record<string, unknown>);
+
+      expect(data.at(-1)).toBe("[DONE]");
+      expect(chunks.map((chunk) => chunk.choices)).toEqual([
+        [choice({ role: "assistant" })],
+        [choice({}, "stop")],
+      ]);
+      expect(chunks[1].stavrobot).toEqual({ event: expected });
+      expect(response.headers.get("x-stavrobot-stop")).toBe("true");
+    }
+
+    expect(stopClientRequest).toHaveBeenNthCalledWith(1, "chatcmpl-A", "glasses");
+    expect(stopClientRequest).toHaveBeenNthCalledWith(2, "chatcmpl-A", "glasses");
+    expect(enqueueMessage).not.toHaveBeenCalled();
+  });
+
+  it("delivers the steered event to B when A closes before delivery and clears A's keep-alive timer", async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    const { handles, resolvers } = mockPendingSteerableTurns();
+    const abortA = new AbortController();
+    await post({}, abortA.signal, { "x-stavrobot-steer": "true" });
+    await vi.waitFor(() => expect(handles).toHaveLength(1));
+    const responseB = await post({}, undefined, { "x-stavrobot-steer": "true" });
+    await vi.waitFor(() => expect(handles).toHaveLength(2));
+    const [timerA, timerB] = streamTimers(setIntervalSpy);
+
+    abortA.abort();
+    await vi.waitFor(() => expect(clearIntervalSpy).toHaveBeenCalledWith(timerA));
+    expect(clearIntervalSpy).not.toHaveBeenCalledWith(timerB);
+    const writeA = vi.spyOn(serverResponses[0], "write");
+    const endB = vi.spyOn(serverResponses[1], "end");
+
+    handles[0].onSteeringApplied(handles[1].streamId);
+    handles[1].onSteered(handles[0].streamId);
+    resolvers[0]("Aborted.");
+    resolvers[1]("Message received, steering the current request.");
+    await Promise.all(handledPromises);
+
+    const dataB = events(await responseB.text());
+    const chunksB = dataB.slice(0, -1).map((event) => JSON.parse(event) as Record<string, unknown>);
+    expect(dataB.at(-1)).toBe("[DONE]");
+    expect(dataB.filter((event) => event === "[DONE]")).toHaveLength(1);
+    expect(chunksB).toHaveLength(2);
+    expect(chunksB.map((chunk) => chunk.choices)).toEqual([
+      [choice({ role: "assistant" })],
+      [choice({}, "stop")],
+    ]);
+    expect(chunksB[1].stavrobot).toEqual({ event: "steered", into: handles[0].streamId });
+    expect(endB).toHaveBeenCalledOnce();
+    expect(writeA).not.toHaveBeenCalled();
+    expect(clearIntervalSpy).toHaveBeenCalledWith(timerB);
+  });
+
+  it("delivers the steering_applied marker to A when B closes before delivery and clears B's keep-alive timer", async () => {
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    const { handles, resolvers } = mockPendingSteerableTurns();
+    const responseA = await post({}, undefined, { "x-stavrobot-steer": "true" });
+    await vi.waitFor(() => expect(handles).toHaveLength(1));
+    const abortB = new AbortController();
+    await post({}, abortB.signal, { "x-stavrobot-steer": "true" });
+    await vi.waitFor(() => expect(handles).toHaveLength(2));
+    const [timerA, timerB] = streamTimers(setIntervalSpy);
+
+    abortB.abort();
+    await vi.waitFor(() => expect(clearIntervalSpy).toHaveBeenCalledWith(timerB));
+    expect(clearIntervalSpy).not.toHaveBeenCalledWith(timerA);
+    const writeB = vi.spyOn(serverResponses[1], "write");
+
+    handles[0].onSteeringApplied(handles[1].streamId);
+    handles[1].onSteered(handles[0].streamId);
+    resolvers[0]("done");
+    resolvers[1]("Aborted.");
+    await Promise.all(handledPromises);
+
+    const dataA = events(await responseA.text());
+    const chunksA = dataA.slice(0, -1).map((event) => JSON.parse(event) as Record<string, unknown>);
+    expect(dataA.at(-1)).toBe("[DONE]");
+    expect(chunksA.map((chunk) => chunk.choices)).toEqual([
+      [choice({ role: "assistant" })],
+      [choice({}, null)],
+      [choice({ content: "done" })],
+      [choice({}, "stop")],
+    ]);
+    expect(chunksA[1].stavrobot).toEqual({ event: "steering_applied", request: handles[1].streamId });
+    expect(writeB).not.toHaveBeenCalled();
+    expect(clearIntervalSpy).toHaveBeenCalledWith(timerA);
   });
 });

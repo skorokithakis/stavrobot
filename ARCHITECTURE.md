@@ -111,7 +111,8 @@ Owner messages arriving while a turn is in progress are **steered** into the run
 turn via `Agent.steer()` rather than queued. This applies to a message from an owner
 identity on a channel with `ownerMessagesSteer` set in the channel table
 (`src/channels.ts`), and to a direct call with no source (the CLI), which is always
-treated as the owner. Non-owner messages are always queued.
+treated as the owner. Non-owner messages are queued rather than owner-steered; the
+only exception is the opted-in OpenAI API correction path described below.
 A message with one or more attachments is never steered, because a steered message
 carries text only and the files would be lost. It is queued and runs as its own turn
 with its attachments, even when its sender would otherwise qualify for steering.
@@ -138,11 +139,54 @@ skipped by that count, and so is the initial user message of the silent-subagent
 nudge, which is a second `prompt()` call whose text is not steering. When the entry
 finishes with any outcome (success, abort, error, or on the way to a retry, before
 the retry sleep), the queue calls `Agent.clearSteeringQueue()`, puts the undelivered
-tail of the record at the front of the queue in its original order as normal owner
-entries, and resets the record. The caller of a re-queued message already received
-the steering acknowledgement, so the re-queued entry's promise is never observed. If
-Pi ever reports more delivered steered messages than the record holds, the queue
-throws, since that means the bookkeeping is out of sync.
+tail of the owner-steered record at the front of the queue in its original order as
+normal owner entries, and resets the record. The caller of a re-queued owner-steered
+message already received the steering acknowledgement, so its promise is never
+observed; opted-in OpenAI API corrections are re-queued with their real callbacks as
+described below. If Pi ever reports more delivered steered messages than the record
+holds, the queue throws, since that means the bookkeeping is out of sync.
+
+OpenAI API streaming requests can opt in to a separate, scoped steering path by
+passing an optional `ClientSteeringHandle` (`streamId`, `isOpen()`,
+`onSteered(intoStreamId)`, `onSteeringApplied(requestStreamId)`, `onStopped()`) as
+the last `enqueueMessage` argument. It is stored on the `QueueEntry` for an opted-in
+turn and on the `SteeredMessage` of an opted-in correction. An opted-in correction
+steers only when every match condition holds at arrival: the current entry came from
+an opted-in request, both entries have source `openai-api` and the same device
+sender, the current entry's handle reports its connection open, the current entry is
+not cancelled, `agent.state.isStreaming` is true, and the correction has text with no
+attachments and no extra tools. Otherwise it takes the normal queue path. The steered
+text is formatted as `formatUserMessage(text, "openai-api", deviceName)`, never as the
+owner.
+
+An opted-in correction's promise stays pending until Pi delivers it or its turn ends.
+`recordSteeredMessageDelivered` notifies the running stream with
+`onSteeringApplied(correctionStreamId)` and the correction's stream with
+`onSteered(runningStreamId)`, then resolves the correction's promise. If the turn
+ends (success, abort, error, or before the retry sleep) with corrections still
+undelivered, `reclaimUndeliveredSteeredMessages` puts those opted-in corrections back
+at the front of the queue in their original order as their own entries, keeping the
+real `resolve`, `reject`, `onTextDelta`, and steering handle so their replies stream
+to their own requests. Owner-steered messages keep their existing fire-and-forget
+re-queue. While an opted-in entry runs, `queueAgent.steeringMode` is set to `"all"` so
+corrections waiting at a steering poll reach the model together; every other entry
+runs with `"one-at-a-time"`. One known limit: if the running request's connection
+closes after a correction was accepted but before delivery, the correction is still
+delivered to Pi and acknowledged.
+
+`stopClientRequest(targetStreamId, deviceName)` implements the scoped stop in one
+synchronous match against the current entry: the target must have an open stream and
+an active model run, it must be opted in, from the same device, its stream id must
+equal `targetStreamId`, its connection must be open, it must not already be cancelled,
+and `agent.state.isStreaming` must be true. On a match it marks the entry cancelled,
+calls `queueAgent.abort()`, clears Pi's steering queue, and drops every undelivered
+opted-in correction for that turn by calling its handle's `onStopped()` and resolving
+its promise (removing it from the steering record so reclaim cannot re-queue it). It
+then calls the entry handle's `onStopped()` and returns `"stopped"`; otherwise it
+changes nothing and returns `"stop_ignored"`. Cancellation is signalled at once, but a
+tool call already in flight may still finish its work and is not undone. A cancelled
+entry is never retried and cannot accept new corrections, which take the normal queue
+path.
 
 The queue is a plain in-memory array (`queue: QueueEntry[]`) with a single `processing`
 boolean flag. It is strictly single-threaded — only one `handlePrompt` call runs at a
@@ -1922,6 +1966,38 @@ reply, the reply is sent as a last content chunk. An SSE comment is sent every
 does not abort the turn, and later writes are skipped. An exception after the
 headers were sent produces a `data` event in the error shape and ends the
 response without `[DONE]`.
+
+### Steering and scoped stop
+
+A streaming request opts in to steering with `X-Stavrobot-Steer: true`
+(case-insensitive). Any other value, or the header without `"stream": true`,
+returns `400` before any attachment is saved. An opted-in stream sends
+`X-Stavrobot-Stop: true` in its response headers and passes a
+`ClientSteeringHandle` to `enqueueMessage` built from its `chatcmpl-<uuid>` id and
+stream methods. A delivered correction's stream receives one empty-delta chunk
+with `finish_reason: "stop"` and `stavrobot: {"event": "steered", "into":
+"<running stream id>"}`, then `data: [DONE]`, with no content. At the same
+delivery the running stream receives one empty-delta chunk per correction with
+`finish_reason: null` and `stavrobot: {"event": "steering_applied", "request":
+"<correction stream id>"}`, and the next content after that marker omits the
+blank-line separator. A correction that is never delivered is re-queued with its
+stream callbacks and answers its own request.
+
+A control request is an opted-in stream (`"stream": true`, `X-Stavrobot-Steer:
+true`) carrying `X-Stavrobot-Stop: <chatcmpl id>` whose last user text is exactly
+`/stop` (trimmed, case-insensitive), whose original last user content is a string
+or an array of text parts only, and which has no images, audio, or tools. A stop
+header without the steer opt-in, with other text, or with images, audio, or
+tools returns `400`. A valid control request is never queued or sent to the
+agent: it starts a stream and calls `stopClientRequest`, ending with one
+empty-delta `finish_reason: "stop"` chunk carrying `stavrobot: {"event":
+"stopped"}` or `{"event": "stop_ignored"}` and then `data: [DONE]`. The target
+must have an open stream and an active model run; if it does not match, the
+control request gets `stop_ignored` and changes nothing. A stop signals
+cancellation at once, but a tool call already in flight may still finish its
+work. A stopped running stream's own response ends with a `stopped` chunk and
+`[DONE]` instead of appending any resolved reply text, including `"Aborted."`. A
+`/stop` text without the stop header remains ordinary text.
 
 ---
 

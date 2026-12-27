@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import http from "http";
 import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
-import { enqueueMessage } from "./queue.js";
+import { enqueueMessage, stopClientRequest, type ClientSteeringHandle } from "./queue.js";
 import { log } from "./log.js";
 import { saveAttachment, type FileAttachment } from "./uploads.js";
 
@@ -242,6 +242,38 @@ function findLastUserMessage(messages: unknown): ParsedUserMessage | undefined {
   return undefined;
 }
 
+function lastUserMessageContent(messages: unknown): unknown {
+  if (!Array.isArray(messages)) {
+    return undefined;
+  }
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (typeof message === "object" && message !== null && (message as Record<string, unknown>).role === "user") {
+      return (message as Record<string, unknown>).content;
+    }
+  }
+  return undefined;
+}
+
+// Stop requests are controls, not chat input, so a stop request carrying any
+// non-text part is refused even though the ordinary chat path ignores unknown
+// parts and handles images and audio separately.
+function isTextOnlyStopContent(content: unknown): boolean {
+  if (typeof content === "string") {
+    return true;
+  }
+  if (!Array.isArray(content)) {
+    return false;
+  }
+  return content.every((part) => {
+    if (typeof part !== "object" || part === null) {
+      return false;
+    }
+    const partObject = part as Record<string, unknown>;
+    return partObject.type === "text" && typeof partObject.text === "string";
+  });
+}
+
 function messageField(message: unknown, field: string): unknown {
   if (typeof message !== "object" || message === null) {
     return undefined;
@@ -325,7 +357,12 @@ function toOpenAiToolCall(call: RecordedClientToolCall): Record<string, unknown>
 }
 
 interface CompletionStream {
+  id: string;
+  isOpen: () => boolean;
   sendText: (delta: string, startsNewMessage: boolean) => void;
+  sendSteered: (intoStreamId: string) => void;
+  sendSteeringApplied: (requestStreamId: string) => void;
+  sendStopEvent: (event: "stopped" | "stop_ignored") => void;
   finish: (reply: string, toolCalls: RecordedClientToolCall[]) => void;
   fail: (message: string) => void;
   stopKeepAlive: () => void;
@@ -333,10 +370,12 @@ interface CompletionStream {
 
 // The turn keeps running after the client disconnects, so every write has to
 // tolerate a closed response.
-function startCompletionStream(response: http.ServerResponse, model: string): CompletionStream {
+function startCompletionStream(response: http.ServerResponse, model: string, optedIn: boolean): CompletionStream {
   const id = `chatcmpl-${randomUUID()}`;
   const created = Math.floor(Date.now() / 1000);
   let streamedText = "";
+  let suppressNextBlankLine = false;
+  let ended = false;
   let keepAliveTimer: NodeJS.Timeout | undefined;
 
   const write = (data: string): void => {
@@ -345,19 +384,42 @@ function startCompletionStream(response: http.ServerResponse, model: string): Co
     }
   };
   const sendEvent = (payload: unknown): void => write(`data: ${JSON.stringify(payload)}\n\n`);
-  const sendChunk = (delta: Record<string, unknown>, finishReason: string | null = null): void => {
-    sendEvent({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta, finish_reason: finishReason }] });
+  const sendChunk = (delta: Record<string, unknown>, finishReason: string | null = null, stavrobot?: Record<string, unknown>): void => {
+    sendEvent({
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+      ...(stavrobot !== undefined ? { stavrobot } : {}),
+    });
   };
   const sendContent = (text: string, startsNewMessage: boolean): void => {
-    const content = startsNewMessage && streamedText !== "" ? `\n\n${text}` : text;
+    const separator = startsNewMessage && streamedText !== "" && !suppressNextBlankLine ? "\n\n" : "";
+    suppressNextBlankLine = false;
+    const content = separator + text;
     streamedText += content;
     sendChunk({ content });
   };
   const stopKeepAlive = (): void => clearInterval(keepAliveTimer);
+  const sendTerminalChunk = (finishReason: string, stavrobot: Record<string, unknown>): void => {
+    if (ended) {
+      return;
+    }
+    ended = true;
+    sendChunk({}, finishReason, stavrobot);
+    write("data: [DONE]\n\n");
+    response.end();
+  };
 
   // Nginx buffers proxied responses by default, which would hold the chunks back
   // until the turn ends. This header turns that off for this response only.
-  response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no" });
+  response.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    "X-Accel-Buffering": "no",
+    ...(optedIn ? { "X-Stavrobot-Stop": "true" } : {}),
+  });
   sendChunk({ role: "assistant" });
   // A response that is already closed will not emit "close" again, so a timer
   // started for it would run until the turn ends.
@@ -367,8 +429,29 @@ function startCompletionStream(response: http.ServerResponse, model: string): Co
   }
 
   return {
+    id,
+    isOpen: () => !ended && !response.destroyed && !response.writableEnded,
     sendText: sendContent,
+    sendSteered: (intoStreamId: string): void => {
+      sendTerminalChunk("stop", { event: "steered", into: intoStreamId });
+    },
+    sendSteeringApplied: (requestStreamId: string): void => {
+      if (ended) {
+        return;
+      }
+      // Pi starts a new assistant message after injecting a steering message.
+      // The marker already separates that reply in the stream, so the next
+      // content after it must not also get the blank-line separator.
+      suppressNextBlankLine = true;
+      sendChunk({}, null, { event: "steering_applied", request: requestStreamId });
+    },
+    sendStopEvent: (event: "stopped" | "stop_ignored"): void => {
+      sendTerminalChunk("stop", { event });
+    },
     finish: (reply: string, toolCalls: RecordedClientToolCall[]): void => {
+      if (ended) {
+        return;
+      }
       // Failures, aborts and login prompts arrive only as the resolved reply.
       if (!streamedText.endsWith(reply)) {
         sendContent(reply, true);
@@ -378,10 +461,15 @@ function startCompletionStream(response: http.ServerResponse, model: string): Co
       }
       sendChunk({}, toolCalls.length > 0 ? "tool_calls" : "stop");
       write("data: [DONE]\n\n");
+      ended = true;
       response.end();
     },
     fail: (message: string): void => {
+      if (ended) {
+        return;
+      }
       sendEvent({ error: { message, type: "invalid_request_error" } });
+      ended = true;
       response.end();
     },
     stopKeepAlive,
@@ -573,6 +661,34 @@ export async function handleOpenAiApiRequest(
     }
     const bodyObject = parsedBody as Record<string, unknown>;
 
+    const rawSteerHeader = request.headers["x-stavrobot-steer"];
+    const steerHeaderPresent = rawSteerHeader !== undefined;
+    const steerHeaderValue = typeof rawSteerHeader === "string" ? rawSteerHeader : undefined;
+    const steerOptIn = steerHeaderPresent && steerHeaderValue !== undefined && steerHeaderValue.toLowerCase() === "true";
+    if (steerHeaderPresent) {
+      if (!steerOptIn) {
+        sendError(response, 400, "X-Stavrobot-Steer must be \"true\"");
+        return;
+      }
+      if (bodyObject.stream !== true) {
+        sendError(response, 400, "X-Stavrobot-Steer requires stream: true");
+        return;
+      }
+    }
+    const rawStopHeader = request.headers["x-stavrobot-stop"];
+    let stopStreamId: string | undefined;
+    if (rawStopHeader !== undefined) {
+      if (!steerOptIn) {
+        sendError(response, 400, "X-Stavrobot-Stop requires X-Stavrobot-Steer: true");
+        return;
+      }
+      if (typeof rawStopHeader !== "string" || rawStopHeader === "") {
+        sendError(response, 400, "X-Stavrobot-Stop must be a stream id");
+        return;
+      }
+      stopStreamId = rawStopHeader;
+    }
+
     // All validation runs before any attachment is written, so a rejected request
     // never leaves a file behind. A non-empty tools array is also what makes tool
     // results in the history a continuation rather than an ignored older message.
@@ -589,6 +705,24 @@ export async function handleOpenAiApiRequest(
       conversationInput.audio.length === 0
     ) {
       sendError(response, 400, "messages must contain a user message with non-empty text, an image, or audio");
+      return;
+    }
+    if (stopStreamId !== undefined) {
+      if (
+        conversationInput.text.trim().toLowerCase() !== "/stop" ||
+        conversationInput.images.length > 0 ||
+        conversationInput.audio.length > 0 ||
+        hasTools ||
+        !isTextOnlyStopContent(lastUserMessageContent(bodyObject.messages))
+      ) {
+        sendError(response, 400, "X-Stavrobot-Stop requires a text-only /stop request with no tools");
+        return;
+      }
+      const model = typeof bodyObject.model === "string" ? bodyObject.model : MODEL_ID;
+      log.info("[stavrobot] OpenAI API stop request received, client:", clientName);
+      const stream = startCompletionStream(response, model, true);
+      completionStream = stream;
+      stream.sendStopEvent(stopClientRequest(stopStreamId, clientName));
       return;
     }
 
@@ -627,8 +761,18 @@ export async function handleOpenAiApiRequest(
     log.info("[stavrobot] OpenAI API chat completion received, client:", clientName, "attachments:", attachments.length, "continuation:", conversationInput.isContinuation, "client tools:", clientTools.length);
     let reply: string;
     if (bodyObject.stream === true) {
-      completionStream = startCompletionStream(response, model);
-      reply = await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools, completionStream.sendText);
+      const stream = startCompletionStream(response, model, steerOptIn);
+      completionStream = stream;
+      const steeringHandle: ClientSteeringHandle | undefined = steerOptIn
+        ? {
+            streamId: stream.id,
+            isOpen: stream.isOpen,
+            onSteered: stream.sendSteered,
+            onSteeringApplied: stream.sendSteeringApplied,
+            onStopped: () => stream.sendStopEvent("stopped"),
+          }
+        : undefined;
+      reply = await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools, stream.sendText, steeringHandle);
     } else {
       reply = extraTools.length > 0
         ? await enqueueMessage(text, "openai-api", clientName, attachments.length > 0 ? attachments : undefined, undefined, undefined, undefined, undefined, extraTools)

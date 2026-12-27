@@ -340,6 +340,44 @@ With `"stream": true`, the response is a `text/event-stream` of
 - Disconnecting does not stop the bot's turn.
 - `stream_options` is ignored, so no usage is reported.
 
+A streaming request opts in to steering by sending the header
+`X-Stavrobot-Steer: true` (case-insensitive; any other value, or the header
+without `"stream": true`, returns `400`). An opted-in stream also sends the
+response header `X-Stavrobot-Stop: true`. While an opted-in request from one
+device has an open stream and an active model run, a text-only opted-in request
+from the same device with no tools is injected into that running turn instead of
+waiting in the queue. The
+correction's stream waits until the bot actually receives it, then ends with a
+final chunk containing `stavrobot: {"event": "steered", "into": "<running stream
+id>"}` and `data: [DONE]`, with no content. At the same time the running stream
+receives a marker chunk with `stavrobot: {"event": "steering_applied", "request":
+"<correction stream id>"}` for each delivered correction; the next reply content
+after a marker has no blank-line separator. If a correction is not delivered
+before its turn ends, it is moved to the front of the queue with its callbacks
+kept, so it runs as its own turn and its reply streams to its own request.
+Steering only works between opted-in requests from the same device; other
+requests and owner channel messages always use the normal queue and owner
+steering rules. One known limitation: if the running request's connection closes
+after a correction was accepted but before delivery, the correction is still
+delivered and acknowledged.
+
+To stop one running opted-in request, send another opted-in streaming request
+with `X-Stavrobot-Steer: true`, the header `X-Stavrobot-Stop: <chatcmpl id>`
+(from the running response's chunks), and a last user message of exactly `/stop`
+(case-insensitive, trimmed) whose original content is a string or an array of
+text parts only, with no images, audio, or tools. A stop header without the steer
+opt-in, with other text, or with images, audio, or tools returns `400`. A valid
+control request is never queued or sent to the bot: its stream ends with
+`stavrobot: {"event": "stopped"}` if it stopped the target or `{"event":
+"stop_ignored"}` if it did not match, followed by `data: [DONE]`. The target
+must be an opted-in request from the same device whose stream is still open and
+whose model run is active; otherwise the stop is ignored and changes nothing. A
+stop signals cancellation at once, but a tool call already in flight may still
+finish its work. A stopped request is never retried, drops any corrections
+waiting for it with a `stopped` event, and its stream ends with a `stopped` chunk
+and `[DONE]` instead of appending its reply text. A `/stop` message without the
+stop header is ordinary text.
+
 For `POST /v1/chat/completions`, the `content` of the last message with role
 `user` may be a string or an array of content parts. Its text parts are joined
 with newlines and sent to the main agent as source `openai-api` with the name of
@@ -375,7 +413,8 @@ Some behaviour is deliberately non-standard:
 Errors on this route use the OpenAI error shape,
 `{"error": {"message": "...", "type": "invalid_request_error"}}`: `400` for
 invalid JSON, a request whose last user message has no text, image, or audio, or
-an invalid client tool name; `413` above 10 MiB.
+an invalid client tool name, a bad steering or stop header, or a stop request
+that is not a text-only `/stop` with no tools; `413` above 10 MiB.
 
 ### Email webhook
 
