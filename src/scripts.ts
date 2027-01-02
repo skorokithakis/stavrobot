@@ -161,7 +161,7 @@ export async function runScriptForAgent(
   }
 }
 
-async function readScriptRequestBody(request: http.IncomingMessage): Promise<string> {
+export async function readScriptRequestBody(request: http.IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
@@ -582,7 +582,7 @@ async function postScriptAction(
   return toolSuccess(message);
 }
 
-async function readScriptContent(name: string): Promise<{ content: string } | { error: string }> {
+export async function readScriptContent(name: string): Promise<{ content: string } | { error: string }> {
   const response = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/scripts/read`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

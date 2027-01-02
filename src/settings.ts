@@ -1229,6 +1229,9 @@ const CONFIG_ICON =
 const AGENTS_ICON =
   '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><circle cx="9" cy="8" r="4"></circle><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M18 14.5a7 7 0 0 1 4 6.5"></path></svg>';
 
+const SCRIPTS_ICON =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path><path d="m10 13-2 2 2 2M14 17h3"></path></svg>';
+
 const APPROVALS_ICON =
   '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="color:var(--muted)"><path d="M9 12l2 2 4-5"></path><rect x="4" y="4" width="16" height="16" rx="4"></rect></svg>';
 
@@ -1257,6 +1260,7 @@ export function serveSettingsHubPage(response: http.ServerResponse, config: Conf
     <div class="sb-card" style="overflow:hidden">
       ${renderSettingsLink("/settings/config", CONFIG_ICON, "Config", "Change the bot's settings. Saving restarts the bot.")}
       ${renderSettingsLink("/settings/agents", AGENTS_ICON, "Agents", "See what each subagent can use.")}
+      ${renderSettingsLink("/settings/scripts", SCRIPTS_ICON, "Scripts", "See each script's source and run it.")}
       ${renderSettingsLink("/approvals", APPROVALS_ICON, "Approvals", "See plugin tool calls that are waiting, or revoke an approval.")}
     </div>
   </section>

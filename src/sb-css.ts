@@ -526,8 +526,13 @@ html,body{margin:0;padding:0}
 .sb-agent-detail{font-size:13px;color:var(--muted)}
 .sb-agent-empty{margin:0;padding:8px 0;font-size:14px;color:var(--muted)}
 .sb-agent-instructions > .sb-value-block{margin-top:8px}
+.sb-agent-group > .sb-value-block{margin-top:8px}
 .sb-agent-meta{margin:0}
 .sb-pre{white-space:pre-wrap}
+
+/* ---------- Scripts page ---------- */
+.sb-script-run{display:flex;flex-direction:column;gap:12px;margin-top:8px}
+.sb-script-run > .sb-btn{align-self:flex-start}
 @media (max-width:768px){
 .sb-agent > summary{grid-template-columns:auto minmax(0,1fr);padding:14px 16px}
 .sb-agent-age{grid-column:2;grid-row:auto}

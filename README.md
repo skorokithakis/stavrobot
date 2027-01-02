@@ -594,14 +594,27 @@ Both `PUT` routes restart the app after a successful save.
   `waiting_for_scan`, `connected`, `logged_out` or `gave_up`), with the QR code as
   `qrSvg` while waiting for a scan.
 
+### Scripts
+
+- `POST /api/settings/scripts/run`: body `{ "name": "<script>" }`, requires
+  `Content-Type: application/json`. Runs the script as the main agent with a 300-second
+  timeout and returns its result as `{ "exitCode", "stdout", "stderr", "timedOut" }`,
+  plus `error` and, when the runner refused the run, an optional `errorStatus`. A runner
+  `400`, `404` or `409` is returned as that HTTP status; every other run error returns
+  `200` with the error in the body. The output appears only in the response and is not
+  sent to the agent.
+
 ### Web UI pages
 
 `GET /` (chat), `/login`, `/explorer`, `/settings` (the Settings screen), `/settings/config`,
 `/settings/config/text`,
-`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/approvals` and
-`/settings/whatsapp` (both reached from the Settings screen), and `/signal/captcha` serve the HTML pages. All but `/settings/agents` use the
-endpoints above; that one is a read-only, server-rendered list of subagents with their tools,
-plugins, contacts, scheduled jobs and instructions. `/plugins` redirects to `/settings/plugins`. The web chat on the
+`/settings/plugins`, `/settings/allowlist`, `/settings/agents`, `/settings/scripts`,
+`/approvals` and `/settings/whatsapp` (both reached from the Settings screen), and
+`/signal/captcha` serve the HTML pages. All but `/settings/agents` use the endpoints
+above; `/settings/agents` is a read-only, server-rendered list of subagents with their
+tools, plugins, contacts, scheduled jobs and instructions, and `/settings/scripts` is a
+server-rendered list of scripts with their source, scheduled jobs, delegated subagents
+and a Run button, and uses `POST /api/settings/scripts/run`. `/plugins` redirects to `/settings/plugins`. The web chat on the
 overview page accepts file attachments (picked, pasted, or dropped onto the chat), with a
 10 MB limit per file and an 18 MB limit per message.
 
@@ -771,6 +784,11 @@ is reported as a failure, with stderr and stdout included. You can also ask the 
 run a script immediately, or to edit, list and delete scripts. Run a script manually
 before scheduling it and check its output and side effects. Scripts can change data and
 call tools, and those effects happen immediately.
+
+The Settings > Scripts page lists every script with its full source, its scheduled jobs,
+and the subagents granted it. It can run a script immediately after a confirmation; the
+output is shown on the page only and is not sent to the agent. Runs use the main agent's
+identity and the 300-second maximum timeout.
 
 A script can also call plugin tools through the app, with the same permissions and
 approval checks as the agent whose run it belongs to. Each run gets a token that works

@@ -3,6 +3,7 @@ export type NavKey =
   | "allowlist"
   | "plugins"
   | "agents"
+  | "scripts"
   | "database"
   | "config"
   | "settings";
@@ -18,6 +19,7 @@ const DESKTOP_NAV_ITEMS: NavItem[] = [
   { key: "allowlist", label: "Allowlist", href: "/settings/allowlist" },
   { key: "plugins", label: "Plugins", href: "/settings/plugins" },
   { key: "agents", label: "Agents", href: "/settings/agents" },
+  { key: "scripts", label: "Scripts", href: "/settings/scripts" },
   { key: "database", label: "Database", href: "/explorer" },
   { key: "config", label: "Config", href: "/settings/config" },
   { key: "settings", label: "Settings", href: "/settings" },
@@ -38,6 +40,8 @@ const ICON_PATHS: Record<NavKey, string> = {
     '<path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-12 0zM12 17v5"></path>',
   agents:
     '<circle cx="9" cy="8" r="4"></circle><path d="M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M18 14.5a7 7 0 0 1 4 6.5"></path>',
+  scripts:
+    '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"></path><path d="M14 3v5h5"></path><path d="m10 13-2 2 2 2M14 17h3"></path>',
   database:
     '<ellipse cx="12" cy="5" rx="8" ry="3"></ellipse><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"></path>',
   config:
@@ -86,12 +90,12 @@ function renderDesktopNav(active: NavKey): string {
   }).join("\n");
 }
 
-// On mobile, Agents and Config are sub-pages of Settings, so they keep the Settings tab active.
+// On mobile, Agents, Scripts and Config are sub-pages of Settings, so they keep the Settings tab active.
 function isMobileTabActive(item: NavItem, active: NavKey): boolean {
   if (item.key === active) {
     return true;
   }
-  return item.key === "settings" && (active === "agents" || active === "config");
+  return item.key === "settings" && (active === "agents" || active === "scripts" || active === "config");
 }
 
 function renderMobileTabs(active: NavKey): string {

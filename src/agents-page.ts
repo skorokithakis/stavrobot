@@ -5,6 +5,14 @@ import { buildPluginAccessMap, buildToolAccessMap } from "./agent/plugins.js";
 import type { Config } from "./config.js";
 import { getMainAgentId, listAgents, listCronEntries, type Agent, type CronEntry } from "./database.js";
 import { log } from "./log.js";
+import {
+  CHEVRON_ICON,
+  TIME_ZONE,
+  formatCronSchedule,
+  formatTime,
+  renderGroup,
+  renderItem,
+} from "./page-helpers.js";
 import { escapeHtml, renderPageShell } from "./shell.js";
 import { getUptime } from "./uptime.js";
 
@@ -30,28 +38,7 @@ interface AgentDetails {
   cronEntries: CronEntry[];
 }
 
-// The scheduler reads cron expressions in the server's local time zone, so
-// showing every time in that zone keeps schedules and timestamps comparable.
-const TIME_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
-
-const TIME_FORMAT = new Intl.DateTimeFormat("en-GB", {
-  day: "numeric",
-  month: "short",
-  year: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-  timeZone: TIME_ZONE,
-});
-
-function formatTime(date: Date): string {
-  return escapeHtml(TIME_FORMAT.format(date));
-}
-
 const RELATIVE_TIME_FORMAT = new Intl.RelativeTimeFormat("en-GB", { numeric: "always" });
-
-const CHEVRON_ICON =
-  '<svg class="sb-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>';
 
 function formatAge(date: Date): string {
   const minutes = Math.floor((Date.now() - date.getTime()) / 60_000);
@@ -104,18 +91,6 @@ function renderSummaryLine(tools: Grants, plugins: Grants | "*", contactCount: n
   ].join(" · ");
 }
 
-function renderItem(title: string, aside: string = "", details: string[] = []): string {
-  const detailLines = details.map((detail) => `<span class="sb-agent-detail">${detail}</span>`).join("");
-  return `<li><span class="sb-agent-line">${title}${aside}</span>${detailLines}</li>`;
-}
-
-function renderGroup(label: string, items: string[], emptyText: string = ""): string {
-  const body = items.length > 0
-    ? `<ul class="sb-agent-list">${items.join("")}</ul>`
-    : `<p class="sb-agent-empty">${emptyText}</p>`;
-  return `<section class="sb-agent-group"><h3 class="sb-h3">${label}</h3>${body}</section>`;
-}
-
 function renderGrant(name: string, access: Set<string> | "*", allText: string, notes: string[] = []): string {
   const scope = access === "*" ? allText : `Only ${[...access].sort().map(escapeHtml).join(", ")}`;
   return renderItem(
@@ -150,10 +125,7 @@ function renderContact(contact: Contact): string {
 }
 
 function renderCronEntry(entry: CronEntry): string {
-  const schedule = entry.fireAt !== null
-    ? `Once, ${formatTime(entry.fireAt)}`
-    : `<span class="sb-mono">${escapeHtml(entry.cronExpression ?? "")}</span>`;
-  const details = [schedule];
+  const details = [formatCronSchedule(entry)];
   if (entry.script !== "") {
     details.push(`Script: ${escapeHtml(entry.script)}`);
   }

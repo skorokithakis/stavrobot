@@ -1281,6 +1281,15 @@ another account after UIDs were reassigned could be read or modified by that
 account. Each script has its own user, data directory, `HOME` and uv cache, so
 one script cannot read another script's or a plugin's code, data or config.
 
+### Settings page
+
+The settings UI lists scripts at `GET /settings/scripts` and runs them through
+`POST /api/settings/scripts/run`. It reads names with `GET /scripts` and each script with
+`POST /scripts/read` (never `data/`), matches subagent grants with `buildScriptGrantSet`,
+and runs as the main agent with the 300-second maximum timeout via the shared
+`runScriptForAgent`. A run's output is returned to the page only; it does not enqueue a
+message or touch the conversation.
+
 ### manage_scripts tool (src/scripts.ts)
 The main agent manages scripts with the unfiltered `manage_scripts` tool and has full
 access to every script. Subagents get a wrapped copy only when they have one or more
@@ -1719,6 +1728,23 @@ public.
   send tool for a channel that is not configured) is listed as not available. Times are in
   the server's time zone. On mobile it has no tab of its own and
   keeps the Settings tab active.
+- `GET /settings/scripts` is a server-rendered page listing every standalone script with
+  its full source (escaped), the cron entries that run it (note, schedule and owning agent
+  name), the subagents whose `allowed_tools` grant `manage_scripts.<name>` (parsed with
+  `buildScriptGrantSet`, the same rule as runtime), and a Run button. Each script is a
+  native `<details>` row, collapsed by default, whose header shows the script name and its
+  scheduled-job count. Data comes from `listScriptNames()` plus one `POST /scripts/read`
+  per script in parallel, and from `listCronEntries` and `listAgents`. It never reads a
+  script's `data/` directory. On mobile it has no tab of its own and keeps the Settings tab
+  active. `POST /api/settings/scripts/run` (JSON `{ name }`, `Content-Type:
+  application/json`) runs the script with `runScriptForAgent(mainAgentId, name, {
+  timeoutSeconds: MAX_SCRIPT_TIMEOUT_SECONDS })`, returns its `ScriptRunResult` as JSON,
+  and maps a runner `errorStatus` of 400, 404 or 409 to that HTTP status, otherwise 200.
+  The page script asks for confirmation, disables the button while the run is in flight,
+  and renders the exit code, timed-out flag, stdout and stderr (or the error text) with
+  `textContent` only. Run output goes only to the page and is never sent to an agent or
+  saved in the conversation. Both routes use the default auth and the central cross-site
+  write check; neither is public.
 - `GET /settings/allowlist`, `GET /settings/plugins`, `GET /settings/config`,
   `GET /settings/config/text`, `GET /approvals`, `GET /login`, `GET /explorer`, and `GET /signal/captcha` serve the
   remaining pages. `GET /plugins` redirects to `/settings/plugins`.
@@ -2377,12 +2403,14 @@ its notification. The app and the bridge share the work:
 | `src/config-page.ts` | Config form page and raw text editor page |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
 | `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools; shared `preparePluginToolCall` checks and `runPreparedPluginTool` run |
-| `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, and `POST /api/scripts/tool-call` and `POST /api/scripts/sql` handlers |
+| `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, script read helper, and `POST /api/scripts/tool-call` and `POST /api/scripts/sql` handlers |
+| `src/scripts-page.ts` | `GET /settings/scripts` script page and `POST /api/settings/scripts/run` handler |
 | `src/stored-files.ts` | Permanent file store: the directory constant, the id check (`isStoredFileId`), the disk path for an id, and the row-by-id lookup used by `GET /files/<id>` (`handleStoredFileRequest` in `src/index.ts`) |
 | `src/stored-files-tool.ts` | `manage_stored_files` tool (save, list, get, delete) |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |
 | `src/approvals.ts` | Approval check before `run_plugin_tool` reaches plugin-runner; pending requests with their secrets (in memory) and grants (JSON file); `approve()` (Telegram, by request ID), `approveWithSecret()` (web, by secret) and `revoke()` |
 | `src/agents-page.ts` | `GET /settings/agents` read-only subagent page |
+| `src/page-helpers.ts` | Shared page rendering helpers and schedule/time formatting for the Agents and Scripts pages |
 | `src/approvals-page.ts` | `GET /approvals` page and the `/api/approvals` endpoints |
 | `src/approval-notifier.ts` | Text of an approval request and its delivery to the owner on one channel |
 | `src/owner-channel.ts` | Choice of the channel used to reach the owner |

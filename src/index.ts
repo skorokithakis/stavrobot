@@ -59,6 +59,7 @@ import { serveWhatsappPage, handleGetWhatsappRequest } from "./whatsapp-page.js"
 import { initializeWhatsApp } from "./whatsapp.js";
 import { serveHomePage } from "./home.js";
 import { serveAgentsPage } from "./agents-page.js";
+import { handleRunScriptRequest, serveScriptsPage } from "./scripts-page.js";
 import { serveSharedStylesheet, serveFontFile } from "./assets.js";
 import { handleEmailWebhookRequest } from "./email.js";
 import { handleOpenAiApiRequest } from "./openai-api.js";
@@ -1097,6 +1098,10 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handlePluginConfigureRequest(request, response);
     } else if (request.method === "GET" && pathname === "/settings/agents") {
       void serveAgentsPage(response, config, pool);
+    } else if (request.method === "GET" && pathname === "/settings/scripts") {
+      void serveScriptsPage(response, config, pool);
+    } else if (request.method === "POST" && pathname === "/api/settings/scripts/run") {
+      void handleRunScriptRequest(request, response);
     } else if (request.method === "GET" && pathname === "/settings/config") {
       serveConfigFormPage(response, config);
     } else if (request.method === "GET" && pathname === "/settings/config/text") {

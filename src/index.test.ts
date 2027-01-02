@@ -982,6 +982,34 @@ describe("agents page access", () => {
   });
 });
 
+describe("scripts page access", () => {
+  it("returns 401 without the main password for the page and run route", async () => {
+    const pool = { query: vi.fn() } as unknown as Pool;
+    const server = await startServer({ password: "secret" } as unknown as Config, pool);
+    try {
+      const page = await sendRawRequest(server, "GET /settings/scripts HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+      expect(page.startsWith("HTTP/1.1 401 ")).toBe(true);
+      const run = await sendRawRequest(server, "POST /api/settings/scripts/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+      expect(run.startsWith("HTTP/1.1 401 ")).toBe(true);
+      expect(vi.mocked(pool.query)).not.toHaveBeenCalled();
+    } finally {
+      server.close();
+    }
+  });
+
+  it("refuses a foreign Origin and a non-JSON content type on an authenticated run", async () => {
+    const server = await startServer({ password: "secret" } as unknown as Config, { query: vi.fn() } as unknown as Pool);
+    try {
+      const foreign = await sendRawRequest(server, `POST /api/settings/scripts/run HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n${basicHeader("user", "secret")}Content-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(foreign.startsWith("HTTP/1.1 403 ")).toBe(true);
+      const nonJson = await sendRawRequest(server, `POST /api/settings/scripts/run HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n${basicHeader("user", "secret")}Content-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`);
+      expect(nonJson.startsWith("HTTP/1.1 415 ")).toBe(true);
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe("page access rules", () => {
   it("restricts a protected page to its own token and gives it a page-specific realm", async () => {
     const server = await startServer({ password: "secret" } as unknown as Config, makePageServerPool(pageAccessFixtures));

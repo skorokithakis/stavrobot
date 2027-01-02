@@ -4,6 +4,21 @@ import path from "path";
 import type pg from "pg";
 import vm from "vm";
 import { describe, expect, it, vi } from "vitest";
+
+vi.mock("./database.js", async () => {
+  const actual = await vi.importActual<typeof import("./database.js")>("./database.js");
+  return { ...actual, getMainAgentId: (): number => 1 };
+});
+
+vi.mock("./scripts.js", async () => {
+  const actual = await vi.importActual<typeof import("./scripts.js")>("./scripts.js");
+  return {
+    ...actual,
+    listScriptNames: vi.fn().mockResolvedValue([]),
+    readScriptContent: vi.fn().mockResolvedValue({ error: "not found" }),
+  };
+});
+
 import { serveApprovalsPage } from "./approvals-page.js";
 import type { Config } from "./config.js";
 import { serveConfigFormPage, serveConfigTextPage } from "./config-page.js";
@@ -11,6 +26,7 @@ import { serveExplorerPage } from "./explorer.js";
 import { serveHomePage } from "./home.js";
 import { serveLoginPage } from "./login.js";
 import { servePluginsPage } from "./plugins.js";
+import { serveScriptsPage } from "./scripts-page.js";
 import { serveAllowlistPage } from "./settings.js";
 import { serveSignalCaptchaPage } from "./signal-captcha.js";
 import { serveWhatsappPage } from "./whatsapp-page.js";
@@ -61,6 +77,10 @@ const PAGES: Page[] = [
   { name: "config text", serve: serveConfigTextPage },
   { name: "database", serve: serveExplorerPage },
   { name: "plugins", serve: servePluginsPage },
+  {
+    name: "scripts",
+    serve: (response, config) => serveScriptsPage(response, config, makePool()),
+  },
   { name: "WhatsApp", serve: serveWhatsappPage },
 ];
 
@@ -128,6 +148,6 @@ describe("inline scripts of server-rendered pages", (): void => {
       .filter((file) => /<script\b/i.test(readFileSync(path.join(sourceDirectory, file), "utf8")))
       .map((file) => file.slice(0, -".ts".length))
       .sort();
-    expect(embedding).toEqual(["approvals-page", "config-page", "explorer", "home", "login", "plugins", "settings", "signal-captcha", "whatsapp-page"]);
+    expect(embedding).toEqual(["approvals-page", "config-page", "explorer", "home", "login", "plugins", "scripts-page", "settings", "signal-captcha", "whatsapp-page"]);
   });
 });
