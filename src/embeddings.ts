@@ -4,7 +4,7 @@ import { getMainAgentId } from "./database.js";
 import { log } from "./log.js";
 
 const POLL_INTERVAL_MS = 10_000;
-const MAX_BACKOFF_MS = 5 * 60 * 1000;
+const MAX_BACKOFF_MS = 60 * 60 * 1000;
 const BATCH_SIZE = 20;
 const PRE_PASS_LIMIT = 100;
 const TEXT_TRUNCATION_LIMIT = 4000;
