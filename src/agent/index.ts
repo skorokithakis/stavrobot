@@ -1,8 +1,7 @@
 import fs from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import pg from "pg";
-import { Type, type Model, type Api, type TextContent, type ImageContent, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
-import { getBuiltinModel } from "@earendil-works/pi-ai/providers/all";
+import { Type, type TextContent, type ImageContent, type AssistantMessage, type ToolCall } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { Agent, type AgentTool, type AgentToolResult, type AgentMessage, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Config } from "../config.js";
@@ -32,6 +31,7 @@ import {
 } from "../scripts.js";
 import { encodeToToon } from "../toon.js";
 import { log } from "../log.js";
+import { resolveConfiguredModel } from "../llm.js";
 import { AbortError, TurnProgressPersistedError } from "../errors.js";
 import { toolError, toolSuccess } from "../tool-result.js";
 import { createSendSignalMessageTool, createSendTelegramMessageTool, createSendWhatsappMessageTool, createSendEmailTool, createSendBotMessageTool } from "../send-tools.js";
@@ -587,39 +587,7 @@ export function buildAgentTools(config: Config, pool: pg.Pool): AgentTool[] {
 }
 
 export async function createAgent(config: Config, pool: pg.Pool): Promise<Agent> {
-  const DEFAULT_CONTEXT_WINDOW = 200000;
-  const DEFAULT_MAX_TOKENS = 8192;
-  const knownModel = config.baseUrl === undefined
-    ? getBuiltinModel(config.provider as any, config.model as any)
-    : undefined;
-  const model: Model<Api> = config.baseUrl !== undefined
-    ? {
-        id: config.model,
-        name: config.model,
-        api: config.api as Api,
-        provider: config.provider,
-        baseUrl: config.baseUrl,
-        reasoning: config.reasoning ?? false,
-        input: ["text", "image"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: config.contextWindow!,
-        maxTokens: config.maxTokens!,
-      }
-    : knownModel ?? {
-        id: config.model,
-        name: config.model,
-        api: "anthropic-messages" as Api,
-        provider: config.provider,
-        baseUrl: "https://api.anthropic.com",
-        reasoning: false,
-        input: ["text", "image"],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        contextWindow: DEFAULT_CONTEXT_WINDOW,
-        maxTokens: DEFAULT_MAX_TOKENS,
-      };
-  if (knownModel === undefined && config.baseUrl === undefined) {
-    log.warn(`[stavrobot] Model "${config.model}" not found in provider "${config.provider}" model registry, using fallback (contextWindow=${DEFAULT_CONTEXT_WINDOW}, maxTokens=${DEFAULT_MAX_TOKENS}).`);
-  }
+  const model = resolveConfiguredModel(config);
   const effectiveBasePrompt = (config.customPrompt !== undefined
     ? `${config.baseSystemPrompt}\n\n${config.customPrompt}`
     : config.baseSystemPrompt) + buildPromptSuffix(config.publicHostname);

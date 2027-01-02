@@ -10,6 +10,8 @@ import { toolError, toolSuccess } from "./tool-result.js";
 import { getMainAgentId, listCronEntryIdsByScript, loadAgent } from "./database.js";
 import { buildScriptGrantSet } from "./agent/plugins.js";
 import { isValidPluginName, isValidToolName, preparePluginToolCall, runPreparedPluginTool } from "./plugin-tools.js";
+import type { Config } from "./config.js";
+import { runStatelessPrompt } from "./llm.js";
 
 const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
 export const DEFAULT_SCRIPT_TIMEOUT_SECONDS = 30;
@@ -21,6 +23,7 @@ const SCRIPT_SQL_CANCEL_QUERY_TIMEOUT_MS = 5_000;
 const SCRIPT_SQL_CANCEL_MAX_ATTEMPTS = 3;
 const SCRIPT_SQL_CANCEL_RETRY_DELAY_MS = 100;
 const SCRIPT_SQL_FORBIDDEN_ERROR = "Only the main agent or a subagent granted this script can execute SQL from a script.";
+const SCRIPT_LLM_FORBIDDEN_ERROR = "Only the main agent or a subagent granted this script can call the model from a script.";
 
 // Live per-run tokens, mapping the bearer token a script presents to the agent
 // whose run owns it and the script that is running. In memory only, so a restart
@@ -541,6 +544,128 @@ export async function handleScriptSqlRequest(
   }
 }
 
+export async function handleScriptLlmRequest(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  pool: pg.Pool,
+  config: Config,
+): Promise<void> {
+  try {
+    const auth = findAuthorizedRun(request);
+    if (auth === null) {
+      sendUnauthorized(response);
+      return;
+    }
+    if (!(await isAuthorizedForScriptSql(pool, auth.run))) {
+      sendJson(response, 403, { error: SCRIPT_LLM_FORBIDDEN_ERROR });
+      return;
+    }
+
+    const body = await readJsonObjectBody(request, response);
+    if (body === null) {
+      return;
+    }
+
+    const { prompt, system, model, schema } = body;
+    if (typeof prompt !== "string" || prompt.trim() === "") {
+      sendJson(response, 400, { error: '"prompt" must be a non-empty string' });
+      return;
+    }
+    if (system !== undefined && typeof system !== "string") {
+      sendJson(response, 400, { error: '"system" must be a string when present' });
+      return;
+    }
+    if (model !== undefined && (typeof model !== "string" || model.trim() === "")) {
+      sendJson(response, 400, { error: '"model" must be a non-empty string when present' });
+      return;
+    }
+
+    const runState = runStates.get(auth.token);
+    if (runState === undefined) {
+      sendUnauthorized(response);
+      return;
+    }
+    if (runState.deadline - Date.now() <= 0) {
+      sendUnauthorized(response);
+      return;
+    }
+    if (request.signal.aborted) {
+      return;
+    }
+    const run = findRunForToken(auth.token);
+    if (run === undefined) {
+      sendUnauthorized(response);
+      return;
+    }
+    if (!(await isAuthorizedForScriptSql(pool, run))) {
+      sendJson(response, 403, { error: SCRIPT_LLM_FORBIDDEN_ERROR });
+      return;
+    }
+    if (request.signal.aborted) {
+      return;
+    }
+    if (findRunForToken(auth.token) === undefined) {
+      sendUnauthorized(response);
+      return;
+    }
+    const remaining = runState.deadline - Date.now();
+    if (remaining <= 0) {
+      sendUnauthorized(response);
+      return;
+    }
+
+    log.info(`[stavrobot] Script LLM call for agent ${run.agentId}`);
+    const controller = new AbortController();
+    const onRequestAbort = (): void => {
+      controller.abort();
+    };
+    request.signal.addEventListener("abort", onRequestAbort, { once: true });
+    if (request.signal.aborted) {
+      controller.abort();
+    }
+    const unregisterRunCancellation = registerRunCancellation(runState, () => controller.abort());
+    const deadlineTimer = setTimeout(() => controller.abort(), remaining);
+    try {
+      const result = await runStatelessPrompt(config, {
+        prompt,
+        system,
+        model,
+        schema,
+        signal: controller.signal,
+      });
+      if (request.signal.aborted || response.destroyed || response.writableEnded) {
+        return;
+      }
+      sendJson(response, 200, { result });
+    } catch (error) {
+      if (request.signal.aborted || response.destroyed || response.writableEnded) {
+        return;
+      }
+      if (error instanceof Error && error.name === "AbortError") {
+        sendUnauthorized(response);
+        return;
+      }
+      const message = error instanceof Error ? error.message : "Model request failed.";
+      if (message === "Model request failed." || message === "Model authentication failed.") {
+        log.warn(`[stavrobot] Script LLM call failed for agent ${run.agentId}`);
+        sendJson(response, 502, { error: message });
+        return;
+      }
+      sendJson(response, 400, { error: message });
+    } finally {
+      clearTimeout(deadlineTimer);
+      request.signal.removeEventListener("abort", onRequestAbort);
+      unregisterRunCancellation();
+    }
+  } catch {
+    if (request.signal.aborted || response.destroyed || response.writableEnded) {
+      return;
+    }
+    log.error("[stavrobot] Error handling script LLM request");
+    sendJson(response, 500, { error: "Internal server error" });
+  }
+}
+
 export async function listScriptNames(): Promise<string[]> {
   const response = await internalFetch(`${PLUGIN_RUNNER_BASE_URL}/scripts`);
   const responseText = await response.text();
@@ -665,11 +790,33 @@ const MANAGE_SCRIPTS_HELP_TEXT = `manage_scripts: write, edit, read, run, list, 
 - read: name. Returns the script's content.
 - run: name, timeout_seconds? (1-300, default 30). Empty stdout means a cron run of this script would not notify the agent; non-zero exit is reported as a failure. Run a script manually with this before scheduling it, and check its output and side effects.
 - list: names. delete: name and data. help: this help.
-Rules: one executable file; the shebang selects the runtime; the working directory is a persistent data directory for state. Scripts take no parameters and no secrets. stdout is the message to the agent. Print nothing when there is nothing to report. Each stream caps at 1 MB; over it stops the run with no exit code and a stderr limit line. write and edit run a syntax check; a failure is returned as a warning and the file is still saved. Tool calls and SQL have real, immediate effects; there is no dry run.
+Rules: one executable file; the shebang selects the runtime; the working directory is a persistent data directory for state. Scripts take no parameters and no secrets. stdout is the message to the agent. Print nothing when there is nothing to report. Each stream caps at 1 MB; over it stops the run with no exit code and a stderr limit line. write and edit run a syntax check; a failure is returned as a warning and the file is still saved. Plugin tool, model and SQL calls have real, immediate effects; there is no dry run.
+Python helpers: Python scripts can import the bundled standard-library-only stavrobot module (no dependency needed). stavrobot.sql(sql, params=None) returns {"rowCount", "rows"}; stavrobot.llm(prompt, system=None, model=None, schema=None) returns a string, or parsed JSON when schema is given; stavrobot.plugin(plugin, tool, parameters=None) returns the tool output string. Each helper posts to the matching /api/scripts/ endpoint with STAVROBOT_API_URL and STAVROBOT_TOKEN, raises RuntimeError with the HTTP status and error text on failure, and never includes the token. The module is available only in standalone script runs, not plugin runs.
 Plugin tools: POST \${STAVROBOT_API_URL}/api/scripts/tool-call with "Authorization: Bearer \${STAVROBOT_TOKEN}" and JSON {"plugin","tool","parameters"}. 200 {"output"}; otherwise {"error"} (pending approval is HTTP 409, retry later). Async/MCP and file-parameter tools are refused; output files are not delivered.
 Database: POST \${STAVROBOT_API_URL}/api/scripts/sql with "Authorization: Bearer \${STAVROBOT_TOKEN}" and JSON {"sql", "params"}. params is optional; bound values replace $1, $2, ... in sql. 200 {"rowCount", "rows"}; otherwise {"error"}. Reads and writes are allowed and run immediately, with no dry run. Runs of the main agent and runs of a subagent granted this exact script with manage_scripts.<name> can execute SQL; any other run gets HTTP 403. SQL runs with the app's full database privileges, including the ability to change permission records. The grant is rechecked at every tool dispatch and again over the request's database connection immediately before the SQL runs; the token is rechecked before the SQL runs, and a token from an ended run or past its deadline gets HTTP 401. Each request uses its own database connection, destroyed afterwards, so session state such as SET does not carry over; an explicit transaction can only cover statements within one request. In-flight SQL is cancelled best-effort if the run ends, its deadline passes or the caller disconnects: cancellation is retried a bounded number of times while the query is pending, with the run deadline as a backstop, but a statement may still complete before cancellation takes effect. Never print or log the token.
+Model: POST \${STAVROBOT_API_URL}/api/scripts/llm with "Authorization: Bearer \${STAVROBOT_TOKEN}" and JSON {"prompt","system"?,"model"?,"schema"?}. prompt must be a non-empty string, system a string, model a non-empty model ID from the configured provider. Model selection stays within the configured provider and endpoint; there is no fallback or routing to another provider, and an unknown model is refused. The call runs one stateless user message with the configured credentials and no tools, and does not create an agent turn or change conversation history. Without schema, 200 {"result": "<text>"}. With schema, the model must return raw JSON only (no code fences) that matches the JSON Schema (draft-07; object or boolean; local references only, remote references are not fetched; format is not validated; unsupported $schema such as 2020-12 and $async are rejected), and 200 {"result": <parsed value>}; invalid JSON or a mismatch is HTTP 400. A malformed body or schema is HTTP 400. Provider or authentication failure is HTTP 502 with a safe message ("Model request failed." or "Model authentication failed."). Runs of the main agent and runs of a subagent granted this exact script with manage_scripts.<name> can call the model; any other run gets HTTP 403. The grant is rechecked before dispatch, the token and deadline are rechecked on each request, and a token from an ended run or past its deadline gets HTTP 401. An in-flight model call is cancelled if the run ends, its deadline passes or the caller disconnects. Requests are capped at 1 MiB. The run timeout (1-300 seconds, default 30) also limits this call; it inherits the remaining run time.
 Delegation: a subagent can be granted access to named scripts with allowed_tools entries "manage_scripts.<name>" via manage_agents. A granted subagent can write, read, edit, run and list only its granted scripts, and use help; it cannot delete scripts or see other scripts. Scheduling a script on a cron entry is controlled by manage_cron, and only the main agent can set it. Grants persist until removed from allowed_tools with manage_agents update, and revocation takes effect at execution. Do not grant scripts to communications agents that talk to outside people, groups, or other bots: editing a granted script gives full database authority, including the ability to change permission records, and can change future privileged runs.
 Examples:
+\`\`\`python
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = []
+# ///
+import stavrobot
+rows = stavrobot.sql("SELECT id, note FROM items WHERE status = $1 ORDER BY id LIMIT $2", ["open", 10])["rows"]
+for row in rows:
+    print(f"{row['id']}: {row['note']}")
+answer = stavrobot.llm("Reply with a short greeting.", system="Be concise.")
+data = stavrobot.llm(
+    "Extract the title.",
+    schema={"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]},
+)
+print(answer)
+print(data["title"])
+# model is optional and must name a model from the configured provider.
+# For an Anthropic setup, for example: model="claude-haiku-4-5".
+print(stavrobot.plugin("myplugin", "mytool", {"query": "example"}))
+\`\`\`
 \`\`\`python
 #!/usr/bin/env -S uv run --script
 # /// script
@@ -678,26 +825,15 @@ Examples:
 import os, requests
 base = os.environ["STAVROBOT_API_URL"]
 headers = {"Authorization": f"Bearer {os.environ['STAVROBOT_TOKEN']}"}
-response = requests.post(
-    f"{base}/api/scripts/sql",
-    headers=headers,
-    json={"sql": "SELECT id, note FROM items WHERE status = $1 ORDER BY id LIMIT $2", "params": ["open", 10]},
-)
-if not response.ok:
-    raise SystemExit(response.json()["error"])
-for row in response.json()["rows"]:
-    print(f"{row['id']}: {row['note']}")
-\`\`\`
-\`\`\`python
-#!/usr/bin/env -S uv run --script
-# /// script
-# dependencies = ["requests"]
-# ///
-import os, requests
-response = requests.post(f"{os.environ['STAVROBOT_API_URL']}/api/scripts/tool-call", headers={"Authorization": f"Bearer {os.environ['STAVROBOT_TOKEN']}"}, json={"plugin": "myplugin", "tool": "mytool", "parameters": {}})
-if not response.ok:
-    raise SystemExit(response.json()["error"])
-print(response.json()["output"])
+for path, payload in [
+    ("/api/scripts/sql", {"sql": "SELECT id, note FROM items WHERE status = $1", "params": ["open"]}),
+    ("/api/scripts/llm", {"prompt": "Say hi"}),
+    ("/api/scripts/tool-call", {"plugin": "myplugin", "tool": "mytool", "parameters": {}}),
+]:
+    response = requests.post(f"{base}{path}", headers=headers, json=payload)
+    if not response.ok:
+        raise SystemExit(response.json()["error"])
+    print(response.json())
 \`\`\``;
 
 export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => number): AgentTool {
@@ -705,7 +841,7 @@ export function createManageScriptsTool(pool: pg.Pool, getCurrentAgentId: () => 
     name: "manage_scripts",
     label: "Manage scripts",
     description:
-      "Write, edit, read, run, list, or delete standalone scripts. Scripts are single executable files for recurring checks and other work that should not wake the agent unless there is something to report. A script can call plugin tools and execute parameterized SQL against the database; the main agent can do so for any script, and a subagent only for scripts granted with manage_scripts.<name>. Do not grant scripts to communications agents that talk to outside people, groups, or other bots: editing a granted script gives full database authority, including the ability to change permission records, and can change future privileged runs. Use the 'help' action for the authoring guide.",
+      "Write, edit, read, run, list, or delete standalone scripts. Scripts are single executable files for recurring checks and other work that should not wake the agent unless there is something to report. A script can call plugin tools, execute parameterized SQL against the database, and make stateless model calls. Python scripts can import the bundled stavrobot module (sql, llm, plugin) or call the same HTTP endpoints directly. The main agent can do so for any script, and a subagent only for scripts granted with manage_scripts.<name>. All three calls use the script's per-run token and run timeout. Do not grant scripts to communications agents that talk to outside people, groups, or other bots: editing a granted script gives full database authority, including the ability to change permission records, and can change future privileged runs. Use the 'help' action for the authoring guide.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("write"),

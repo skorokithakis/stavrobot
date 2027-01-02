@@ -21,6 +21,7 @@
     "@toon-format/toon": "^2.1.0",
     "@types/qrcode-terminal": "^0.12.2",
     "@whiskeysockets/baileys": "7.0.0-rc14",
+    "ajv": "^8.21.0",
     "busboy": "^1.6.0",
     "cron-parser": "^5.5.0",
     "mailparser": "^3.9.4",

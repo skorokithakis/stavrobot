@@ -1,4 +1,5 @@
 import fs from "fs";
+import { isDeepStrictEqual } from "node:util";
 import type { OAuthAuth, OAuthCredential, OAuthCredentials } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { Config } from "./config.js";
@@ -31,9 +32,118 @@ function normalizeOAuthCredential(credentials: OAuthCredentials): OAuthCredentia
 
 const MAX_RETRIES = 3;
 const BASE_DELAY_MILLISECONDS = 1000;
+const REFRESH_TIMEOUT_MILLISECONDS = 30_000;
 
-async function sleep(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+const inFlightRefreshes = new Map<string, Promise<OAuthCredential>>();
+
+export interface GetApiKeyOptions {
+  signal?: AbortSignal;
+  retry?: boolean;
+  logSensitive?: boolean;
+}
+
+function isAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true;
+}
+
+function createAbortError(): Error {
+  const error = new Error("Authentication aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (signal === undefined) {
+    return promise;
+  }
+  if (isAborted(signal)) {
+    void promise.catch(() => undefined);
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(createAbortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) {
+    return new Promise((resolve) => setTimeout(resolve, milliseconds));
+  }
+  if (isAborted(signal)) {
+    throw createAbortError();
+  }
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      reject(createAbortError());
+    };
+    timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, milliseconds);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function shareOAuthRefresh(
+  authFile: string,
+  provider: string,
+  oauth: OAuthAuth,
+  credential: OAuthCredential,
+): Promise<OAuthCredential> {
+  const key = `${authFile}\0${provider}`;
+  const existing = inFlightRefreshes.get(key);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const refreshPromise = (async (): Promise<OAuthCredential> => {
+    const timeoutSignal = AbortSignal.timeout(REFRESH_TIMEOUT_MILLISECONDS);
+    const refreshed = await awaitWithSignal(oauth.refresh(credential, timeoutSignal), timeoutSignal);
+    let latest: CredentialsMap;
+    try {
+      latest = JSON.parse(fs.readFileSync(authFile, "utf-8")) as CredentialsMap;
+    } catch (readError) {
+      if (readError instanceof Error && (readError as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new AuthError("Auth file not found. Login required.");
+      }
+      throw readError;
+    }
+    const stored = latest[provider];
+    if (stored === undefined) {
+      throw new AuthError(`No OAuth credentials found for provider "${provider}". Visit /login to authenticate.`);
+    }
+    const currentCredentials = normalizeOAuthCredential(stored);
+    if (!isDeepStrictEqual(currentCredentials, credential)) {
+      return currentCredentials;
+    }
+    latest[provider] = refreshed;
+    fs.writeFileSync(authFile, JSON.stringify(latest, null, 2));
+    return refreshed;
+  })();
+  inFlightRefreshes.set(key, refreshPromise);
+  const release = (): void => {
+    if (inFlightRefreshes.get(key) === refreshPromise) {
+      inFlightRefreshes.delete(key);
+    }
+  };
+  refreshPromise.then(release, release);
+  return refreshPromise;
 }
 
 // Retrieves an API key, either directly from config or by resolving OAuth
@@ -43,16 +153,23 @@ async function sleep(milliseconds: number): Promise<void> {
 // Anthropic OAuth endpoint is temporarily unreachable.
 export async function getApiKey(
   config: Config,
-  resolveProvider: OAuthAuthResolver = resolveOAuthAuth,
+  resolveProvider: OAuthAuthResolver | undefined = resolveOAuthAuth,
+  options: GetApiKeyOptions = {},
 ): Promise<string> {
   if (config.apiKey !== undefined) {
     return config.apiKey;
   }
 
   const authFile = config.authFile as string;
+  const signal = options.signal;
+  const maxAttempts = options.retry === false || options.signal !== undefined ? 1 : MAX_RETRIES;
+  const logSensitive = options.logSensitive !== false;
 
   let lastError: unknown;
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (isAborted(signal)) {
+      throw createAbortError();
+    }
     try {
       let credentials: CredentialsMap;
       try {
@@ -75,27 +192,36 @@ export async function getApiKey(
       }
       let providerCredentials = normalizeOAuthCredential(storedCredentials);
 
-      log.debug(`[stavrobot] OAuth token state: refresh=...${providerCredentials.refresh.slice(-8)}, access=...${providerCredentials.access.slice(-8)}, expires=${providerCredentials.expires}`);
-
       if (Date.now() >= providerCredentials.expires) {
-        providerCredentials = await oauth.refresh(providerCredentials, AbortSignal.timeout(30_000));
-        credentials[config.provider] = providerCredentials;
-        fs.writeFileSync(authFile, JSON.stringify(credentials, null, 2));
-        log.debug(`[stavrobot] OAuth token refreshed: refresh=...${providerCredentials.refresh.slice(-8)}, access=...${providerCredentials.access.slice(-8)}, expires=${providerCredentials.expires}`);
+        const refreshPromise = shareOAuthRefresh(
+          authFile,
+          config.provider,
+          oauth,
+          providerCredentials,
+        );
+        providerCredentials = await awaitWithSignal(refreshPromise, signal);
+        if (isAborted(signal)) {
+          throw createAbortError();
+        }
       }
 
       if (attempt > 0) {
         log.info(`[stavrobot] OAuth token resolved after ${attempt + 1} attempts.`);
       }
 
-      const apiKey = (await oauth.toAuth(providerCredentials)).apiKey;
+      const apiKey = (await awaitWithSignal(oauth.toAuth(providerCredentials), signal)).apiKey;
+      if (isAborted(signal)) {
+        throw createAbortError();
+      }
       if (apiKey === undefined) {
         throw new AuthError(`OAuth provider "${config.provider}" did not return an API key.`);
       }
       return apiKey;
     } catch (error) {
+      if (isAborted(signal)) {
+        throw createAbortError();
+      }
       lastError = error;
-      const errorMessage = error instanceof Error ? error.message : String(error);
 
       // Auth failures are not transient, no point retrying.
       if (error instanceof AuthError) {
@@ -103,13 +229,19 @@ export async function getApiKey(
       }
 
       const delayMilliseconds = BASE_DELAY_MILLISECONDS * Math.pow(2, attempt);
-      log.error(`[stavrobot] OAuth token refresh failed (attempt ${attempt + 1}/${MAX_RETRIES}): ${errorMessage}. Retrying in ${delayMilliseconds}ms...`);
-      await sleep(delayMilliseconds);
+      const retryText = attempt < maxAttempts - 1 ? ` Retrying in ${delayMilliseconds}ms...` : "";
+      log.error(`[stavrobot] OAuth token refresh failed (attempt ${attempt + 1}/${maxAttempts}).${retryText}`);
+      if (attempt < maxAttempts - 1) {
+        await sleep(delayMilliseconds, signal);
+      }
     }
   }
 
+  if (!logSensitive) {
+    throw new AuthError("OAuth token refresh failed.");
+  }
   const finalMessage = lastError instanceof Error ? lastError.message : String(lastError);
-  throw new AuthError(`OAuth token refresh failed after ${MAX_RETRIES} attempts: ${finalMessage}`);
+  throw new AuthError(`OAuth token refresh failed after ${maxAttempts} attempts: ${finalMessage}`);
 }
 
 // Removes the provider's credentials from the auth file so that subsequent
@@ -148,8 +280,8 @@ export function startBackgroundTokenRefresh(config: Config): void {
       try {
         await getApiKey(config);
         log.debug("[stavrobot] Background token refresh succeeded.");
-      } catch (error) {
-        log.error("[stavrobot] Background token refresh failed:", error instanceof Error ? error.message : String(error));
+      } catch {
+        log.error("[stavrobot] Background token refresh failed.");
       }
     })();
   }, BACKGROUND_REFRESH_INTERVAL_MILLISECONDS);

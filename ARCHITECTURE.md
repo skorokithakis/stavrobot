@@ -1214,6 +1214,20 @@ most 32 characters and is never truncated; two names cannot map to one user, and
 the `script_` prefix differs from the plugin prefix `plug_`. `/scripts` and its
 cache are separate from plugin storage and from the plugin cache volume.
 
+### Python helper module
+The `plugin-runner` image installs a standard-library-only module at
+`/usr/local/lib/stavrobot/stavrobot.py` (root-owned, mode 0444). Stored script runs
+get it through `PYTHONPATH=/usr/local/lib/stavrobot` from `buildStoredScriptEnv()`, so
+`import stavrobot` works in plain Python and `uv run` scripts without adding a
+dependency. Plugin tool runs and init scripts do not set `PYTHONPATH`, so plugins
+cannot import it. The module exposes `sql(sql, params=None)` (returns `{rowCount,
+rows}`), `llm(prompt, system=None, model=None, schema=None)` (returns the `result`
+value) and `plugin(plugin, tool, parameters=None)` (returns the output text). It posts
+JSON to `/api/scripts/sql`, `/api/scripts/llm` and `/api/scripts/tool-call` with
+`STAVROBOT_API_URL` and `STAVROBOT_TOKEN`, and raises `RuntimeError` with the HTTP
+status and the server's `error` text on failure, without including the token. A
+missing environment variable is reported by name and never with the token.
+
 ### Endpoints
 All use the same Basic Auth check as the rest of `plugin-runner`:
 - `GET /scripts` returns `{ scripts: [name, ...] }`, sorted, listing directories
@@ -1249,7 +1263,10 @@ All use the same Basic Auth check as the rest of `plugin-runner`:
   `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HOME`); the run uses the existing cache
   paths and does not repair their ownership. When `token` is present it is
   exposed as `STAVROBOT_TOKEN` and the app base URL as `STAVROBOT_API_URL`
-  (`http://app:3000`); the token is never logged. The response is `200` with
+  (`http://app:3000`); the token is never logged. The stored script environment is
+  built by `buildStoredScriptEnv()` (`buildScriptEnv()` plus
+  `PYTHONPATH=/usr/local/lib/stavrobot` for the Python helper module); plugin runs use
+  `buildScriptEnv()` alone and do not get that path. The response is `200` with
   `{ exitCode, stdout, stderr, timedOut }`; `exitCode` is `null` when the process
   was killed or failed to spawn. The deadline stays active until the run settles.
   When the run ends (normal exit, timeout, output limit or spawn error), a short
@@ -1326,16 +1343,22 @@ access to every script. Subagents get a wrapped copy only when they have one or 
 - `delete` first checks `cron_entries` for the script; while any entry references
   it, the delete is refused with the referencing entry ids, before anything is
   removed. Otherwise it calls `POST /scripts/delete`.
+- The tool description advertises that scripts can call plugin tools, execute
+  parameterized SQL and make stateless model calls, and that Python scripts can import
+  the bundled `stavrobot` module (`sql`, `llm`, `plugin`) or use the same HTTP
+  endpoints directly.
 - `help` is the authoring guide: one executable file with a shebang (including the
   uv PEP 723 form), working directory is the persistent data directory, no
   parameters or secrets, stdout is the message to the agent, print nothing when
   there is nothing to report (empty stdout means a cron run would not notify the
   agent), non-zero exit is reported as a failure, stdout and stderr are each
-  limited to 1 MB, all tool and SQL calls have real immediate effects with no dry
-  run, run a script manually before scheduling it, and the plugin-tool and SQL
-  call interfaces (`STAVROBOT_API_URL`, `STAVROBOT_TOKEN`, request/response
-  shapes, pending approvals, the SQL grant rule, the per-request connection, script
-  delegation and grants, and short uv examples with bound SQL parameters).
+  limited to 1 MB, all tool, model and SQL calls have real immediate effects with no
+  dry run, run a script manually before scheduling it, and the plugin-tool, SQL and
+  model call interfaces (`STAVROBOT_API_URL`, `STAVROBOT_TOKEN`, the Python
+  `stavrobot` helpers and the same HTTP endpoints as fallback, request/response
+  shapes, pending approvals, the SQL and model grant rules, model selection, JSON
+  Schema draft-07 constraints, errors, run limits, the per-request connection, script
+  delegation and grants, and working uv examples).
 
 ### Script delegation
 - `allowed_tools` may hold `manage_scripts.<name>` entries for exact script names
@@ -1442,9 +1465,9 @@ message.
   or missing tokens get `401 {"error":"Unauthorized"}` with no detail. It requires
   `Content-Type: application/json` (else 415) and a JSON body `{ plugin, tool,
   parameters }` where `parameters` is an object (batch arrays are rejected; max body
-  1 MiB, else 413). It is one of the two endpoints a run token can call (the other is
-  `POST /api/scripts/sql`); a cross-site page cannot know a live token, so skipping
-  the central cross-site write check is safe.
+  1 MiB, else 413). It is one of the three endpoints a run token can call (the others
+  are `POST /api/scripts/sql` and `POST /api/scripts/llm`); a cross-site page cannot
+  know a live token, so skipping the central cross-site write check is safe.
   Success returns `200 {"output":"<tool text output>"}`. Refusals/errors return
   `{"error":"<same text the agent would see>"}`: malformed request or invalid names
   `400`, refusals and approval errors `403`, pending approval `409`, tool failure
@@ -1495,6 +1518,56 @@ message.
 - Permissions, plugin allow-lists, networking and credentials are unchanged by this
   route. Scripts still reach the database only through the app over the default
   network.
+
+### Script LLM calls
+- `POST /api/scripts/llm` is public in `isPublicRoute()` and authenticated only by
+  `Authorization: Bearer <run token>`, the same as the SQL and tool-call routes.
+  Unknown, ended, deadline-passed or missing tokens get `401 {"error":"Unauthorized"}`
+  with no detail. It requires `Content-Type: application/json` (else 415) and a JSON
+  object body `{ prompt, system?, model?, schema? }`. `prompt` must be a non-empty
+  string, `system` a string when present and `model` a non-empty string when present;
+  anything else is `400`. The body is capped at 1 MiB (else `413`).
+- Permissions are the same as for SQL: runs of the main agent, and runs of a subagent
+  granted the running script with `manage_scripts.<name>`, may call the model. Before
+  reading the body, the handler checks the live run token and the grant from the live
+  `agents` row. A run without the grant gets
+  `403 {"error":"Only the main agent or a subagent granted this script can call the model from a script."}`.
+  The token, deadline and grant are rechecked before the model call. The handler logs
+  the agent id but never the prompt, system text, schema, token or credentials.
+- `runStatelessPrompt` (`src/llm.ts`) sends one user message through Pi's `complete`
+  with the configured provider and `getApiKey(config)`, no tools and `maxRetries: 0`,
+  and does not create an agent turn or touch conversation history. Without `model` it
+  uses the configured model; with `model` it resolves that model from the same
+  configured provider. A custom `baseUrl` uses the override as the model id against
+  the same endpoint. An unknown model override or unknown configured model is refused
+  rather than falling back or routing to another provider; unlike the main agent, this
+  path never uses the fallback model. A response with a non-`stop` stop reason or
+  unexpected tool calls is refused.
+- A supplied `schema` is a JSON Schema draft-07 object or boolean. Schema compilation
+  before the call and validation of the reply each run in a separate worker with a
+  five-second limit. Cancelling the call stops the active worker. At most four
+  validation workers run at once, each with a 64 MB old-generation heap limit; a call
+  over the limit fails with `"Schema validation is overloaded; try again later."`,
+  and capacity is released when a worker exits. Each worker uses a fresh Ajv instance,
+  checks only own properties and rejects non-finite numbers.
+  `format` is not enforced. Local references resolve, remote references are not
+  fetched and unresolved ones fail, and an unsupported `$schema` (such as draft
+  2020-12), `$async` or a malformed schema is rejected as `Invalid schema.` before the
+  model is called. The schema is appended to the system prompt as an instruction to
+  reply with only JSON. Without a schema, `200` returns `{"result": "<text>"}`. With a
+  schema, the response text must be raw JSON (code fences and surrounding prose fail)
+  that validates against the schema, and `200` returns `{"result": <parsed value>}`.
+  Empty text, invalid JSON and schema mismatches are `400` errors. Provider request and
+  authentication failures return `502` with `"Model request failed."` or
+  `"Model authentication failed."`; original provider error text is not logged or
+  returned.
+- An `AbortController` signals the model call. It is aborted when the run ends
+  (`registerRunCancellation`), when the run deadline passes (a timer set to the
+  remaining run time) and when the caller disconnects. An aborted call on an open
+  connection returns `401 {"error":"Unauthorized"}`; a disconnected caller gets no
+  response. The call cannot outlive the script's 1 to 300 second timeout (default 30).
+  Permissions, plugin allow-lists, networking and credentials are unchanged by this
+  route.
 
 ---
 
@@ -1571,11 +1644,11 @@ of the token. Existing rows get no tokens.
     `[openaiApi]` inside the handler; see "OpenAI-compatible API")
   - `POST /bot/message` and `POST /bot/verify` (the peer bot cannot send this app's
     password; see "Bot channel" for how the message route authenticates the sender)
-  - `POST /api/scripts/tool-call` and `POST /api/scripts/sql` (scripts authenticate
-    with a per-run bearer token instead of the app password; see "Script plugin-tool
-    calls and run tokens" and "Script SQL calls"). A browser cannot know a live token,
-    so being skipped by the cross-site write check is safe: the token is not ambient
-    browser authority.
+  - `POST /api/scripts/tool-call`, `POST /api/scripts/sql` and `POST /api/scripts/llm`
+    (scripts authenticate with a per-run bearer token instead of the app password; see
+    "Script plugin-tool calls and run tokens", "Script SQL calls" and "Script LLM
+    calls"). A browser cannot know a live token, so being skipped by the cross-site
+    write check is safe: the token is not ambient browser authority.
 - `POST /api/pages/*/mutations/*` is deliberately not public. Its access follows the
   page's visibility: private and public pages require the main password, protected pages
   require one of the page's tokens. It also requires a JSON content type as CSRF
@@ -1884,7 +1957,13 @@ Exactly one of these must be set in `config.toml`:
   `@earendil-works/pi-ai/providers/all` and uses its `auth.oauth` implementation.
   Existing untagged OAuth records are normalized in memory; an expired credential is
   refreshed with `oauth.refresh(credential, AbortSignal.timeout(30_000))` and written
-  back with its `"oauth"` type tag. `oauth.toAuth(credential)` derives the API key.
+  back with its `"oauth"` type tag. Concurrent refreshes for the same auth file and
+  provider share one bounded in-flight refresh; it re-reads the file before saving,
+  updates only that provider when the stored credential still matches the one refreshed,
+  preserves other providers and newer logins, and does not restore removed credentials.
+  A waiting script's cancellation stops only its wait promptly. Normal callers keep
+  their retry loop outside the shared refresh. `oauth.toAuth(credential)` derives the
+  API key.
 
 When the library's `oauth.login()` asks which login method to use (a `select` prompt),
 `src/login.ts` prefers the headless methods in the order `copy_code`, `device_code`,

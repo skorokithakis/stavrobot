@@ -812,9 +812,33 @@ other bots. Editing a granted script gives that agent full database authority th
 the script, including the ability to change permission records such as `allowed_tools`
 and `allowed_plugins`, and can change what future privileged runs of the script do.
 
-The same per-run token also allows SQL. A script on a run for the main agent, or for a
-subagent granted that exact script with `manage_scripts.<name>`, can send
-`POST /api/scripts/sql` with `{"sql": "...", "params": [...]}`. The params array is
+Python scripts can import a bundled `stavrobot` module, which needs no dependency:
+
+```python
+import stavrobot
+rows = stavrobot.sql("SELECT id, note FROM items WHERE status = $1", ["open"])["rows"]
+for row in rows:
+    print(f"{row['id']}: {row['note']}")
+title = stavrobot.llm(
+    "Extract the title as JSON.",
+    schema={"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]},
+)["title"]
+print(stavrobot.plugin("myplugin", "mytool", {"query": title}))
+```
+
+The module has three helpers: `stavrobot.sql(sql, params=None)` returns
+`{"rowCount", "rows"}`, `stavrobot.llm(prompt, system=None, model=None, schema=None)`
+returns the model's text or parsed JSON, and `stavrobot.plugin(plugin, tool,
+parameters=None)` returns the tool output. The helpers post to the same endpoints as
+the HTTP calls below with `STAVROBOT_API_URL` and `STAVROBOT_TOKEN`, and raise
+`RuntimeError` with the HTTP status and error text when a call fails. The module is
+available only in standalone script runs, not plugins. Scripts in other languages, or
+Python code that cannot import it, can POST directly to `/api/scripts/tool-call`,
+`/api/scripts/sql` and `/api/scripts/llm` with `Authorization: Bearer <token>`.
+
+The same per-run token also allows SQL and model calls. A script on a run for the main
+agent, or for a subagent granted that exact script with `manage_scripts.<name>`, can
+send `POST /api/scripts/sql` with `{"sql": "...", "params": [...]}`. The params array is
 optional, and bound values replace `$1`, `$2`, and so on in the SQL. The response holds
 `rowCount` and `rows` for reads and writes, and writes take effect immediately. A run
 by a subagent without a grant for the running script gets a 403. The grant is read
@@ -830,6 +854,26 @@ cancelled if the run ends, its deadline passes or the caller disconnects. Cancel
 is retried a bounded number of times while the query is pending, with the run
 deadline's server-side timeout as the backstop, but it is best-effort: a statement may
 still complete before cancellation takes effect.
+
+The token also allows stateless model calls through `POST /api/scripts/llm` (or
+`stavrobot.llm`). The body is `{"prompt": "...", "system": "...", "model": "...",
+"schema": {...}}`; only `prompt` is required, and it must be a non-empty string. The
+call sends one user message with no tools and does not create an agent turn or change
+conversation history. Without a schema the reply is `{"result": "<text>"}`. With a
+schema, the model must answer with raw JSON that matches the JSON Schema (draft-07;
+local references only, `format` is not validated, and an unsupported `$schema` such as
+draft 2020-12 is refused), and `result` is the parsed value. `model` picks another
+model from the configured provider, using the same provider and endpoint; an unknown
+model is refused instead of falling back. The same permission rule as SQL applies: a
+run for the main agent or for a subagent granted that exact script can call the model,
+and any other run gets a 403. The grant, token and deadline are checked on each call,
+and an in-flight model call stops if the run ends, times out or the caller disconnects.
+Requests are capped at 1 MiB, and a call cannot outlive the script's timeout (1 to 300
+seconds, default 30). A failed model request returns a 502 with a safe error message,
+and invalid input, an invalid schema, invalid JSON output or a schema mismatch returns
+a 400.
+
+The same token works over HTTP:
 
 ```python
 import os, requests

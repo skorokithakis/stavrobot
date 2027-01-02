@@ -384,10 +384,13 @@ describe("isPublicRoute — page mutations", () => {
   it("treats only the POST script endpoints as public script routes", () => {
     expect(isPublicRoute("POST", "/api/scripts/tool-call")).toBe(true);
     expect(isPublicRoute("POST", "/api/scripts/sql")).toBe(true);
+    expect(isPublicRoute("POST", "/api/scripts/llm")).toBe(true);
     expect(isPublicRoute("GET", "/api/scripts/tool-call")).toBe(false);
     expect(isPublicRoute("GET", "/api/scripts/sql")).toBe(false);
+    expect(isPublicRoute("GET", "/api/scripts/llm")).toBe(false);
     expect(isPublicRoute("POST", "/api/scripts/tool-call/extra")).toBe(false);
     expect(isPublicRoute("POST", "/api/scripts/sql/extra")).toBe(false);
+    expect(isPublicRoute("POST", "/api/scripts/llm/extra")).toBe(false);
   });
 });
 

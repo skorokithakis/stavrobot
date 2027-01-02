@@ -15,6 +15,8 @@ RUN ln -s "$(uv python find 3.14)" /usr/local/bin/python3.14-check
 # The standalone Python from python-build-standalone has OpenSSL compiled to look for
 # CA certs at /etc/ssl/cert.pem, which doesn't exist on Debian. Symlink to the actual bundle.
 RUN ln -sf /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem
+COPY python/stavrobot.py /usr/local/lib/stavrobot/stavrobot.py
+RUN chmod 0444 /usr/local/lib/stavrobot/stavrobot.py
 RUN chmod 700 /root
 WORKDIR /app
 COPY --from=build /app/package.json /app/package-lock.json* ./

@@ -10,6 +10,9 @@ import { APP_BASE_URL, buildScriptEnv, prepareCacheDirectories, removeIfSymlink 
 
 const SCRIPTS_DIR = "/scripts";
 const SCRIPTS_CACHE_DIR = path.join(SCRIPTS_DIR, ".cache");
+// Root owns the module directory so script users cannot replace the helper.
+// Only standalone scripts get this path; plugin runs keep their existing environment.
+export const SCRIPT_PYTHON_MODULE_DIR = "/usr/local/lib/stavrobot";
 
 export const SCRIPT_USER_PREFIX = "script_";
 export const MAX_SCRIPT_NAME_LENGTH = MAX_UNIX_USERNAME_LENGTH - SCRIPT_USER_PREFIX.length;
@@ -55,6 +58,12 @@ function scriptPath(scriptName: string, ...parts: string[]): string {
 
 function scriptCacheDirPath(scriptName: string): string {
   return path.join(SCRIPTS_CACHE_DIR, scriptName);
+}
+
+export function buildStoredScriptEnv(cacheDir: string): NodeJS.ProcessEnv {
+  const env = buildScriptEnv(path.join(cacheDir, "uv"), path.join(cacheDir, "home"));
+  env.PYTHONPATH = SCRIPT_PYTHON_MODULE_DIR;
+  return env;
 }
 
 function ensureScriptsDirectory(): void {
@@ -239,7 +248,7 @@ export async function handleWriteScript(
   }
 
   const cacheDir = scriptCacheDirPath(scriptName);
-  const env = buildScriptEnv(path.join(cacheDir, "uv"), path.join(cacheDir, "home"));
+  const env = buildStoredScriptEnv(cacheDir);
   // The script directory is root-owned and not writable by the script user,
   // so checkers cannot load files from a writable working directory.
   const syntaxError = await checkScriptSyntax(scriptPath(scriptName, "entrypoint"), content, {
@@ -550,7 +559,7 @@ export async function handleRunStoredScript(
   try {
     const { uid, gid } = getUnixUserIds(deriveScriptUsername(scriptName));
     const cacheDir = scriptCacheDirPath(scriptName);
-    const env = buildScriptEnv(path.join(cacheDir, "uv"), path.join(cacheDir, "home"));
+    const env = buildStoredScriptEnv(cacheDir);
     if (token !== undefined) {
       Object.assign(env, { STAVROBOT_TOKEN: token, STAVROBOT_API_URL: APP_BASE_URL });
     }

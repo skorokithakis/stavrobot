@@ -17,6 +17,7 @@ const {
   pgClientEndMock,
   fsMkdirMock,
   fsWriteFileMock,
+  llmPromptMock,
 } = vi.hoisted(() => ({
   internalFetchMock: vi.fn(),
   internalHttpRequestMock: vi.fn(),
@@ -29,6 +30,7 @@ const {
   pgClientEndMock: vi.fn(),
   fsMkdirMock: vi.fn(),
   fsWriteFileMock: vi.fn(),
+  llmPromptMock: vi.fn(),
 }));
 
 vi.mock("./internal-fetch.js", () => ({
@@ -38,6 +40,11 @@ vi.mock("./internal-fetch.js", () => ({
 
 vi.mock("./log.js", () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+vi.mock("./llm.js", () => ({
+  runStatelessPrompt: llmPromptMock,
+  resolveConfiguredModel: vi.fn(),
 }));
 
 vi.mock("./database.js", () => ({
@@ -82,11 +89,13 @@ import { filterToolsForSubagent } from "./agent/plugins.js";
 import { listPendingApprovalRequests, registerApprovalNotifier } from "./approvals.js";
 import type { Config } from "./config.js";
 import { createAppServer } from "./index.js";
+import { log } from "./log.js";
 import { runScriptCronEntry, type ScheduledEntry } from "./scheduler.js";
 import {
   applyScriptEdits,
   createManageScriptsTool,
   findRunForToken,
+  handleScriptLlmRequest,
   handleScriptSqlRequest,
   handleScriptToolCallRequest,
   runScriptForAgent,
@@ -242,6 +251,7 @@ beforeEach(() => {
   pgClientEndMock.mockResolvedValue(undefined);
   fsMkdirMock.mockReset();
   fsWriteFileMock.mockReset();
+  llmPromptMock.mockReset();
 });
 
 describe("manage_scripts", () => {
@@ -460,6 +470,26 @@ describe("manage_scripts", () => {
     expect(help).toContain("/api/scripts/tool-call");
     expect(help).toContain("pending");
     expect(help).toContain("HTTP 409");
+    expect(help).toContain("import the bundled standard-library-only stavrobot module");
+    expect(help).toContain("stavrobot.sql");
+    expect(help).toContain("stavrobot.llm");
+    expect(help).toContain("stavrobot.plugin");
+    expect(help).toContain("/api/scripts/llm");
+    expect(help).toContain("draft-07");
+    expect(help).toContain("raw JSON");
+    expect(help).toContain("HTTP 403");
+    expect(help).toContain("HTTP 502");
+    expect(help).toContain("1 MiB");
+    expect(help).toContain("1-300");
+    expect(help).toContain("import stavrobot");
+    expect(help).toContain("requests.post");
+  });
+
+  it("advertises all three script calls and the Python helpers in the tool description", () => {
+    expect(tool.description).toContain("stateless model calls");
+    expect(tool.description).toContain("bundled stavrobot module");
+    expect(tool.description).toContain("sql, llm, plugin");
+    expect(tool.description).toContain("per-run token and run timeout");
   });
 });
 
@@ -1049,6 +1079,232 @@ describe("handleScriptSqlRequest", () => {
       await run.finish();
       await closeServer(server);
     }
+  });
+});
+
+describe("handleScriptLlmRequest", () => {
+  const pool = {} as Pool;
+  const config = { provider: "anthropic", model: "claude-sonnet-4-5" } as Config;
+
+  async function postScriptLlm(
+    token: string | undefined,
+    body: string,
+    headers: Record<string, string> = {},
+  ): Promise<MockResponse> {
+    const response = makeResponse();
+    const requestHeaders = token === undefined ? headers : { authorization: `Bearer ${token}`, ...headers };
+    await handleScriptLlmRequest(
+      makeRequest(body, requestHeaders),
+      response as unknown as http.ServerResponse,
+      pool,
+      config,
+    );
+    return response;
+  }
+
+  function mockAbortablePrompt(): { signalReady: Promise<AbortSignal> } {
+    let resolveSignal: (signal: AbortSignal) => void = () => undefined;
+    const signalReady = new Promise<AbortSignal>((resolve) => {
+      resolveSignal = resolve;
+    });
+    llmPromptMock.mockImplementationOnce((_config: Config, options: { signal?: AbortSignal }) => {
+      const signal = options.signal;
+      if (signal === undefined) {
+        throw new Error("Expected an abort signal");
+      }
+      resolveSignal(signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          reject(Object.assign(new Error("Prompt aborted."), { name: "AbortError" }));
+        }, { once: true });
+      });
+    });
+    return { signalReady };
+  }
+
+  it("serves main and delegated run tokens through the app route and refuses ungranted runs", async () => {
+    const server = createAppServer(config, pool);
+    const baseUrl = await listenServer(server);
+    try {
+      const mainRun = await startRunWithToken(1, "llm-report");
+      llmPromptMock.mockResolvedValueOnce({ title: "Notes" });
+      const mainResponse = await fetch(`${baseUrl}/api/scripts/llm`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${mainRun.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Extract", system: "Be brief", model: "claude-haiku-4-5", schema: { type: "object" } }),
+      });
+      expect(mainResponse.status).toBe(200);
+      expect(await mainResponse.json()).toEqual({ result: { title: "Notes" } });
+      expect(llmPromptMock).toHaveBeenCalledWith(config, expect.objectContaining({
+        prompt: "Extract",
+        system: "Be brief",
+        model: "claude-haiku-4-5",
+        schema: { type: "object" },
+        signal: expect.any(AbortSignal),
+      }));
+      await mainRun.finish();
+
+      loadAgentMock.mockResolvedValue({ allowedTools: ["manage_scripts.llm-report"] });
+      const delegatedRun = await startRunWithToken(2, "llm-report");
+      llmPromptMock.mockResolvedValueOnce("answer");
+      const delegatedResponse = await fetch(`${baseUrl}/api/scripts/llm`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${delegatedRun.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Hi" }),
+      });
+      expect(delegatedResponse.status).toBe(200);
+      expect(await delegatedResponse.json()).toEqual({ result: "answer" });
+      expect(loadAgentMock).toHaveBeenCalledTimes(2);
+      await delegatedRun.finish();
+
+      loadAgentMock.mockResolvedValue({ allowedTools: ["manage_scripts.other"] });
+      const ungrantedRun = await startRunWithToken(2, "llm-report");
+      const callsBefore = llmPromptMock.mock.calls.length;
+      const ungrantedResponse = await fetch(`${baseUrl}/api/scripts/llm`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ungrantedRun.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Hi" }),
+      });
+      expect(ungrantedResponse.status).toBe(403);
+      expect(await ungrantedResponse.json()).toEqual({
+        error: "Only the main agent or a subagent granted this script can call the model from a script.",
+      });
+      expect(llmPromptMock.mock.calls.length).toBe(callsBefore);
+      await ungrantedRun.finish();
+
+      const missingResponse = await fetch(`${baseUrl}/api/scripts/llm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: "Hi" }),
+      });
+      expect(missingResponse.status).toBe(401);
+      expect(await missingResponse.json()).toEqual({ error: "Unauthorized" });
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it("rechecks a named grant before dispatch and stops a call revoked after authorization", async () => {
+    const { token, finish } = await startRunWithToken(2, "llm-report");
+    loadAgentMock
+      .mockResolvedValueOnce({ allowedTools: ["manage_scripts.llm-report"] })
+      .mockResolvedValueOnce({ allowedTools: ["manage_scripts.other"] });
+
+    const response = await postScriptLlm(token, JSON.stringify({ prompt: "Hi" }));
+
+    expect(response.statusCode).toBe(403);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({
+      error: "Only the main agent or a subagent granted this script can call the model from a script.",
+    });
+    expect(llmPromptMock).not.toHaveBeenCalled();
+    await finish();
+  });
+
+  it("returns 401 without a token and rejects invalid bodies before dispatch", async () => {
+    const missing = await postScriptLlm(undefined, JSON.stringify({ prompt: "Hi" }));
+    expect(missing.statusCode).toBe(401);
+    expect(JSON.parse(missing.body ?? "{}")).toEqual({ error: "Unauthorized" });
+
+    const { token, finish } = await startRunWithToken(1, "llm-report");
+    const cases: Array<{ body: string; headers?: Record<string, string>; status: number; error: string }> = [
+      { body: "not json", status: 400, error: "Invalid JSON" },
+      { body: "[]", status: 400, error: "Request body must be a JSON object" },
+      { body: JSON.stringify({}), status: 400, error: '"prompt" must be a non-empty string' },
+      { body: JSON.stringify({ prompt: "  " }), status: 400, error: '"prompt" must be a non-empty string' },
+      { body: JSON.stringify({ prompt: "Hi", system: 5 }), status: 400, error: '"system" must be a string when present' },
+      { body: JSON.stringify({ prompt: "Hi", model: "  " }), status: 400, error: '"model" must be a non-empty string when present' },
+      {
+        body: JSON.stringify({ prompt: "Hi" }),
+        headers: { "content-type": "text/plain" },
+        status: 415,
+        error: "Content-Type must be application/json",
+      },
+      { body: `{"prompt":"${"a".repeat(1024 * 1024)}"}`, status: 413, error: "Request body too large" },
+    ];
+    for (const testCase of cases) {
+      const response = await postScriptLlm(token, testCase.body, testCase.headers);
+      expect(response.statusCode).toBe(testCase.status);
+      expect(JSON.parse(response.body ?? "{}")).toEqual({ error: testCase.error });
+    }
+    expect(llmPromptMock).not.toHaveBeenCalled();
+    await finish();
+  });
+
+  it("cancels an in-flight prompt when the run ends", async () => {
+    const { token, finish } = await startRunWithToken(1, "llm-report");
+    const { signalReady } = mockAbortablePrompt();
+    const responsePromise = postScriptLlm(token, JSON.stringify({ prompt: "Hi" }));
+    const signal = await signalReady;
+    expect(signal.aborted).toBe(false);
+
+    await finish();
+    const response = await responsePromise;
+
+    expect(signal.aborted).toBe(true);
+    expect(response.statusCode).toBe(401);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "Unauthorized" });
+  });
+
+  it("cancels an in-flight prompt when the caller disconnects", async () => {
+    const { token, finish } = await startRunWithToken(1, "llm-report");
+    const { signalReady } = mockAbortablePrompt();
+    const controller = new AbortController();
+    const response = makeResponse();
+    const pending = handleScriptLlmRequest(
+      makeRequest(JSON.stringify({ prompt: "Hi" }), { authorization: `Bearer ${token}` }, controller.signal),
+      response as unknown as http.ServerResponse,
+      pool,
+      config,
+    );
+    const signal = await signalReady;
+
+    controller.abort();
+    await pending;
+    await finish();
+
+    expect(signal.aborted).toBe(true);
+    expect(response.statusCode).toBeUndefined();
+    expect(response.body).toBeUndefined();
+  });
+
+  it("cancels an in-flight prompt when the run deadline passes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const { token, finish } = await startRunWithToken(1, "llm-report", 1);
+      const { signalReady } = mockAbortablePrompt();
+      const responsePromise = postScriptLlm(token, JSON.stringify({ prompt: "Hi" }));
+      const signal = await signalReady;
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      const response = await responsePromise;
+      await finish();
+
+      expect(signal.aborted).toBe(true);
+      expect(response.statusCode).toBe(401);
+      expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "Unauthorized" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns a safe error and does not log prompt content or tokens", async () => {
+    const { token, finish } = await startRunWithToken(1, "llm-report");
+    vi.mocked(log.info).mockClear();
+    vi.mocked(log.warn).mockClear();
+    llmPromptMock.mockRejectedValueOnce(new Error("Model request failed."));
+
+    const response = await postScriptLlm(
+      token,
+      JSON.stringify({ prompt: "secret transcript", system: "secret system" }),
+    );
+
+    expect(response.statusCode).toBe(502);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "Model request failed." });
+    const logged = JSON.stringify([...vi.mocked(log.info).mock.calls, ...vi.mocked(log.warn).mock.calls]);
+    expect(logged).not.toContain("secret transcript");
+    expect(logged).not.toContain("secret system");
+    expect(logged).not.toContain(token);
+    await finish();
   });
 });
 
