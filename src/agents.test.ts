@@ -66,10 +66,16 @@ describe("manage_agents — create", () => {
       entries: ["manage_interlocutors.list"],
     },
     {
-      description: "main-agent-only manage_scripts entries",
-      params: { allowed_tools: ["manage_scripts", "manage_scripts.run"] },
+      description: "unscoped or wildcard manage_scripts entries",
+      params: { allowed_tools: ["manage_scripts", "manage_scripts.*"] },
       error: "invalid allowed_tools entries",
-      entries: ["manage_scripts", "manage_scripts.run"],
+      entries: ["manage_scripts", "manage_scripts.*"],
+    },
+    {
+      description: "malformed named manage_scripts grants",
+      params: { allowed_tools: ["manage_scripts.", "manage_scripts.Bad", "manage_scripts.a_b", "manage_scripts.abcdefghijklmnopqrstuvwxyz"] },
+      error: "invalid allowed_tools entries",
+      entries: ["manage_scripts.", "manage_scripts.Bad", "manage_scripts.a_b", "manage_scripts.abcdefghijklmnopqrstuvwxyz"],
     },
     {
       description: "malformed allowed_plugins entries",
@@ -98,6 +104,11 @@ describe("manage_agents — create", () => {
       params: { allowed_plugins: ["*", "weather", "weather.get_forecast"] },
       newId: 9,
     },
+    {
+      description: "valid named manage_scripts grants",
+      params: { allowed_tools: ["manage_scripts.check", "manage_scripts.nightly-report"] },
+      newId: 10,
+    },
   ])("accepts $description on create", async ({ params, newId }) => {
     mockCreateAgent.mockResolvedValueOnce(newId);
     const tool = createManageAgentsTool(makeEmptyPool());
@@ -117,13 +128,21 @@ describe("manage_agents — update", () => {
     { description: "updates an agent by name", params: { name: "updated name" } },
     {
       description: "accepts valid allowed_tools and allowed_plugins",
-      params: { allowed_tools: ["run_python"], allowed_plugins: ["weather.get_forecast"] },
+      params: { allowed_tools: ["run_python", "manage_scripts.check"], allowed_plugins: ["weather.get_forecast"] },
     },
   ])("$description and returns confirmation", async ({ params }) => {
     mockUpdateAgent.mockResolvedValueOnce(undefined);
     const tool = createManageAgentsTool(makeEmptyPool());
     const result = await tool.execute("call-1", { action: "update", id: 3, ...params });
     expect(makeText(result)).toBe("Agent 3 updated.");
+  });
+
+  it("passes an allowed_tools update that removes a named grant to updateAgent", async () => {
+    mockUpdateAgent.mockResolvedValueOnce(undefined);
+    const tool = createManageAgentsTool(makeEmptyPool());
+    const result = await tool.execute("call-1", { action: "update", id: 3, allowed_tools: ["manage_cron"] });
+    expect(makeText(result)).toBe("Agent 3 updated.");
+    expect(mockUpdateAgent).toHaveBeenCalledWith(expect.anything(), 3, { allowedTools: ["manage_cron"] });
   });
 
   it.each([

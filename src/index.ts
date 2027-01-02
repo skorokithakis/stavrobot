@@ -10,7 +10,7 @@ import type { Config } from "./config.js";
 import { loadConfig } from "./config.js";
 import { loadAllowlist } from "./allowlist.js";
 import { initInternalFetch } from "./internal-fetch.js";
-import { handleScriptToolCallRequest } from "./scripts.js";
+import { handleScriptSqlRequest, handleScriptToolCallRequest } from "./scripts.js";
 import { startBackgroundTokenRefresh } from "./auth.js";
 import { connectDatabase, seedCronEntries, seedOwner, getPageByPath, getPageQueryByPath, getPageMutationByPath } from "./database.js";
 import type { PageTokens, PageVisibility } from "./database.js";
@@ -93,11 +93,11 @@ export function isPublicRoute(method: string, pathname: string): boolean {
     return true;
   }
   // Scripts cannot send the app password, so they authenticate with a per-run
-  // bearer token instead. This route is therefore public and skipped by the
+  // bearer token instead. These routes are therefore public and skipped by the
   // cross-site write check, which is safe because the bearer token is not
   // ambient browser authority: a cross-site page cannot know a live token, and
-  // the handler refuses anything without one.
-  if (method === "POST" && pathname === "/api/scripts/tool-call") {
+  // the handlers refuse anything without one.
+  if (method === "POST" && (pathname === "/api/scripts/tool-call" || pathname === "/api/scripts/sql")) {
     return true;
   }
   // Pages have per-row auth: the route handler checks visibility and enforces auth itself.
@@ -1049,6 +1049,8 @@ export function createAppServer(config: Config, pool: Pool): http.Server {
       void handleBotVerifyRequest(request, response);
     } else if (request.method === "POST" && pathname === "/api/scripts/tool-call") {
       void handleScriptToolCallRequest(request, response, pool);
+    } else if (request.method === "POST" && pathname === "/api/scripts/sql") {
+      void handleScriptSqlRequest(request, response, pool);
     } else if (request.method === "GET" && pathname === "/login") {
       serveLoginPage(response, config);
     } else if (request.method === "GET" && pathname === "/login/events") {

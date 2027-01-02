@@ -156,7 +156,7 @@ export interface Agent {
   createdAt: Date;
 }
 
-export async function loadAgent(pool: pg.Pool, agentId: number): Promise<Agent | null> {
+export async function loadAgent(pool: pg.Pool | pg.PoolClient, agentId: number): Promise<Agent | null> {
   const result = await pool.query<{
     id: number;
     name: string;

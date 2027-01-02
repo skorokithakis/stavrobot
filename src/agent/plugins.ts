@@ -1,9 +1,17 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type pg from "pg";
 import { internalFetch } from "../internal-fetch.js";
 import { log } from "../log.js";
-import { toolError } from "../tool-result.js";
+import { encodeToToon } from "../toon.js";
+import { toolError, toolSuccess } from "../tool-result.js";
+import { loadAgent } from "../database.js";
 
 const PLUGIN_RUNNER_BASE_URL = "http://plugin-runner:3003";
+const MANAGE_SCRIPTS_TOOL_NAME = "manage_scripts";
+const SCRIPT_GRANT_PREFIX = `${MANAGE_SCRIPTS_TOOL_NAME}.`;
+// plugin-runner derives script_<name> Unix users of at most 32 characters, and
+// the script_ prefix is 7, so the same 25-character limit applies here.
+const MAX_SCRIPT_NAME_LENGTH = 25;
 
 // The send tool names are written out here instead of being read from the channel
 // table in channels.ts. This is a permission list, so a new channel's send tool
@@ -22,6 +30,29 @@ export const SUBAGENT_TOOL_ALLOWLIST = new Set([
   "manage_cron",
 ]);
 
+export function isValidScriptName(scriptName: string): boolean {
+  return scriptName.length > 0 && scriptName.length <= MAX_SCRIPT_NAME_LENGTH && /^[a-z0-9-]+$/.test(scriptName);
+}
+
+/**
+ * Returns the exact script names granted by `manage_scripts.<name>` entries in
+ * an allowed_tools list. Bare `manage_scripts` and wildcard entries are ignored,
+ * matching the subagent grant rules.
+ */
+export function buildScriptGrantSet(allowedTools: string[]): Set<string> {
+  const grants = new Set<string>();
+  for (const entry of allowedTools) {
+    if (typeof entry !== "string" || !entry.startsWith(SCRIPT_GRANT_PREFIX)) {
+      continue;
+    }
+    const scriptName = entry.slice(SCRIPT_GRANT_PREFIX.length);
+    if (isValidScriptName(scriptName)) {
+      grants.add(scriptName);
+    }
+  }
+  return grants;
+}
+
 /**
  * Parses a subagent's allowed_tools list into the core tools it is granted: a
  * map of toolName -> Set<action> | "*".
@@ -29,26 +60,87 @@ export const SUBAGENT_TOOL_ALLOWLIST = new Set([
  * Entries without a dot grant full access to that tool. Entries with a dot
  * (e.g. "manage_uploads.read") restrict the tool to only the named
  * action. Multiple dotted entries for the same tool combine. A bare name
- * takes precedence over any dotted entries for the same tool.
+ * takes precedence over any dotted entries for the same tool. For
+ * `manage_scripts`, the set holds the exact granted script names instead.
  *
- * Only tools in `SUBAGENT_TOOL_ALLOWLIST` can be granted. Every other entry,
- * including `*`, is ignored, because stored rows are not guaranteed to have
- * passed the current write validation. `manage_knowledge` is always granted
- * unscoped, because every agent needs private memory and a scratchpad.
+ * Only tools in `SUBAGENT_TOOL_ALLOWLIST` can be granted unscoped. Every other
+ * entry, including `*`, is ignored, because stored rows are not guaranteed to
+ * have passed the current write validation. `manage_knowledge` is always
+ * granted unscoped, because every agent needs private memory and a scratchpad.
  * `run_plugin_tool` is not part of the map because its visibility is controlled
  * by allowed_plugins.
  */
 export function buildToolAccessMap(allowedTools: string[]): Map<string, Set<string> | "*"> {
   // A Postgres TEXT[] can hold NULL elements and nested arrays, and the database
   // layer passes both through despite the string[] type.
-  const map = buildPluginAccessMap(allowedTools.filter((entry) => typeof entry === "string"));
+  const stringEntries = allowedTools.filter((entry) => typeof entry === "string");
+  const map = buildPluginAccessMap(stringEntries);
   for (const toolName of map.keys()) {
     if (!SUBAGENT_TOOL_ALLOWLIST.has(toolName)) {
       map.delete(toolName);
     }
   }
+  const scriptGrants = buildScriptGrantSet(stringEntries);
+  if (scriptGrants.size > 0) {
+    map.set(MANAGE_SCRIPTS_TOOL_NAME, scriptGrants);
+  }
   map.set("manage_knowledge", "*");
   return map;
+}
+
+export interface ScriptGrantContext {
+  pool: pg.Pool;
+  agentId: number;
+}
+
+function wrapManageScriptsForSubagent(
+  tool: AgentTool,
+  grantedScripts: Set<string>,
+  grantContext?: ScriptGrantContext,
+): AgentTool {
+  const names = [...grantedScripts].sort();
+  const list = names.join(", ");
+  const originalExecute = tool.execute;
+  const currentGrants = async (): Promise<Set<string>> => {
+    if (grantContext === undefined) {
+      return grantedScripts;
+    }
+    const agent = await loadAgent(grantContext.pool, grantContext.agentId);
+    return agent === null ? new Set() : buildScriptGrantSet(agent.allowedTools);
+  };
+  return {
+    ...tool,
+    description: `${tool.description} (Restricted to the granted scripts: ${list}. You can write, read, edit, run and list only these scripts, and use help; deletion is not allowed. Scheduling a script on a cron entry is controlled by manage_cron and only the main agent can set it.)`,
+    execute: async (toolCallId, params, signal, onUpdate) => {
+      const record = params as Record<string, unknown>;
+      const action = record["action"];
+      if (action === "help") {
+        return originalExecute(toolCallId, params, signal, onUpdate);
+      }
+      if (action === "list") {
+        const grants = await currentGrants();
+        return toolSuccess(encodeToToon({ scripts: [...grants].sort() }));
+      }
+      if (action === "delete") {
+        return toolError('Action "delete" is not allowed on tool "manage_scripts" for a subagent.');
+      }
+      if (action !== "write" && action !== "read" && action !== "edit" && action !== "run") {
+        return toolError(
+          `Action "${String(action)}" is not allowed on tool "manage_scripts". Allowed actions: edit, help, list, read, run, write.`,
+        );
+      }
+      const name = record["name"];
+      if (typeof name !== "string" || name.trim() === "") {
+        return toolError(`Error: name is required for ${action}.`);
+      }
+      const grants = await currentGrants();
+      if (!grants.has(name)) {
+        const currentList = [...grants].sort().join(", ");
+        return toolError(`Script "${name}" is not allowed for this agent. Granted scripts: ${currentList}.`);
+      }
+      return originalExecute(toolCallId, params, signal, onUpdate);
+    },
+  };
 }
 
 /**
@@ -59,7 +151,12 @@ export function buildToolAccessMap(allowedTools: string[]): Map<string, Set<stri
  * enforcement for a given agent happens in the shared plugin-tool call function
  * (and for the main agent alike), not here.
  */
-export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[], allowedPlugins: string[]): AgentTool[] {
+export function filterToolsForSubagent(
+  tools: AgentTool[],
+  allowedTools: string[],
+  allowedPlugins: string[],
+  scriptGrantContext?: ScriptGrantContext,
+): AgentTool[] {
   const toolAccess = buildToolAccessMap(allowedTools);
   const result: AgentTool[] = [];
 
@@ -67,6 +164,14 @@ export function filterToolsForSubagent(tools: AgentTool[], allowedTools: string[
     if (tool.name === "run_plugin_tool") {
       if (allowedPlugins.length > 0) {
         result.push(tool);
+      }
+      continue;
+    }
+
+    if (tool.name === MANAGE_SCRIPTS_TOOL_NAME) {
+      const scriptGrants = toolAccess.get(MANAGE_SCRIPTS_TOOL_NAME);
+      if (scriptGrants instanceof Set) {
+        result.push(wrapManageScriptsForSubagent(tool, scriptGrants, scriptGrantContext));
       }
       continue;
     }

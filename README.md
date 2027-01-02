@@ -766,16 +766,63 @@ data directory for state, and runs are limited by a timeout (30 seconds by defau
 to 5 minutes).
 
 A scheduled script that exits successfully with empty stdout is silent. If it prints
-output, that output is delivered to the agent as a message, and a non-zero exit or
-timeout is reported to the agent as a failure. You can also ask the bot to run a script
-immediately, or to edit, list and delete scripts.
+output, that output is delivered to the agent as a message; a non-zero exit or timeout
+is reported as a failure, with stderr and stdout included. You can also ask the bot to
+run a script immediately, or to edit, list and delete scripts. Run a script manually
+before scheduling it and check its output and side effects. Scripts can change data and
+call tools, and those effects happen immediately.
 
 A script can also call plugin tools through the app, with the same permissions and
 approval checks as the agent whose run it belongs to. Each run gets a token that works
 only for that run and only for that agent's allowed plugins, and the app forgets it
 when the run ends. Async tools and tools with file parameters cannot be called from a
-script. Only the main agent can choose which script a cron entry runs; it can assign a
-script entry to a subagent.
+script.
+
+The main agent can let a subagent manage a named script by adding
+`manage_scripts.<name>` to that subagent's `allowed_tools` with the `manage_agents`
+tool. The name must match exactly (lowercase letters, digits, hyphens, up to 25
+characters); bare `manage_scripts` and wildcards are rejected. A granted subagent can
+read, write, edit, run, and list only its granted scripts, and can use `help`. It
+cannot delete scripts or see other scripts. Scheduling is controlled by `manage_cron`,
+not by script grants, and only the main agent can set a script on a cron entry; the
+main agent can assign a script entry to a subagent. Grants persist until the entry is
+removed from `allowed_tools` with `manage_agents update`, and the check runs at
+execution time.
+
+Do not grant scripts to communications agents that talk to outside people, groups, or
+other bots. Editing a granted script gives that agent full database authority through
+the script, including the ability to change permission records such as `allowed_tools`
+and `allowed_plugins`, and can change what future privileged runs of the script do.
+
+The same per-run token also allows SQL. A script on a run for the main agent, or for a
+subagent granted that exact script with `manage_scripts.<name>`, can send
+`POST /api/scripts/sql` with `{"sql": "...", "params": [...]}`. The params array is
+optional, and bound values replace `$1`, `$2`, and so on in the SQL. The response holds
+`rowCount` and `rows` for reads and writes, and writes take effect immediately. A run
+by a subagent without a grant for the running script gets a 403. The grant is read
+from the current permission records on each request and rechecked over the request's
+database connection immediately before the SQL runs, so removing it stops a waiting
+request as well as later calls; a script entry owned by a subagent runs with that
+subagent's identity and its grants. The token is rechecked after the database
+connection is acquired and before the SQL runs; a token from a run that has ended or
+passed its deadline gets a 401. Each request uses its own database connection, which
+is destroyed afterwards, so session settings do not carry over between requests; an
+explicit transaction can only cover statements within one request. In-flight SQL is
+cancelled if the run ends, its deadline passes or the caller disconnects. Cancellation
+is retried a bounded number of times while the query is pending, with the run
+deadline's server-side timeout as the backstop, but it is best-effort: a statement may
+still complete before cancellation takes effect.
+
+```python
+import os, requests
+response = requests.post(
+    f"{os.environ['STAVROBOT_API_URL']}/api/scripts/sql",
+    headers={"Authorization": f"Bearer {os.environ['STAVROBOT_TOKEN']}"},
+    json={"sql": "UPDATE items SET status = $1 WHERE id = $2", "params": ["done", 42]},
+)
+response.raise_for_status()
+print(response.json()["rowCount"])
+```
 
 ## Approvals
 

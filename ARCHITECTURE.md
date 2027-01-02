@@ -316,6 +316,12 @@ a subagent passing it gets an error. The main agent can create or update a scrip
 owned by a subagent with `agent_id`, and the run uses the entry's owning agent id. Only
 the main agent sees all entries and can create or reassign an entry for any agent.
 
+`manage_scripts.<name>` entries in `allowed_tools` grant a subagent access to one named
+script (the name must match `[a-z0-9-]{1,25}`). Bare `manage_scripts` and wildcard
+entries are rejected by `manage_agents` and ignored at runtime. A subagent with valid
+script grants gets `manage_scripts` wrapped (see "Script delegation"); the main agent
+keeps the unfiltered tool.
+
 ### Per-turn extra tools
 A caller of `enqueueMessage` can pass `extraTools` to give the agent additional tools for
 that one message. The queue stores them on the `QueueEntry`, so a retry (which re-queues
@@ -391,7 +397,7 @@ every `Agent.prompt()` call.
 | `manage_interlocutors` | ✓ | |
 | `manage_agents` | ✓ | |
 | `send_agent_message` | ✓ (main agent only) | |
-| `manage_scripts` | ✓ (main agent only) | |
+| `manage_scripts` | ✓ (main agent; subagents need `manage_scripts.<name>` grants) | |
 | `manage_plugins` | ✓ | |
 | `run_plugin_tool` | ✓ | |
 | `request_coding_task` | | `config.coder` present |
@@ -1276,8 +1282,9 @@ account. Each script has its own user, data directory, `HOME` and uv cache, so
 one script cannot read another script's or a plugin's code, data or config.
 
 ### manage_scripts tool (src/scripts.ts)
-The main agent manages scripts with the `manage_scripts` tool; subagents never get
-it, even if `allowed_tools` lists it. The actions are:
+The main agent manages scripts with the unfiltered `manage_scripts` tool and has full
+access to every script. Subagents get a wrapped copy only when they have one or more
+`manage_scripts.<name>` grants (see "Script delegation"). The main agent's actions are:
 - `write` calls plugin-runner `POST /scripts/write` with `{ name, content }`;
   plugin-runner validates the `[a-z0-9-]{1,25}` name rule and rejects a bad name.
   If the response contains `syntaxError`, it is appended to the success message
@@ -1294,8 +1301,9 @@ it, even if `allowed_tools` lists it. The actions are:
   script's content.
 - `run` calls the shared `runScriptForAgent(agentId, scriptName, { timeoutSeconds? })`
   function (default 30 seconds, maximum 300) and returns the exit code, stdout and
-  stderr. The shared function is also what the scheduler and the script-call token
-  endpoint use. It sends `POST /scripts/run` through `internalHttpRequest`
+  stderr. Its help tells the agent to use this to test a script manually before
+  scheduling it. The shared function is also what the scheduler and the script-call
+  token endpoint use. It sends `POST /scripts/run` through `internalHttpRequest`
   (`src/internal-fetch.ts`), which uses `node:http` rather than built-in fetch:
   fetch's undici defaults time out waiting for response headers and body chunks at
   300 seconds, too short for a run at the 300-second script limit, while
@@ -1314,9 +1322,42 @@ it, even if `allowed_tools` lists it. The actions are:
   parameters or secrets, stdout is the message to the agent, print nothing when
   there is nothing to report (empty stdout means a cron run would not notify the
   agent), non-zero exit is reported as a failure, stdout and stderr are each
-  limited to 1 MB, and the plugin-tool call interface (`STAVROBOT_API_URL`,
-  `STAVROBOT_TOKEN`, request/response shapes, pending approvals, and a short uv
-  example).
+  limited to 1 MB, all tool and SQL calls have real immediate effects with no dry
+  run, run a script manually before scheduling it, and the plugin-tool and SQL
+  call interfaces (`STAVROBOT_API_URL`, `STAVROBOT_TOKEN`, request/response
+  shapes, pending approvals, the SQL grant rule, the per-request connection, script
+  delegation and grants, and short uv examples with bound SQL parameters).
+
+### Script delegation
+- `allowed_tools` may hold `manage_scripts.<name>` entries for exact script names
+  matching `[a-z0-9-]{1,25}`. `buildScriptGrantSet` (`src/agent/plugins.ts`) parses
+  them; bare `manage_scripts` and wildcard entries are ignored at runtime, and
+  `manage_agents` create and update reject them as invalid. Grants live in the
+  subagent's `allowed_tools` row and persist until removed with `manage_agents update`.
+  There are no schema or ownership changes.
+- When a subagent has any valid script grant, `filterToolsForSubagent` includes
+  `manage_scripts` wrapped by `wrapManageScriptsForSubagent`. The wrapper appends the
+  sorted granted names to the tool description and allows `help`; `list` returns only
+  the granted names; `delete` and unknown actions are refused; `write`, `read`, `edit`
+  and `run` succeed only when `name` is an exact granted name. It never enumerates
+  other scripts, and the subagent cannot delete scripts. The wrapper rechecks the
+  live `allowed_tools` row with `loadAgent` at every tool dispatch, so a grant removed
+  during a turn stops the next script action or listing.
+- A subagent with a grant still cannot schedule: scheduling a script on a cron entry
+  is controlled by `manage_cron`, and only the main agent can set `script` on a cron
+  entry, though the main agent can create or update an entry owned by a subagent with
+  `agent_id`. That entry's run uses the subagent's agent id and script name.
+  Revocation takes effect at execution: the wrapped tool rechecks grants at dispatch,
+  and SQL authorization is read from the live row on each `/api/scripts/sql` request
+  and again over the already checked-out connection immediately before the SQL runs.
+- Plugin-tool permissions stay tied to the run's owning agent and its `allowed_plugins`,
+  unchanged by script grants.
+- Security warning for the main agent: do not grant scripts to communications agents
+  that talk to outside people, groups, or other bots. Editing a granted script gives
+  that agent full database authority through the script, including the ability to
+  change permission records such as `agents.allowed_tools` and
+  `agents.allowed_plugins`, and can change what future privileged runs of the script
+  do.
 
 ### Cron script entries
 Migration 7 adds `script TEXT NOT NULL DEFAULT ''` and
@@ -1325,11 +1366,13 @@ means the entry behaves exactly as before. `manage_cron` accepts optional `scrip
 and `timeout_seconds` (1..300) on create and update; an empty script string on
 update removes the script. A non-empty script must currently exist in plugin-runner
 (`listScriptNames`) when saved. Only the main agent may set `script` on create or
-update (a subagent passing any script value is refused); the main agent can create or
-update a script entry owned by a subagent with `agent_id`, and the run uses the entry's
-owning agent id because a script's data directory is shared across its runs.
-`manage_cron` help notes that a recurring script calling an approval-gated plugin tool
-should be approved for a duration longer than "once".
+update (a subagent passing any script value is refused, even for a script granted with
+`manage_scripts.<name>`); the main agent can create or update a script entry owned by a
+subagent with `agent_id`, and the run uses the entry's owning agent id because a
+script's data directory is shared across its runs. A subagent-owned run can execute SQL
+only while that subagent holds `manage_scripts.<name>` for the exact script; otherwise
+its SQL calls get 403. `manage_cron` help notes that a recurring script calling an
+approval-gated plugin tool should be approved for a duration longer than "once".
 
 On each tick, an entry with a script is fired without awaiting inside the tick. An
 in-memory set tracks entry ids with a run in progress; a fire while the same entry
@@ -1390,12 +1433,59 @@ message.
   or missing tokens get `401 {"error":"Unauthorized"}` with no detail. It requires
   `Content-Type: application/json` (else 415) and a JSON body `{ plugin, tool,
   parameters }` where `parameters` is an object (batch arrays are rejected; max body
-  1 MiB, else 413). It is the only endpoint a token can call; a cross-site page
-  cannot know a live token, so skipping the central cross-site write check is safe.
+  1 MiB, else 413). It is one of the two endpoints a run token can call (the other is
+  `POST /api/scripts/sql`); a cross-site page cannot know a live token, so skipping
+  the central cross-site write check is safe.
   Success returns `200 {"output":"<tool text output>"}`. Refusals/errors return
   `{"error":"<same text the agent would see>"}`: malformed request or invalid names
   `400`, refusals and approval errors `403`, pending approval `409`, tool failure
   `502`. Script callers never write tool output files to disk, and none are returned.
+
+### Script SQL calls
+- `POST /api/scripts/sql` is public in `isPublicRoute()` and authenticated only by
+  `Authorization: Bearer <run token>` (exact map lookup), the same as the tool-call
+  route. Unknown, ended, deadline-passed or missing tokens get
+  `401 {"error":"Unauthorized"}` with no detail. It requires
+  `Content-Type: application/json` (else 415) and a JSON body `{ sql, params? }` where
+  `sql` is a non-empty string and `params` is an array when present; an invalid body is
+  `400`, and the body is capped at 1 MiB (else `413`).
+- Runs of the main agent, and runs of a subagent granted the running script with
+  `manage_scripts.<name>`, may execute SQL. Before reading the body, the handler checks
+  the live run token: the main agent is allowed directly, and any other agent is
+  loaded with `loadAgent` and checked with `buildScriptGrantSet(agent.allowedTools)` for
+  the token's `scriptName`. A run without the grant gets
+  `403 {"error":"Only the main agent or a subagent granted this script can execute SQL from a script."}`.
+  The token and run deadline are rechecked after the body is read, after a database
+  connection is acquired, and again just before the SQL runs. The grant is read from
+  the live `agents` row on each request and rechecked over that already checked-out
+  connection immediately before the SQL runs, avoiding a second pool connection;
+  removing it from `allowed_tools` therefore stops a request that was waiting for a
+  connection or setup as well as later calls.
+  SQL runs with the app's full database privileges, including the ability to change
+  permission records such as `agents.allowed_tools` and `agents.allowed_plugins`.
+- Each request takes a dedicated connection from the pool and always releases it with
+  `client.release(true)` after the query, an error or cancellation, which destroys it.
+  Session state such as `SET` therefore cannot leak to another request or back into the
+  pool. An explicit transaction is confined to one request's SQL (for example
+  `BEGIN; ...; COMMIT` in one parameterless multi-statement query) and cannot span
+  requests. Before running the SQL, the handler reads `pg_backend_pid()` and sets
+  `statement_timeout` to the time remaining until the run deadline. In-flight SQL is
+  cancelled when the run ends, its deadline passes, or the caller disconnects, using
+  `pg_cancel_backend` over a dedicated `pg.Client` outside the shared pool so a
+  saturated pool cannot block cancellation. A failed cancellation or a `false` result
+  is retried a bounded number of times while the same query is still pending, and the
+  `statement_timeout` from the remaining run deadline stays as the backstop.
+  Cancellation is best-effort: a statement may still complete or commit before the
+  cancellation takes effect, and no rollback is guaranteed from the app's side. The
+  query connection is still destroyed in `finally` once the query settles. The SQL
+  runs with the supplied bound parameters (`$1`, `$2`, ...) and has real immediate
+  effects, with no dry run. `200` returns `{ rowCount, rows }`; when a multi-statement
+  simple query returns an array, the last statement's result is reported. A PostgreSQL
+  error, including a cancellation, is `400 {"error": "<message>"}`. The handler logs
+  the agent id but never the SQL text, parameters, or token.
+- Permissions, plugin allow-lists, networking and credentials are unchanged by this
+  route. Scripts still reach the database only through the app over the default
+  network.
 
 ---
 
@@ -1472,10 +1562,11 @@ of the token. Existing rows get no tokens.
     `[openaiApi]` inside the handler; see "OpenAI-compatible API")
   - `POST /bot/message` and `POST /bot/verify` (the peer bot cannot send this app's
     password; see "Bot channel" for how the message route authenticates the sender)
-  - `POST /api/scripts/tool-call` (scripts authenticate with a per-run bearer token
-    instead of the app password; see "Script plugin-tool calls and run tokens"). A
-    browser cannot know a live token, so being skipped by the cross-site write check
-    is safe: the token is not ambient browser authority.
+  - `POST /api/scripts/tool-call` and `POST /api/scripts/sql` (scripts authenticate
+    with a per-run bearer token instead of the app password; see "Script plugin-tool
+    calls and run tokens" and "Script SQL calls"). A browser cannot know a live token,
+    so being skipped by the cross-site write check is safe: the token is not ambient
+    browser authority.
 - `POST /api/pages/*/mutations/*` is deliberately not public. Its access follows the
   page's visibility: private and public pages require the main password, protected pages
   require one of the page's tokens. It also requires a JSON content type as CSRF
@@ -2286,7 +2377,7 @@ its notification. The app and the bridge share the work:
 | `src/config-page.ts` | Config form page and raw text editor page |
 | `src/search.ts` | `db_search` tool: full-text + optional semantic search with RRF merge |
 | `src/plugin-tools.ts` | `manage_plugins`, `run_plugin_tool`, `request_coding_task` tools; shared `preparePluginToolCall` checks and `runPreparedPluginTool` run |
-| `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, and `POST /api/scripts/tool-call` handler |
+| `src/scripts.ts` | `manage_scripts` tool, shared `runScriptForAgent`, run tokens, and `POST /api/scripts/tool-call` and `POST /api/scripts/sql` handlers |
 | `src/stored-files.ts` | Permanent file store: the directory constant, the id check (`isStoredFileId`), the disk path for an id, and the row-by-id lookup used by `GET /files/<id>` (`handleStoredFileRequest` in `src/index.ts`) |
 | `src/stored-files-tool.ts` | `manage_stored_files` tool (save, list, get, delete) |
 | `src/allowlist.ts` | Allowlist load/save/check; email glob matching |

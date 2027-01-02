@@ -7,6 +7,7 @@ import type { Pool } from "pg";
 import { serializeMessagesForSummary, filterToolsForSubagent, buildPluginAccessMap, formatPluginListSection, truncateContext, createManageKnowledgeTool, createManageCronTool, handlePrompt, createAgent, escalatingSummarize, selectCompactionCutIndex, isTurnBoundary, triggerCompactionIfNeeded, formatUserMessage, CHARS_PER_TOKEN, wrapToolWithLogging } from "./agent/index.js";
 import { toolSuccess } from "./tool-result.js";
 import { listScriptNames } from "./scripts.js";
+import { encodeToToon } from "./toon.js";
 import { getApiKey } from "./auth.js";
 import { loadMessages, loadAllMemories, loadAllScratchpadTitles, getMainAgentId, saveMessage, loadAgent, loadLatestCompaction, saveCompaction, isOwnerIdentity } from "./database.js";
 import { runSearch } from "./search.js";
@@ -491,7 +492,6 @@ describe("filterToolsForSubagent", () => {
     "manage_plugins",
     "request_coding_task",
     "send_agent_message",
-    "manage_scripts",
   ])("does not grant %s by name or by action without a wildcard", (name) => {
     const result = filterToolsForSubagent([makeTool(name)], [name, `${name}.list`], []);
     expect(result).toEqual([]);
@@ -517,12 +517,110 @@ describe("filterToolsForSubagent", () => {
 
   it.each([
     { label: "allowedTools lists it", allowedTools: ["db_search", "manage_scripts"], expected: ["db_search"] },
-    { label: "a dotted entry names it", allowedTools: ["manage_scripts.run"], expected: [] },
+    { label: "a wildcard entry names it", allowedTools: ["manage_scripts.*"], expected: [] },
+    { label: "only invalid script grants are listed", allowedTools: ["manage_scripts.", "manage_scripts.Bad", "manage_scripts.a.b"], expected: [] },
     { label: "allowedTools is empty", allowedTools: [], expected: [] },
   ])("excludes manage_scripts when $label", ({ allowedTools, expected }) => {
     const tools = [makeTool("db_search"), makeTool("manage_scripts")];
     const result = filterToolsForSubagent(tools, allowedTools, []);
     expect(result.map((t) => t.name)).toEqual(expected);
+  });
+
+  it("wraps manage_scripts for exact named grants and restricts actions and script names", async () => {
+    vi.mocked(encodeToToon).mockReturnValueOnce("scripts: alpha, beta");
+    const tool = makeTool("manage_scripts");
+    const result = filterToolsForSubagent(
+      [tool],
+      ["manage_scripts.beta", "manage_scripts.alpha"],
+      [],
+    );
+    expect(result).toHaveLength(1);
+    const wrapped = result[0];
+    expect(wrapped).not.toBe(tool);
+    expect(wrapped.description).toContain("alpha, beta");
+
+    const listResponse = await wrapped.execute("list-id", { action: "list" });
+    expect(resultText(listResponse)).toBe("scripts: alpha, beta");
+    expect(encodeToToon).toHaveBeenCalledWith({ scripts: ["alpha", "beta"] });
+    expect(tool.execute).not.toHaveBeenCalled();
+
+    for (const [index, params] of [
+      { action: "help" },
+      { action: "read", name: "alpha" },
+      { action: "write", name: "alpha", content: "#!/bin/sh\n" },
+      { action: "edit", name: "beta", edits: [] },
+      { action: "run", name: "beta" },
+    ].entries()) {
+      await wrapped.execute(`allowed-${index}`, params);
+    }
+    expect(tool.execute).toHaveBeenCalledTimes(5);
+
+    for (const testCase of [
+      { params: { action: "read", name: "gamma" }, text: 'Script "gamma" is not allowed for this agent.' },
+      { params: { action: "run", name: "gamma" }, text: 'Script "gamma" is not allowed for this agent.' },
+      { params: { action: "delete", name: "alpha" }, text: 'Action "delete" is not allowed on tool "manage_scripts"' },
+      { params: { action: "schedule", name: "alpha" }, text: 'Action "schedule" is not allowed on tool "manage_scripts"' },
+      { params: { action: "write", name: "" }, text: "name is required for write" },
+    ]) {
+      const response = await wrapped.execute("denied-id", testCase.params);
+      expect(resultText(response)).toContain(testCase.text);
+    }
+    expect(tool.execute).toHaveBeenCalledTimes(5);
+  });
+
+  it("rechecks named script grants at tool dispatch and revokes a grant removed during the turn", async () => {
+    const pool = {} as Pool;
+    const tool = makeTool("manage_scripts");
+    vi.mocked(loadAgent)
+      .mockResolvedValueOnce({
+        id: 2,
+        name: "helper",
+        systemPrompt: "",
+        allowedTools: ["manage_scripts.alpha"],
+        allowedPlugins: [],
+        createdAt: new Date(),
+      })
+      .mockResolvedValueOnce({
+        id: 2,
+        name: "helper",
+        systemPrompt: "",
+        allowedTools: [],
+        allowedPlugins: [],
+        createdAt: new Date(),
+      });
+    const wrapped = filterToolsForSubagent([tool], ["manage_scripts.alpha"], [], { pool, agentId: 2 })[0];
+    expect(wrapped).toBeDefined();
+
+    const allowed = await wrapped.execute("allowed", { action: "read", name: "alpha" });
+    expect(resultText(allowed)).toBe("ok");
+    expect(tool.execute).toHaveBeenCalledTimes(1);
+
+    const revoked = await wrapped.execute("revoked", { action: "read", name: "alpha" });
+    expect(resultText(revoked)).toContain('Script "alpha" is not allowed for this agent.');
+    expect(tool.execute).toHaveBeenCalledTimes(1);
+    expect(loadAgent).toHaveBeenNthCalledWith(1, pool, 2);
+    expect(loadAgent).toHaveBeenNthCalledWith(2, pool, 2);
+  });
+
+  it("still refuses to let a subagent with a named script grant schedule a script", async () => {
+    vi.mocked(getMainAgentId).mockReturnValue(1);
+    const cronTool = createManageCronTool({} as Pool, () => 2);
+    const tools = filterToolsForSubagent(
+      [cronTool, makeTool("manage_scripts")],
+      ["manage_cron", "manage_scripts.alpha"],
+      [],
+    );
+    const cron = tools.find((tool) => tool.name === "manage_cron");
+    expect(cron).toBeDefined();
+
+    const response = await cron!.execute("tc1", {
+      action: "create",
+      note: "Check.",
+      schedule: "0 9 * * *",
+      script: "alpha",
+    });
+
+    expect(resultText(response)).toContain("script is only available to the main agent");
   });
 
   it("includes a tool as-is when a bare name is given", async () => {

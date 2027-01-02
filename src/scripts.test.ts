@@ -1,4 +1,5 @@
 import http from "http";
+import type { AddressInfo } from "net";
 import { Readable } from "stream";
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -9,6 +10,11 @@ const {
   internalHttpRequestMock,
   listCronEntryIdsByScriptMock,
   loadAgentMock,
+  getMainAgentIdMock,
+  pgClientConstructorMock,
+  pgClientConnectMock,
+  pgClientQueryMock,
+  pgClientEndMock,
   fsMkdirMock,
   fsWriteFileMock,
 } = vi.hoisted(() => ({
@@ -16,6 +22,11 @@ const {
   internalHttpRequestMock: vi.fn(),
   listCronEntryIdsByScriptMock: vi.fn(),
   loadAgentMock: vi.fn(),
+  getMainAgentIdMock: vi.fn(),
+  pgClientConstructorMock: vi.fn(),
+  pgClientConnectMock: vi.fn(),
+  pgClientQueryMock: vi.fn(),
+  pgClientEndMock: vi.fn(),
   fsMkdirMock: vi.fn(),
   fsWriteFileMock: vi.fn(),
 }));
@@ -32,7 +43,30 @@ vi.mock("./log.js", () => ({
 vi.mock("./database.js", () => ({
   listCronEntryIdsByScript: listCronEntryIdsByScriptMock,
   loadAgent: loadAgentMock,
+  getMainAgentId: getMainAgentIdMock,
+  listCronEntries: vi.fn(),
+  deleteCronEntry: vi.fn(),
 }));
+
+vi.mock("./queue.js", () => ({ enqueueMessage: vi.fn() }));
+
+vi.mock("pg", () => {
+  class Client {
+    constructor(config: unknown) {
+      pgClientConstructorMock(config);
+    }
+    async connect(): Promise<void> {
+      await pgClientConnectMock();
+    }
+    async query(sql: string, params?: unknown[]): Promise<unknown> {
+      return pgClientQueryMock(sql, params);
+    }
+    async end(): Promise<void> {
+      await pgClientEndMock();
+    }
+  }
+  return { default: { Client }, Client };
+});
 
 vi.mock("fs/promises", () => ({
   default: {
@@ -44,11 +78,16 @@ vi.mock("fs/promises", () => ({
   },
 }));
 
+import { filterToolsForSubagent } from "./agent/plugins.js";
 import { listPendingApprovalRequests, registerApprovalNotifier } from "./approvals.js";
+import type { Config } from "./config.js";
+import { createAppServer } from "./index.js";
+import { runScriptCronEntry, type ScheduledEntry } from "./scheduler.js";
 import {
   applyScriptEdits,
   createManageScriptsTool,
   findRunForToken,
+  handleScriptSqlRequest,
   handleScriptToolCallRequest,
   runScriptForAgent,
 } from "./scripts.js";
@@ -75,6 +114,8 @@ function mockHttpResponse(status: number, body: string): void {
 interface MockResponse {
   statusCode: number | undefined;
   body: string | undefined;
+  destroyed: boolean;
+  writableEnded: boolean;
   writeHead(status: number): void;
   end(body: string): void;
 }
@@ -83,27 +124,70 @@ function makeResponse(): MockResponse {
   return {
     statusCode: undefined,
     body: undefined,
+    destroyed: false,
+    writableEnded: false,
     writeHead(status: number): void {
       this.statusCode = status;
     },
     end(body: string): void {
       this.body = body;
+      this.writableEnded = true;
     },
   };
 }
 
-function makeRequest(body: string, headers: Record<string, string> = {}): http.IncomingMessage {
+function makeRequest(
+  body: string,
+  headers: Record<string, string> = {},
+  signal?: AbortSignal,
+): http.IncomingMessage {
   const readable = Readable.from([Buffer.from(body)]);
   return Object.assign(readable, {
     headers: { "content-type": "application/json", ...headers },
     method: "POST",
     url: "/api/scripts/tool-call",
+    signal: signal ?? new AbortController().signal,
   }) as unknown as http.IncomingMessage;
 }
 
-async function startRunWithToken(
-  agentId: number = 7,
-  scriptName: string = "check",
+async function listenServer(server: http.Server): Promise<string> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address() as AddressInfo;
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function closeServer(server: http.Server): Promise<void> {
+  server.closeAllConnections();
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+}
+
+async function postSqlViaRoute(
+  baseUrl: string,
+  token: string,
+  body: unknown,
+): Promise<{ status: number; body: unknown }> {
+  const response = await fetch(`${baseUrl}/api/scripts/sql`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+function makeScheduledEntry(agentId: number, script: string): ScheduledEntry {
+  return {
+    id: 5,
+    agentId,
+    note: "Check.",
+    nextFireAt: new Date(),
+    cronExpression: "0 9 * * *",
+    script,
+    timeoutSeconds: 30,
+  };
+}
+
+async function startPendingRun(
+  trigger: () => Promise<unknown>,
 ): Promise<{ token: string; finish: () => Promise<void> }> {
   let resolveRequest: (value: { status: number; body: string }) => void = () => undefined;
   let requestBody = "";
@@ -113,7 +197,7 @@ async function startRunWithToken(
       resolveRequest = resolve;
     });
   });
-  const runPromise = runScriptForAgent(agentId, scriptName);
+  const triggerPromise = trigger();
   await new Promise((resolve) => setImmediate(resolve));
   const parsed = JSON.parse(requestBody) as { token: string };
   return {
@@ -123,9 +207,22 @@ async function startRunWithToken(
         status: 200,
         body: JSON.stringify({ exitCode: 0, stdout: "", stderr: "", timedOut: false }),
       });
-      await runPromise;
+      await triggerPromise;
     },
   };
+}
+
+async function startRunWithToken(
+  agentId: number = 7,
+  scriptName: string = "check",
+  timeoutSeconds?: number,
+): Promise<{ token: string; finish: () => Promise<void> }> {
+  return startPendingRun(() =>
+    runScriptForAgent(
+      agentId,
+      scriptName,
+      timeoutSeconds === undefined ? {} : { timeoutSeconds },
+    ));
 }
 
 beforeEach(() => {
@@ -134,6 +231,15 @@ beforeEach(() => {
   listCronEntryIdsByScriptMock.mockReset();
   listCronEntryIdsByScriptMock.mockResolvedValue([]);
   loadAgentMock.mockReset();
+  getMainAgentIdMock.mockReset();
+  getMainAgentIdMock.mockReturnValue(1);
+  pgClientConstructorMock.mockReset();
+  pgClientConnectMock.mockReset();
+  pgClientConnectMock.mockResolvedValue(undefined);
+  pgClientQueryMock.mockReset();
+  pgClientQueryMock.mockResolvedValue({ rows: [{ pg_cancel_backend: true }], rowCount: 1 });
+  pgClientEndMock.mockReset();
+  pgClientEndMock.mockResolvedValue(undefined);
   fsMkdirMock.mockReset();
   fsWriteFileMock.mockReset();
 });
@@ -411,6 +517,538 @@ describe("runScriptForAgent", () => {
 
     expect(result.errorStatus).toBe(409);
     expect(result.error).toBe('Script "check" is already running');
+  });
+});
+
+describe("handleScriptSqlRequest", () => {
+  interface SqlClientMock {
+    query: ReturnType<typeof vi.fn>;
+    release: ReturnType<typeof vi.fn>;
+  }
+
+  function makeSqlClient(
+    queryImpl?: (sql: string, params: unknown[]) => Promise<unknown>,
+  ): SqlClientMock {
+    const query = queryImpl === undefined ? vi.fn() : vi.fn().mockImplementation(queryImpl);
+    return { query, release: vi.fn() };
+  }
+
+  function makeSqlClientForQueries(
+    execute: (sql: string, params: unknown[]) => Promise<unknown>,
+    backendPid = 4242,
+  ): SqlClientMock {
+    return makeSqlClient((sql, params) => {
+      if (sql.includes("pg_backend_pid()")) {
+        return Promise.resolve({ rows: [{ pid: backendPid }], rowCount: 1 });
+      }
+      return execute(sql, params);
+    });
+  }
+
+  function makeSqlPool(
+    client: SqlClientMock,
+    options: Record<string, unknown> = {},
+  ): { pool: Pool; connect: ReturnType<typeof vi.fn> } {
+    const connect = vi.fn().mockResolvedValue(client);
+    return { pool: { connect, options } as unknown as Pool, connect };
+  }
+
+  async function postScriptSql(token: string, body: unknown, pool: Pool): Promise<MockResponse> {
+    const response = makeResponse();
+    await handleScriptSqlRequest(
+      makeRequest(JSON.stringify(body), { authorization: `Bearer ${token}` }),
+      response as unknown as http.ServerResponse,
+      pool,
+    );
+    return response;
+  }
+
+  function makeBlockedSqlClient(backendPid: number): {
+    client: SqlClientMock;
+    blockedStarted: Promise<void>;
+    rejectBlocked: (error: unknown) => void;
+  } {
+    let rejectBlocked: (error: unknown) => void = () => undefined;
+    let signalBlocked: () => void = () => undefined;
+    const blockedStarted = new Promise<void>((resolve) => {
+      signalBlocked = resolve;
+    });
+    const client = makeSqlClientForQueries(() => {
+      signalBlocked();
+      return new Promise<unknown>((_resolve, reject) => {
+        rejectBlocked = reject;
+      });
+    }, backendPid);
+    return { client, blockedStarted, rejectBlocked: (error) => rejectBlocked(error) };
+  }
+
+  function mockCancelRejectingBlockedQuery(
+    rejectBlocked: (error: unknown) => void,
+    recordedPid: (pid: unknown) => void,
+  ): void {
+    pgClientQueryMock.mockImplementation((sql: string, params?: unknown[]) => {
+      if (sql !== "SELECT pg_cancel_backend($1)") {
+        return Promise.reject(new Error(`Unexpected cancellation query: ${sql}`));
+      }
+      recordedPid(params?.[0]);
+      rejectBlocked(Object.assign(new Error("canceling statement due to user request"), { code: "57014" }));
+      return Promise.resolve({ rows: [{ pg_cancel_backend: true }], rowCount: 1 });
+    });
+  }
+
+  it("executes bound-parameter reads and writes for a main-agent token and discards each connection", async () => {
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    const client = makeSqlClientForQueries((sql) => {
+      if (sql.startsWith("SELECT")) {
+        return Promise.resolve({ rows: [{ name: "alpha" }], rowCount: 1 });
+      }
+      return Promise.resolve({ rows: [], rowCount: 2 });
+    });
+    const { pool } = makeSqlPool(client);
+
+    const readResponse = makeResponse();
+    await handleScriptSqlRequest(
+      makeRequest(JSON.stringify({ sql: " SELECT name FROM widgets WHERE name = $1 ", params: ["alpha"] }), {
+        authorization: `Bearer ${token}`,
+      }),
+      readResponse as unknown as http.ServerResponse,
+      pool,
+    );
+
+    expect(readResponse.statusCode).toBe(200);
+    expect(JSON.parse(readResponse.body ?? "{}")).toEqual({ rowCount: 1, rows: [{ name: "alpha" }] });
+    expect(client.query).toHaveBeenCalledWith(
+      "SELECT name FROM widgets WHERE name = $1",
+      ["alpha"],
+    );
+    expect(client.query).toHaveBeenCalledWith(
+      "SELECT pg_backend_pid() AS pid, set_config('statement_timeout', $1, false) AS statement_timeout",
+      [expect.stringMatching(/^\d+$/)],
+    );
+
+    const writeResponse = makeResponse();
+    await handleScriptSqlRequest(
+      makeRequest(
+        JSON.stringify({ sql: "UPDATE widgets SET name = $1 WHERE name = $2", params: ["beta", "alpha"] }),
+        { authorization: `Bearer ${token}` },
+      ),
+      writeResponse as unknown as http.ServerResponse,
+      pool,
+    );
+
+    expect(writeResponse.statusCode).toBe(200);
+    expect(JSON.parse(writeResponse.body ?? "{}")).toEqual({ rowCount: 2, rows: [] });
+    expect(client.query).toHaveBeenCalledWith(
+      "UPDATE widgets SET name = $1 WHERE name = $2",
+      ["beta", "alpha"],
+    );
+    expect(client.release).toHaveBeenCalledTimes(2);
+    expect(client.release).toHaveBeenNthCalledWith(1, true);
+    expect(client.release).toHaveBeenNthCalledWith(2, true);
+    await finish();
+  });
+
+  it.each([
+    { description: "no script grants", agent: { allowedTools: [] } },
+    { description: "a grant for another script", agent: { allowedTools: ["manage_scripts.other"] } },
+    { description: "malformed grant entries", agent: { allowedTools: ["manage_scripts.Bad", "manage_scripts.sql-report.extra"] } },
+    { description: "a missing agent row", agent: null },
+  ])("rejects a subagent run token with $description before reading SQL or acquiring a connection", async ({ agent }) => {
+    loadAgentMock.mockResolvedValueOnce(agent);
+    const { token, finish } = await startRunWithToken(2, "sql-report");
+    const client = makeSqlClient();
+    const { pool, connect } = makeSqlPool(client);
+
+    const response = await postScriptSql(token, { sql: "DELETE FROM widgets" }, pool);
+
+    expect(response.statusCode).toBe(403);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({
+      error: "Only the main agent or a subagent granted this script can execute SQL from a script.",
+    });
+    expect(connect).not.toHaveBeenCalled();
+    expect(client.query).not.toHaveBeenCalled();
+    await finish();
+  });
+
+  it("rejects missing and expired tokens without acquiring a connection", async () => {
+    const client = makeSqlClient();
+    const { pool, connect } = makeSqlPool(client);
+
+    const missingResponse = makeResponse();
+    await handleScriptSqlRequest(
+      makeRequest(JSON.stringify({ sql: "SELECT 1" })),
+      missingResponse as unknown as http.ServerResponse,
+      pool,
+    );
+    expect(missingResponse.statusCode).toBe(401);
+    expect(JSON.parse(missingResponse.body ?? "{}")).toEqual({ error: "Unauthorized" });
+
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    await finish();
+
+    const expiredResponse = makeResponse();
+    await handleScriptSqlRequest(
+      makeRequest(JSON.stringify({ sql: "SELECT 1" }), { authorization: `Bearer ${token}` }),
+      expiredResponse as unknown as http.ServerResponse,
+      pool,
+    );
+    expect(expiredResponse.statusCode).toBe(401);
+    expect(JSON.parse(expiredResponse.body ?? "{}")).toEqual({ error: "Unauthorized" });
+    expect(connect).not.toHaveBeenCalled();
+    expect(client.query).not.toHaveBeenCalled();
+  });
+
+  it("validates SQL and params before acquiring a connection", async () => {
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    const client = makeSqlClient();
+    const { pool, connect } = makeSqlPool(client);
+
+    const cases: Array<{ body: unknown; error: string }> = [
+      { body: {}, error: '"sql" must be a non-empty string' },
+      { body: { sql: "   " }, error: '"sql" must be a non-empty string' },
+      { body: { sql: "SELECT 1", params: "not-an-array" }, error: '"params" must be an array when present' },
+    ];
+    for (const testCase of cases) {
+      const response = makeResponse();
+      await handleScriptSqlRequest(
+        makeRequest(JSON.stringify(testCase.body), { authorization: `Bearer ${token}` }),
+        response as unknown as http.ServerResponse,
+        pool,
+      );
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.body ?? "{}")).toEqual({ error: testCase.error });
+    }
+    expect(connect).not.toHaveBeenCalled();
+    expect(client.query).not.toHaveBeenCalled();
+    await finish();
+  });
+
+  it("rechecks the token after waiting for a connection and discards the client when the run has ended", async () => {
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    const client = makeSqlClient();
+    let resolveConnect: (value: SqlClientMock) => void = () => undefined;
+    let signalConnectStarted: () => void = () => undefined;
+    const connectStarted = new Promise<void>((resolve) => {
+      signalConnectStarted = resolve;
+    });
+    const pool = {
+      connect: vi.fn(() => {
+        signalConnectStarted();
+        return new Promise<SqlClientMock>((resolve) => {
+          resolveConnect = resolve;
+        });
+      }),
+      options: {},
+    } as unknown as Pool;
+
+    const response = makeResponse();
+    const pending = handleScriptSqlRequest(
+      makeRequest(JSON.stringify({ sql: "SELECT 1" }), { authorization: `Bearer ${token}` }),
+      response as unknown as http.ServerResponse,
+      pool,
+    );
+    await connectStarted;
+    await finish();
+    resolveConnect(client);
+    await pending;
+
+    expect(response.statusCode).toBe(401);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "Unauthorized" });
+    expect(client.query).not.toHaveBeenCalled();
+    expect(client.release).toHaveBeenCalledWith(true);
+  });
+
+  it("rechecks the token after the setup query and skips the SQL when the run ends", async () => {
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    let resolveSetup: (value: unknown) => void = () => undefined;
+    let signalSetupStarted: () => void = () => undefined;
+    const setupStarted = new Promise<void>((resolve) => {
+      signalSetupStarted = resolve;
+    });
+    const client = makeSqlClient(() => {
+      signalSetupStarted();
+      return new Promise<unknown>((resolve) => {
+        resolveSetup = resolve;
+      });
+    });
+    const { pool } = makeSqlPool(client);
+
+    const response = makeResponse();
+    const pending = handleScriptSqlRequest(
+      makeRequest(JSON.stringify({ sql: "SELECT 1" }), { authorization: `Bearer ${token}` }),
+      response as unknown as http.ServerResponse,
+      pool,
+    );
+    await setupStarted;
+    await finish();
+    resolveSetup({ rows: [{ pid: 4242 }], rowCount: 1 });
+    await pending;
+
+    expect(response.statusCode).toBe(401);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "Unauthorized" });
+    expect(client.query).toHaveBeenCalledTimes(1);
+    expect(client.release).toHaveBeenCalledWith(true);
+  });
+
+  it("returns the database error and discards the connection when the query fails", async () => {
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    const queryError = Object.assign(new Error('relation "missing" does not exist'), { code: "42P01" });
+    const client = makeSqlClientForQueries(() => Promise.reject(queryError));
+    const { pool } = makeSqlPool(client);
+
+    const response = makeResponse();
+    await handleScriptSqlRequest(
+      makeRequest(JSON.stringify({ sql: "SELECT * FROM missing" }), { authorization: `Bearer ${token}` }),
+      response as unknown as http.ServerResponse,
+      pool,
+    );
+
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({ error: 'relation "missing" does not exist' });
+    expect(client.release).toHaveBeenCalledWith(true);
+    await finish();
+  });
+
+  it("cancels a blocked write when the run ends and discards the connection", async () => {
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    const { client, blockedStarted, rejectBlocked } = makeBlockedSqlClient(4242);
+    const { pool, connect } = makeSqlPool(client, {
+      host: "db",
+      port: 5432,
+      user: "app",
+      password: "secret",
+      database: "stavrobot",
+    });
+    let cancelledPid: unknown;
+    mockCancelRejectingBlockedQuery(rejectBlocked, (pid) => {
+      cancelledPid = pid;
+    });
+
+    const response = makeResponse();
+    const pending = handleScriptSqlRequest(
+      makeRequest(
+        JSON.stringify({ sql: "UPDATE widgets SET name = 'x' WHERE id = $1", params: [1] }),
+        { authorization: `Bearer ${token}` },
+      ),
+      response as unknown as http.ServerResponse,
+      pool,
+    );
+    await blockedStarted;
+    await finish();
+    await pending;
+    await vi.waitFor(() => expect(pgClientEndMock).toHaveBeenCalledTimes(1));
+
+    expect(cancelledPid).toBe(4242);
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(pgClientConstructorMock).toHaveBeenCalledWith(expect.objectContaining({
+      host: "db",
+      port: 5432,
+      user: "app",
+      password: "secret",
+      database: "stavrobot",
+      connectionTimeoutMillis: 5000,
+      query_timeout: 5000,
+    }));
+    expect(pgClientConnectMock).toHaveBeenCalledTimes(1);
+    expect(pgClientQueryMock).toHaveBeenCalledWith("SELECT pg_cancel_backend($1)", [4242]);
+    expect(client.release).toHaveBeenCalledWith(true);
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "canceling statement due to user request" });
+  });
+
+  it("retries failed and false cancellation results while the blocked query is pending", async () => {
+    const { token, finish } = await startRunWithToken(1, "sql-report");
+    const { client, blockedStarted, rejectBlocked } = makeBlockedSqlClient(4545);
+    const { pool } = makeSqlPool(client, { host: "db" });
+    pgClientConnectMock.mockRejectedValueOnce(Object.assign(new Error("connection refused"), { code: "ECONNREFUSED" }));
+    let cancelQueries = 0;
+    pgClientQueryMock.mockImplementation((sql: string, params?: unknown[]) => {
+      expect(sql).toBe("SELECT pg_cancel_backend($1)");
+      expect(params).toEqual([4545]);
+      cancelQueries++;
+      if (cancelQueries === 1) {
+        return Promise.resolve({ rows: [{ pg_cancel_backend: false }], rowCount: 1 });
+      }
+      rejectBlocked(Object.assign(new Error("canceling statement due to user request"), { code: "57014" }));
+      return Promise.resolve({ rows: [{ pg_cancel_backend: true }], rowCount: 1 });
+    });
+
+    const response = makeResponse();
+    const pending = handleScriptSqlRequest(
+      makeRequest(
+        JSON.stringify({ sql: "UPDATE widgets SET name = 'x' WHERE id = $1", params: [1] }),
+        { authorization: `Bearer ${token}` },
+      ),
+      response as unknown as http.ServerResponse,
+      pool,
+    );
+    await blockedStarted;
+    await finish();
+    await pending;
+    await vi.waitFor(() => expect(pgClientEndMock).toHaveBeenCalledTimes(2));
+
+    expect(cancelQueries).toBe(2);
+    expect(pgClientConnectMock).toHaveBeenCalledTimes(3);
+    expect(client.release).toHaveBeenCalledWith(true);
+    expect(response.statusCode).toBe(400);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "canceling statement due to user request" });
+  });
+
+  it("cancels a blocked write when the run deadline passes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const { token, finish } = await startRunWithToken(1, "sql-report", 1);
+      const { client, blockedStarted, rejectBlocked } = makeBlockedSqlClient(4444);
+      const { pool } = makeSqlPool(client, { host: "db" });
+      let cancelledPid: unknown;
+      mockCancelRejectingBlockedQuery(rejectBlocked, (pid) => {
+        cancelledPid = pid;
+      });
+
+      const response = makeResponse();
+      const pending = handleScriptSqlRequest(
+        makeRequest(
+          JSON.stringify({ sql: "UPDATE widgets SET name = 'x' WHERE id = $1", params: [1] }),
+          { authorization: `Bearer ${token}` },
+        ),
+        response as unknown as http.ServerResponse,
+        pool,
+      );
+      await blockedStarted;
+      await vi.advanceTimersByTimeAsync(2_000);
+      await pending;
+      await vi.waitFor(() => expect(pgClientEndMock).toHaveBeenCalledTimes(1));
+
+      expect(cancelledPid).toBe(4444);
+      expect(pgClientQueryMock).toHaveBeenCalledWith("SELECT pg_cancel_backend($1)", [4444]);
+      expect(client.release).toHaveBeenCalledWith(true);
+      expect(response.statusCode).toBe(400);
+      expect(JSON.parse(response.body ?? "{}")).toEqual({ error: "canceling statement due to user request" });
+      await finish();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rechecks a named grant over the checked-out connection and stops a request revoked during the wait", async () => {
+    const { token, finish } = await startRunWithToken(2, "sql-report");
+    const client = makeSqlClientForQueries(() => Promise.resolve({ rows: [{ ok: 1 }], rowCount: 1 }));
+    let resolveConnect: (value: SqlClientMock) => void = () => undefined;
+    let signalConnectStarted: () => void = () => undefined;
+    const connectStarted = new Promise<void>((resolve) => {
+      signalConnectStarted = resolve;
+    });
+    const pool = {
+      connect: vi.fn(() => {
+        signalConnectStarted();
+        return new Promise<SqlClientMock>((resolve) => {
+          resolveConnect = resolve;
+        });
+      }),
+      options: {},
+    } as unknown as Pool;
+    loadAgentMock
+      .mockResolvedValueOnce({ allowedTools: ["manage_scripts.sql-report"] })
+      .mockResolvedValueOnce({ allowedTools: ["manage_scripts.other"] });
+
+    const pending = postScriptSql(token, { sql: "SELECT 1" }, pool);
+    await connectStarted;
+    resolveConnect(client);
+    const response = await pending;
+
+    expect(response.statusCode).toBe(403);
+    expect(JSON.parse(response.body ?? "{}")).toEqual({
+      error: "Only the main agent or a subagent granted this script can execute SQL from a script.",
+    });
+    expect(loadAgentMock).toHaveBeenNthCalledWith(1, pool, 2);
+    expect(loadAgentMock).toHaveBeenNthCalledWith(2, client, 2);
+    expect(client.query).not.toHaveBeenCalledWith("SELECT 1", []);
+    expect(client.release).toHaveBeenCalledWith(true);
+    await finish();
+  });
+
+  it("serves manual, delegated manual, and scheduled run tokens through the real createAppServer route", async () => {
+    const client = makeSqlClientForQueries(() => Promise.resolve({ rows: [{ ok: 1 }], rowCount: 1 }));
+    const { pool, connect } = makeSqlPool(client);
+    const server = createAppServer({} as Config, pool);
+    const baseUrl = await listenServer(server);
+    try {
+      const mainTool = createManageScriptsTool({} as Pool, () => 1);
+      const manualRun = await startPendingRun(() =>
+        mainTool.execute("run-main", { action: "run", name: "sql-report" }));
+      expect(findRunForToken(manualRun.token)).toEqual({ agentId: 1, scriptName: "sql-report" });
+      const manualResponse = await postSqlViaRoute(baseUrl, manualRun.token, { sql: "SELECT 1" });
+      expect(manualResponse.status).toBe(200);
+      expect(manualResponse.body).toEqual({ rowCount: 1, rows: [{ ok: 1 }] });
+      await manualRun.finish();
+
+      loadAgentMock.mockResolvedValue({ allowedTools: ["manage_scripts.sql-report"] });
+      const delegatedTool = createManageScriptsTool({} as Pool, () => 2);
+      const grantedTool = filterToolsForSubagent([delegatedTool], ["manage_scripts.sql-report"], [])
+        .find((tool) => tool.name === "manage_scripts");
+      expect(grantedTool).toBeDefined();
+      const delegatedRun = await startPendingRun(() =>
+        grantedTool!.execute("run-delegated", { action: "run", name: "sql-report" }));
+      expect(findRunForToken(delegatedRun.token)).toEqual({ agentId: 2, scriptName: "sql-report" });
+      const delegatedResponse = await postSqlViaRoute(baseUrl, delegatedRun.token, { sql: "SELECT 1" });
+      expect(delegatedResponse.status).toBe(200);
+      expect(delegatedResponse.body).toEqual({ rowCount: 1, rows: [{ ok: 1 }] });
+      await delegatedRun.finish();
+
+      const scheduledRun = await startPendingRun(() => runScriptCronEntry(makeScheduledEntry(2, "sql-report")));
+      expect(findRunForToken(scheduledRun.token)).toEqual({ agentId: 2, scriptName: "sql-report" });
+      const scheduledResponse = await postSqlViaRoute(baseUrl, scheduledRun.token, { sql: "SELECT 1" });
+      expect(scheduledResponse.status).toBe(200);
+      expect(scheduledResponse.body).toEqual({ rowCount: 1, rows: [{ ok: 1 }] });
+      await scheduledRun.finish();
+
+      loadAgentMock.mockResolvedValue({ allowedTools: ["manage_scripts.other"] });
+      const ungrantedRun = await startPendingRun(() => runScriptCronEntry(makeScheduledEntry(2, "sql-report")));
+      const connectsBefore = connect.mock.calls.length;
+      const queryCallsBefore = client.query.mock.calls.length;
+      const ungrantedResponse = await postSqlViaRoute(baseUrl, ungrantedRun.token, { sql: "SELECT 1" });
+      expect(ungrantedResponse.status).toBe(403);
+      expect(ungrantedResponse.body).toEqual({
+        error: "Only the main agent or a subagent granted this script can execute SQL from a script.",
+      });
+      expect(connect.mock.calls.length).toBe(connectsBefore);
+      expect(client.query.mock.calls.length).toBe(queryCallsBefore);
+      await ungrantedRun.finish();
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it("cancels a blocked write when a real caller disconnects from the app route", async () => {
+    const { client, blockedStarted, rejectBlocked } = makeBlockedSqlClient(5555);
+    const { pool } = makeSqlPool(client, { host: "db" });
+    let cancelledPid: unknown;
+    mockCancelRejectingBlockedQuery(rejectBlocked, (pid) => {
+      cancelledPid = pid;
+    });
+    const server = createAppServer({} as Config, pool);
+    const baseUrl = await listenServer(server);
+    const run = await startPendingRun(() =>
+      createManageScriptsTool({} as Pool, () => 1).execute("run-real", { action: "run", name: "sql-report" }));
+    try {
+      const controller = new AbortController();
+      const pending = fetch(`${baseUrl}/api/scripts/sql`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${run.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ sql: "UPDATE widgets SET name = 'x' WHERE id = $1", params: [1] }),
+        signal: controller.signal,
+      });
+      await blockedStarted;
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      await vi.waitFor(() => expect(pgClientQueryMock).toHaveBeenCalledWith("SELECT pg_cancel_backend($1)", [5555]));
+      await vi.waitFor(() => expect(client.release).toHaveBeenCalledWith(true));
+
+      expect(cancelledPid).toBe(5555);
+    } finally {
+      await run.finish();
+      await closeServer(server);
+    }
   });
 });
 

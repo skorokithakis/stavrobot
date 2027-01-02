@@ -318,8 +318,9 @@ Constraints:
 - fire_at: an ISO 8601 datetime for one-shot entries (e.g. '2026-03-01T09:00:00Z'). The entry is removed after it fires.
 - schedule and fire_at are mutually exclusive.
 - agent_id is only available to the main agent. Subagents always create and manage entries for themselves.
-- script is only available to the main agent. Subagents cannot set a script on their cron entries; the main agent can create a script entry owned by a subagent with agent_id.
+- script is only available to the main agent. Subagents cannot set a script on their cron entries, even for scripts granted to them with manage_scripts.<name>; the main agent can create a script entry owned by a subagent with agent_id.
 - A script entry runs the named script without waking the agent. The script's stdout is delivered as the message to the agent, and empty stdout is silent. timeout_seconds defaults to 30 and must be between 1 and 300.
+- A script entry owned by a subagent runs with that subagent's identity. Its SQL calls are allowed only while the subagent has a manage_scripts.<name> grant for that exact script; otherwise they get HTTP 403.
 - For a recurring script that calls an approval-gated plugin tool, the owner should approve with a duration longer than "once".`;
 
 async function validateCronScript(scriptName: string): Promise<string | null> {
@@ -1111,7 +1112,7 @@ async function runHandlePrompt(
     if (!isMainAgent) {
       const allowedTools = subagentRow?.allowedTools ?? [];
       const allowedPlugins = subagentRow?.allowedPlugins ?? [];
-      agent.state.tools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins);
+      agent.state.tools = filterToolsForSubagent(fullTools, allowedTools, allowedPlugins, { pool, agentId });
       toolsWereSwapped = true;
     }
 
